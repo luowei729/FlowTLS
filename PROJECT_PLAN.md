@@ -198,7 +198,26 @@ git show legacy-rust:src/client.rs | grep -oE '^(pub )?(async )?fn [a-z_0-9]+' |
 | P3 | session + client + quic | **完成**（本机回环 45 MB/s） |
 | P4 | server | **完成**（4 格矩阵含 UDP 全通） |
 | P5 | sing-box 接线 | **完成**（双端 `check` 零 root 通过） |
-| P6 | 横向验证 | **部分完成**，见下 |
+| P6 | 横向验证 | **完成**（rev.20 真链路双向验证，见 §9.1） |
+
+### 9.1 rev.20 真链路验证（2026-11-30，sg1 ↔ 本机）
+
+发布产物**全部从 GitHub Release 下载**（不再本机上传），两端跑同一份
+`v1.14.4-rev.20`：
+
+| 项 | 结论 |
+|---|---|
+| 产物完整性 | `sha256sum -c` 通过；两架构 `Revision: dd67da7a` 与 tag 一致 |
+| `sing-box check` | 通过，且**不需要 root**（约束 2 成立） |
+| TCP 数据面 | socks5 直连 200；TTFB ≈ 2×RTT（71~209ms 链路波动） |
+| UDP 数据面 | SOCKS5 UDP ASSOCIATE → DATAGRAM，DNS 返回 2 answer |
+| 吞吐 | 8.0~12.7 MB/s（`down_mbps` 50/300 两档，均未顶满） |
+| 序号连续性（抓包） | SYN-ACK `seq+1` == 首个数据段 `seq`，客户端 ACK 同步前进 |
+| 多实例共存 | 第二条隧道 + 5 次重连后，nft 集合中另一隧道条目仍在、功能未断 |
+| 错误日志 | 两端零 ERROR / WARN |
+
+验证方法：客户端 `source_port` 钉死 + 按精确四元组抓包（服务端出向报文
+在云主机网卡上被 offload 隐藏，抓包必须在客户端侧做，见 `DEVTIPS.md` 179）。
 
 ### P6 剩余项（2026-11-14）
 
