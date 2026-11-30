@@ -110,6 +110,21 @@ type wdivHandle struct {
 	recvAddr  wdivAddr
 	recvAddrs []wdivAddr
 	sendAddrs []wdivAddr
+
+	// recvOv / sendOv 是**存放在堆上**的 OVERLAPPED 结构。
+	//
+	// 不能像早期实现那样在 ioctl 里用局部变量：DeviceIoControl 返回
+	// ERROR_IO_PENDING 后，内核会**异步**写这个结构（写完成状态与
+	// 传输字节数），而调用方栈帧在那之后可能已经失效（Go 栈会增长/
+	// 搬移，编译器也可能提前回收）。届时内核写到旧地址、
+	// GetOverlappedResult 读新地址，表现为「Send 成功但 Recv 永远阻塞」
+	// 或没有任何错误日志的握手超时。
+	//
+	// 两个方向各一个：同一方向只会有一个未完成请求（readLoop 单协程收、
+	// txLoop 单协程发），复用是安全的；跨方向复用才会串状态
+	// （与 recvEvent / sendEvent 必须分开是同一个原因）。
+	recvOv windows.Overlapped
+	sendOv windows.Overlapped
 }
 
 // wdivOpen 打开一个 WinDivert 句柄。
@@ -530,8 +545,16 @@ func (h *wdivHandle) Close() error {
 //
 // event 由调用方指定：收用 recvEvent、发用 sendEvent（原因见 wdivHandle 字段注释）。
 func (h *wdivHandle) ioctl(code uint32, in, out []byte, event windows.Handle) (uint32, error) {
-	var overlapped windows.Overlapped
-	overlapped.HEvent = event
+	// OVERLAPPED **必须放在 h 上（堆）**，不能是局部变量：
+	// ERROR_IO_PENDING 之后内核会异步写它，局部变量的栈帧届时可能已失效。
+	// 原因详见 wdivHandle.recvOv 的字段注释。
+	ov := &h.sendOv
+	if event == h.recvEvent {
+		ov = &h.recvOv
+	}
+	// 每次请求前清零：复用时残留的 Internal/Offset 会被内核当成
+	// 「从文件偏移 N 开始」，而设备 I/O 要求全零。
+	*ov = windows.Overlapped{HEvent: event}
 
 	var inPtr, outPtr *byte
 	var inLen, outLen uint32
@@ -544,7 +567,7 @@ func (h *wdivHandle) ioctl(code uint32, in, out []byte, event windows.Handle) (u
 		outLen = uint32(len(out))
 	}
 	var returned uint32
-	err := windows.DeviceIoControl(h.device, code, inPtr, inLen, outPtr, outLen, &returned, &overlapped)
+	err := windows.DeviceIoControl(h.device, code, inPtr, inLen, outPtr, outLen, &returned, ov)
 	if err == nil {
 		if wdivDebug {
 			fmt.Fprintf(os.Stderr, "[wdiv-debug] ioctl code=%#x immediate n=%d\n", code, returned)
@@ -560,7 +583,7 @@ func (h *wdivHandle) ioctl(code uint32, in, out []byte, event windows.Handle) (u
 	if wdivDebug {
 		fmt.Fprintf(os.Stderr, "[wdiv-debug] ioctl code=%#x pending...\n", code)
 	}
-	if err = windows.GetOverlappedResult(h.device, &overlapped, &returned, true); err != nil {
+	if err = windows.GetOverlappedResult(h.device, ov, &returned, true); err != nil {
 		if wdivDebug {
 			fmt.Fprintf(os.Stderr, "[wdiv-debug] ioctl code=%#x overlapped FAIL err=%v\n", code, err)
 		}

@@ -42,7 +42,7 @@ Go v1/v2 的失败不是个别 bug，而是**架构偏离**：
 | `client.rs::run` + `run_session` | `client.go` | 握手、重连、stream/udp |
 | `server.rs::run` + `ServerConn` + `handle_packet` | `server.go` | 四元组分流、会话、流/UDP |
 | `quic/config.rs` | `quic/config.go` | quic-go 配置 |
-| `quic/capped.rs` | `quic/capped.go` | BBR + 窗口钳制 |
+| `quic/capped.rs` | ~~`quic/capped.go`~~ | **rev.20 已删除**（Brutal 取代，见 §7） |
 | `proxy/{socks5,http,udp}.rs` | **不移植** | 由 sing-box 的 mixed/socks 入口提供 |
 | `check.rs` | **不移植** | 由 `sing-box check` + `New*` 校验替代 |
 | — | `sing-box/protocol/flowtls/{inbound,outbound,masquerade}.go` | 纯接线，无业务逻辑 |
@@ -138,7 +138,7 @@ pending_high_water     = clamp(max_cwnd/4, 512KB, 1MB)   server.rs
 
 ### P3 客户端
 - `session.go`（§4 的最小适配）+ `client.go`（握手、重连、stream/udp）。
-- `quic/config.go`、`quic/capped.go`。
+- `quic/config.go`（`quic/capped.go` 已于 rev.20 删除）。
 - 联调：`cmd/ftdial`。
 - **门禁**：Go 客户端 ↔ **Rust 服务端** 单流 40MB 与 Rust 基线同量级（±10%）。
 
@@ -573,7 +573,7 @@ skb 分配、设备 DMA、软中断、部分 netfilter。用户态能动的四�
 quic-go 上游 (quic-go/quic-go)
     └─ fork → sagernet/quic-go v0.61.0-sing-box-mod.12   ← 我们与 hy2 共用
             ├─ hy2 (sing-quic/hysteria2)
-            └─ flowtls（+ 我们自己的 cappedBbr）
+            └─ flowtls（Brutal，与 hy2 同一份实现）
 ```
 
 **我们和 sing-box 里的 hy2 用的是同一份 quic-go fork、同一个 BBR 库。**
@@ -635,11 +635,12 @@ bytesLostMultiplier = 2
 | 选 Profile | ✅ `bbrProfile` 配置项 | ❌ 硬编码 `ProfileStandard` |
 | Brutal 拥塞控制 | ✅ | ✅ 2026-11-18 起用同一份 `BrutalSender` |
 | 带宽协商 | 认证头 `Hysteria-CC-RX` | QUIC 握手后一条流，公式相同：发送 = min(本端 up, 对端 down) |
-| **窗口上限钳制** | ❌ | ❌ `cappedBbr` 不再装上（代码还在，没有调用方） |
+| **窗口上限钳制** | ❌ | ❌ 已删除（rev.20 移除 `capped.go`） |
 | 按丢包率自适应窗口 | ❌ | ❌ 已停用。Brutal 按送达率补发，不再 ×0.9 / ×1.2 |
 
-`cappedBbr` 留在 `flowtls/quic/capped.go`，只因为删它要连测试一起动，
-热路径不再调用。
+`cappedBbr` / `windowController` 已在 **rev.20 删除**（`flowtls/quic/capped.go`），
+`statsInterval` / `PathStats` / `LogStats` 移到 `brutal.go`。
+保留它的唯一理由本来是「删它要连测试一起动」——本次连测试一起清掉了。
 
 #### 4. 传输参数差异
 

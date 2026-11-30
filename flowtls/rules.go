@@ -244,6 +244,8 @@ var rulesBackendEnabled = true
 // runIPTables 执行一条 iptables 命令，返回是否成功（对应 Rust `iptables`）。
 //
 // 规则已存在时 `-A` 会报错，这里视为成功，保证幂等。
+// 返回的 error 只表示「iptables 本身跑不起来」（可执行文件缺失、无权限
+// 创建进程），规则不存在的退出码 1 不算错误——调用方要回落到下一层。
 func runIPTables(args []string) (bool, error) {
 	out, err := exec.Command("iptables", args...).CombinedOutput()
 	if err == nil {
@@ -253,7 +255,15 @@ func runIPTables(args []string) (bool, error) {
 	if strings.Contains(string(out), "already exists") {
 		return true, nil
 	}
-	return false, nil
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		// iptables 跑起来了，只是判定为「不存在」或执行被内核拒绝：
+		// 这是正常的幂等分支，交给调用方决定回落到哪一层。
+		return false, nil
+	}
+	// 进程根本起不来（ENOENT / EACCES / 被 SELinux 拦）：
+	// 必须冒泡，否则用户只能看到一句「写入规则失败」，看不出是「没装 iptables」。
+	return false, err
 }
 
 // EnsureServer 幂等写入服务端规则（对应 Rust `ensure_server`）。
@@ -489,9 +499,16 @@ func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 
 	lines := []string{
 		"add table inet " + notrackTable,
+		// **不能 flush set**：集合名按「服务端地址 + 端口」生成，同一台机器上
+		// 所有去同一服务端的 FlowTLS 实例**共享**这一个集合。而 EnsureClient
+		// 在每次重连（Dial）时都会执行，flush 一次就会清掉同机其它隧道的条目：
+		// 它们的回程包立刻失去 input 侧 DROP 保护，内核开始逐包回 RST，
+		// 中间设备看到 RST 就拆 NAT 映射——正是本文件的规则要防的那个故障。
+		//
+		// 不清也不会累积：集合条目带 10 分钟无流量超时（flags dynamic,timeout），
+		// 死四元组会自动消失。
 		"add set inet " + notrackTable + " " + set +
 			" { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
-		"flush set inet " + notrackTable + " " + set,
 
 		"add chain inet " + notrackTable + " " + outChain +
 			" { type filter hook output priority raw; policy accept; }",
@@ -506,6 +523,14 @@ func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 	lines = append(lines,
 		"add rule inet "+notrackTable+" "+outChain+dst+
 			" tcp flags & rst == rst drop",
+		// **out 链的 notrack 是按「目的地址 + 端口」无条件匹配的**，
+		// 因此同机主动访问服务端伪装站的正常连接也会被 notrack。
+		// 为什么不改成「只对集合里的源端口 notrack」：那样首次 SYN 必须
+		// 先 notrack 才能避开 fw4 的 ct invalid 丢弃，而集合条目在极低
+		// 流量下可能过期——一旦过期就变成 EPERM（sendto 被内核拒绝），
+		// 属于「偶发、无日志、完全不通」的故障。取舍是：宁可让极少数
+		// 目的恰为服务端伪装站的正常连接失去 conntrack（后果只是它不受
+		// 状态防火墙跟踪，TCP 本身仍能工作），也不要让隧道有丢包风险。
 		"add rule inet "+notrackTable+" "+outChain+dst+" notrack",
 
 		"add chain inet "+notrackTable+" "+inChain+
@@ -532,21 +557,6 @@ func ClientNftRules(server netip.AddrPort, sourcePort, magic uint16) []string {
 // ensureNftClient 写入客户端 nft 规则，返回是否真的成功。
 func ensureNftClient(server netip.AddrPort, sourcePort, magic uint16) bool {
 	return runNftScript(nftClientScript(server, sourcePort, magic))
-}
-
-// checkNftClient 报告客户端规则是否已就位。
-func checkNftClient(server netip.AddrPort) bool {
-	if !rulesBackendEnabled {
-		return true
-	}
-	if !nftAvailable() {
-		return false
-	}
-	outChain, inChain, _ := clientChains(server)
-	// out 链有 notrack + RST drop + 集合记账；**入向链只有 drop**
-	// （回程包不在 input 钩子做 notrack —— 那里已经晚于 conntrack，做了也没用）。
-	return chainHasRules(outChain, "notrack", "drop") &&
-		chainHasRules(inChain, "drop")
 }
 
 // nftRuleLines 从批处理脚本里挑出 add rule / add set 行并加 nft 前缀（日志用）。
@@ -608,56 +618,15 @@ func runNftScript(script string) bool {
 	return !strings.Contains(string(out), "Error:")
 }
 
-// chainHasRules 报告链存在，且包含 must 里的全部子串。
+// chainHasRules 已删除。
 //
-// 用可变参数而不是写死「notrack + drop」：客户端入向链只要 drop
-// （回程包的 notrack 已随 prerouting 钩子一起去掉——在 input 钩子做
-// notrack 已经晚于 conntrack，没有意义），服务端两条链才都要 notrack。
-func chainHasRules(name string, must ...string) bool {
-	out, err := exec.Command(nftPath, "list", "chain", "inet",
-		notrackTable, name).CombinedOutput()
-	if err != nil {
-		return false
-	}
-	chain := string(out)
-	for _, m := range must {
-		if !strings.Contains(chain, m) {
-			return false
-		}
-	}
-	return true
-}
+// 它原本靠 `nft list chain` 的文本匹配判断「规则是否已就位」，但 nft 会在
+// 80 列处折行（实测 `@th,48,16 0xf1\n07`），mark 匹配不可靠；
+// 而漏判 mark 意味着「密码改了但规则不更新」，症状是隧道完全不通。
+// 唯一安全的做法是每次启动/重连都整批重写（nft -f 是原子事务，无空窗），
+// 所以调用方从未真正用它，本次直接删除。
+//
+// 服务端脚本已不需要它：EnsureServer 只在启动时跑，每次都重写即可。
+// 客户端重写时**不清空动态集合**（见 nftClientScript 的注释）。
 
-// checkNftServer 报告服务端规则是否已就位。
-func checkNftServer(port uint16, marks []uint16) bool {
-	if !rulesBackendEnabled {
-		return true // Windows：WinDivert 扣留语义，不需要
-	}
-	if !nftAvailable() {
-		return false // 交给调用方走 iptables
-	}
-	outChain, inChain, set := notrackChains(port)
-	if !chainHasRules(outChain, "notrack") ||
-		!chainHasRules(inChain, "notrack", "drop") {
-		return false
-	}
-	// 集合必须存在：只有 ISN 标记的 SYN 才会记账，数据包的 DROP 完全
-	// 依赖它。集合缺失时现象是「握手成功但传输一卡一卡」（内核逐包回 RST）。
-	if _, err := exec.Command(nftPath, "list", "set", "inet",
-		notrackTable, set).CombinedOutput(); err != nil {
-		return false
-	}
-	// 标记条数也要核对：改了密码（标记跟着变）时规则必须跟着变。
-	out, err := exec.Command(nftPath, "list", "chain", "inet",
-		notrackTable, inChain).CombinedOutput()
-	if err != nil {
-		return false
-	}
-	want := 0
-	for _, m := range marks {
-		if m != 0 {
-			want++
-		}
-	}
-	return strings.Count(string(out), "update @") >= want
-}
+// checkNftServer 已删除，理由同上。

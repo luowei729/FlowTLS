@@ -1,5 +1,115 @@
 # CHANGELOG
 
+## 2026-11-30 (北京时间)
+
+### 全量代码审查修复 + rev.20 发行
+
+**wire format 未改动**：记录布局、AAD、HKDF 参数、nonce 布局全部不变，
+rev.19 ↔ rev.20 可互通（冻结向量门禁 `docs/interop_check.sh` 通过）。
+**但两端都建议升级**：第 1~4 条缺陷服务端与客户端都有。
+
+审查范围：`flowtls/`（主模块 + quic）、`sing-box/protocol/flowtls/`、
+`sing-box/option|constant`、`passwall-flowtls-patchpackage/`、`docs/DESIGN.md`。
+
+#### 修复（按严重程度）
+
+1. **服务端 SYN-ACK 的 ISN 与会话起始 seq 不一致**（`listener.go handleSYN`）。
+   原实现把「打标记前」的随机值存进 `pending.ourISN`，却在发送前才对局部
+   变量 `ApplyISNMark` 并写进 SYN-ACK；而会话首字节 seq 取自
+   `pending.ourISN + 1`。结果**每一条连接**的服务端→客户端字节流都不是
+   `SYN-ACK.seq + 1` 起算，约一半概率还落在「序号回退」一侧（差值 > 2³¹），
+   客户端 `handleIncoming` 的窗口判定从此不再前进。虽然当前 `p.Ack` 不被
+   任何逻辑读取（纯外观），但这是抓包可一眼判定的协议违规（新连接立即
+   乱序/重叠），严格状态防火墙/DPI 可能据此丢弃服务端数据段。
+   **修法**：生成 ISN 时就打标记，`pending` 里存的就是线上值；复用条件
+   增加 `isnMark` 相等（换凭据不能复用旧 ISN）。
+   回归测试：`TestSYNACKSeqMatchesSessionStart`。
+
+2. **客户端 AEAD nonce 只有 32 位随机性**（`codec.go`）。原实现 nonce =
+   4 字节随机前缀 + 从 0 开始的计数器，而每次重连都新建 codec：N 次重连
+   撞前缀的概率约 N²/2³³（一万次 1.2%，十万次几乎必然），撞上即 GCM
+   nonce 复用（可恢复明文与认证密钥）。
+   **修法**：计数器初值改为密码学随机 64 位，并把最高位用作方向位
+   （服务端固定高半区、客户端固定低半区）—— 两端共用同一个 AEAD 密钥，
+   靠方向隔离保证两个方向的计数器区间永不相交。随机性从 32 位扩到 96 位。
+   非破坏性：nonce 仍是「4 字节前缀 + 8 字节大端计数器」，布局不变。
+   测试：新增 `codec_test.go`（4 条）。
+
+3. **客户端 nft 脚本每次 `Dial` 都 `flush set`，会清掉同机其它隧道的条目**
+   （`rules.go nftClientScript`）。集合名按「服务端地址 + 端口」生成（设计
+   意图就是同机多实例共享），`EnsureClient` 在每次重连时执行 —— flush 一次
+   就让另一条隧道的回程包失去 `input` 侧 DROP 保护，内核开始回 RST，中间
+   设备拆 NAT 映射。**修法**：客户端脚本删除 `flush set`（条目本就有 10 分钟
+   无流量超时）。
+   回归测试：`TestClientNftRulesByServerAddr` 现在断言脚本不含 `flush set`。
+   真机验证：同机两个实例 → 集合里 3 个条目共存、并发下载互不影响。
+
+4. **`handleIncoming` 没有真正忽略 RST**（`session.go`）。原实现先更新
+   `lastSeenAt`、推进 `peerSeq`，之后才因「载荷为空」返回 —— 与
+   AGENTS.md 约束 17 的语义相反：死连接只要被内核 RST 蹭一下，空闲回收就
+   被无限推迟；伪 RST 还能把 `peerSeq` 推到任意值，把后续真数据全判成乱序。
+   **修法**：函数入口直接丢弃 RST（两个字段都不动）。
+
+5. **`brutalController` 数据竞争**（`quic/brutal.go`）。`SetRate` 在锁内替换
+   `entry.cc`，而统计循环在锁外直接读它。改为 `atomic.Pointer[brutalSender]`，
+   `loop` 先 `Load` 再使用。
+
+6. **Windows `OVERLAPPED` 放在栈上**（`windivert_windows.go ioctl`）。
+   `DeviceIoControl` 返回 `ERROR_IO_PENDING` 后内核会**异步写**这个结构，
+   而局部变量的栈帧届时可能已失效（Go 栈会增长/搬移），表现为「Send 成功但
+   Recv 永远阻塞 / 握手超时且无日志」。改为 `wdivHandle` 的字段（堆上），
+   每个方向一个、每次请求前清零。
+
+7. **`runIPTables` 永不返回 error**（`rules.go`），导致
+   `iptablesUnavailable()` 是死代码：缺 iptables / 无权限时用户只看到
+   「写入规则失败」。现在「进程根本起不来」会冒泡，报错带上
+   「需要 root/CAP_NET_ADMIN，或安装 nftables」。
+
+8. **PassWall 补丁包三处**：
+   - `verify/status` 把**所有**匿名 nodes 都算成待修复，而 `apply` 只处理
+     `protocol=flowtls` —— 有非 flowtls 匿名节点时永久「需要修复」；
+     现在只统计 flowtls 节点。
+   - `flowtls_fields.lua` 的 `o = opt(...)` 没有 `local`，会写 PassWall 环境
+     的全局 `o`（1_sing-box.lua 的循环也用它）；已声明 `local o`。
+   - `flowtls_log.lua` 包装器写死 `function(var)` 并只 `orig(var)`，上游给
+     `gen_config` 加参数时会被静默丢弃；改为可变参数转发 `orig(...)`。
+
+#### 删除的死代码
+
+- `flowtls/quic/capped.go`（`cappedBbr` + `windowController`，567 行）：
+  按 `PROJECT_PLAN.md` 已停用（Brutal 取代），且带着一个 2 秒 ticker 的
+  循环让「看起来还在生效」。`statsInterval` / `PathStats` / `LogStats`
+  移到 `brutal.go`（实际使用方）。
+- `rules.go` 的 `checkNftClient` / `checkNftServer` / `chainHasRules`：
+  从未被调用，且靠 `nft list chain` 文本匹配判断（实测输出在 80 列处折行，
+  `@th,48,16 0xf1\n07`，mark 匹配不可靠）。唯一安全做法是每次整批重写
+  （`nft -f` 是原子事务），所以直接删除。
+- `constant/flowtls.go` 的 `ErrFlowTLSNotImplemented`（P0 骨架占位）。
+
+#### 其它
+
+- `udpNext` 按注释所述改为随机起点（原注释写「同 Rust」但实现从 0 开始）。
+- `docs/DESIGN.md` 与实现同步：§2 改为 ISN 低 16 位标记方案（保留
+  IP ID / wscale 两代教训）、§3 握手时序补「pending.ourISN 已带标记」、
+  §4 salt 改 v3 并补 nonce 方向隔离、§5 换成现行 nft 规则（含
+  input 钩子与「不得 flush 集合」的约束）、§7~§10 加「Rust 时代」标注、
+  §1 窗口与 IP ID 描述更新。
+
+#### 真链路验证（本机 ↔ sg1，2026-11-30 16:00~16:06 北京时间）
+
+| 项 | 结果 |
+|---|---|
+| 建连时序 | tcpdump：SYN-ACK `seq X` → 服务端首个数据段 `seq X+1`（相对序号 1:717）**连续** |
+| 出口 IP | `203.0.113.10`（sg1，真实地址见 DEPLOY_CREDENTIALS） |
+| 下载吞吐 | 11.4 MB/s（单流，sg1 100M 上限内）；两实例并发各 5.5 MB/s |
+| UDP（DNS via DATAGRAM） | 204 / 2081 / 2082 三个入口均返回 2 个 answer，RTT 225~285ms |
+| 重连 5 次 | 全部 204，首请求 166~520ms，零 ERROR |
+| nft 集合共存 | 同机两实例 + 多次重连后集合里 3 个源端口条目同时在 |
+| 生产升级 | sg1 `/opt/singbox/sing-box` → rev.20，`check` 通过、systemd active、真实流量正常 |
+
+测试用的 9443 实例与 nft 规则已清理；生产 8443 由 rev.19 直接切到 rev.20
+（备份 `sing-box.bak.1605`）。
+
 ## 2026-11-29 (北京时间)
 
 ### 诊断：把「节点中断」拆成三个独立问题（无协议改动，未升版本）

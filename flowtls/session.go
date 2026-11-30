@@ -829,10 +829,22 @@ func (s *Session) matchPeer(p ParsedPacket) bool {
 // 对应 Rust `handle_incoming`：只处理 ApplicationData 记录，
 // 0x16 的握手表演包直接忽略。
 //
-// **本协议从不发 RST**（只有 SYN/SYN-ACK/ACK/PSH/FIN），所以载荷为空的包
-// （例如对端内核回的 RST）自然在 `parse_records` 后得到零条记录而被丢弃，
-// 不做任何「存活」推断——Rust 也没有。
+// **本协议从不发 RST**（只有 SYN/SYN-ACK/ACK/PSH/FIN），所以收到 RST
+// 只可能来自对端内核或中间设备，必须在函数入口就丢掉：既不推进
+// peerSeq，也不刷新 lastSeenAt（把 RST 当「对端存活」会让死连接被长期
+// 复用，AGENTS.md 约束 17）。
 func (s *Session) handleIncoming(p ParsedPacket) {
+	// **RST 直接忽略，连 lastSeenAt 都不能更新**（AGENTS.md 约束 17）。
+	//
+	// 本协议从不发 RST，所以能收到 RST 只有两种来源：
+	//   - 对端内核（没有对应 socket）；
+	//   - 中间设备伪造。
+	// 两种都不能当成「对端存活」的证据：原实现先更新 lastSeenAt 再判空载荷，
+	// 结果一条已死连接只要被内核 RST 蹭一下，空闲回收就被无限推迟；
+	// 伪 RST 还能把 peerSeq 推到任意值，把后续真数据全判成乱序。
+	if p.Flags&TCPRST != 0 {
+		return
+	}
 	s.lastSeenAt.Store(time.Now().UnixNano())
 
 	s.mu.Lock()

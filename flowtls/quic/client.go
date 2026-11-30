@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -77,7 +78,12 @@ type Client struct {
 	// 必须在 Close 时关闭，否则每条重连都会泄漏一个协程。
 	winCtl *brutalController
 
-	// udpNext 是 UDP session id 分配器（随机起点，同 Rust）。
+	// udpNext 是 UDP session id 分配器。
+	//
+	// **随机起点，与 Rust 一致**：session id 是线上的 u32，从固定值起步
+	// 会让同一条密码的两个客户端（服务端按连接隔离，本来不冲突）在抓包
+	// 上呈现同一个模式；随机起点不增加成本，且与 Rust `udp_next` 的初始
+	// 取值方式相同。
 	udpNext atomic.Uint32
 	// udpRoutes 是下行路由表：session → 该会话的投递对象。
 	udpRoutes sync.Map // map[uint32]*udpSession
@@ -129,6 +135,7 @@ func NewClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	winCtl.Attach(conn)
 
 	c := &Client{session: session, transport: transport, conn: conn, winCtl: winCtl}
+	c.udpNext.Store(mrand.Uint32())
 	if err := c.negotiateBandwidth(dialCtx, nonzeroBPS(opts.ReceiveBPS)); err != nil {
 		_ = c.Close()
 		return nil, err

@@ -21,8 +21,11 @@ IP 头(20) | TCP 头(20) | 17 03 03 | len(2) | nonce(12) | AES-128-GCM(QUIC 数�
   Crypto Extension 的服务器上慢 5.2 倍（6753ns vs 1305ns/包，见
   `flowtls/codec_bench_test.go`）。nonce(12)/tag(16) 长度两者相同，
   所以从 v2 到 v3 **只换了算法与密钥长度（32→16 字节），布局一字未变**。
-- TCP flags 使用 PSH+ACK，窗口固定 65535，seq/ack 按字节数推进。
-- IP ID 在 `0xF100~0xF1FF` 内递增（**仅作外观**，真实链路上会被运营商 NAT 改写为 0，不能用于分流）。
+- TCP flags 使用 PSH+ACK，seq/ack 按字节数推进。
+- 通告窗口随未读包数变化（`AdvertisedWindow`：16MB 接收缓冲减去已收未消费的
+  字节，再换算回未缩放值，空载 32768）——恒为 65535 是明显的伪造特征。
+- IP ID 是每会话的**随机起始值 + 每包递增**，不承载任何标记（真实 Linux 用
+  per-destination 计数器）。早期「IP ID 在 `0xF100~0xF1FF` 内递增」已废弃。
 - 后续包每包额外开销 37 字节，首包 54 字节；QUIC 初始 MTU 1332，加上外层后总包约 1417/1434，仍不分片。
 - **首包头只在鉴权完成前携带**：客户端在收到服务端第一个能解开的包之前，每个包都带
   `ver + authID`（QUIC Initial 丢包重传时仍能被服务端识别）；确认可达后不再携带。
@@ -96,54 +99,71 @@ AEAD 算法 / AAD 组成 / nonce 布局 / 记录头格式都会让门禁变红�
 
 ## 2. 伪包识别（重要）
 
-### 2.1 历史教训：IP ID 不可靠
+> **现行实现（rev.17 起，2026-11-28）：TCP ISN 低 16 位标记**。
+> 本节早期的 wscale=12 方案与更早的 IP ID 方案都已废弃，下面只保留教训。
+> 权威实现：`flowtls/packet.go` 的 `---- TCP ISN 分流标记 ----`、
+> `flowtls/mark.go`（派生）与 `flowtls/rules.go`（内核规则）。
 
-早期版本用 `IP ID == 0xF107` 识别自己的包，实测有三类问题：
+### 2.1 历史教训：IP ID 与 wscale 都不可靠
 
-1. 部分运营商 NAT 会把 IP ID 改写为 `0x0000`；
+**IP ID（最早做法）**：用 `IP ID == 0xF107` 识别自己的包，实测三类问题：
+
+1. 部分运营商 NAT 会把 IP ID 改写（RFC 6528 要求它做防侧信道 hash，
+   多数 NAT / 云网关实现得更粗暴，直接随机化）；
 2. 掩码匹配 `& 0x1E00 == 0x1E00` 本身有 **1/16 误命中率**：
    真实浏览器的随机 IP ID 每 16 个就有 1 个命中，服务端会给它回一个
    伪 SYN-ACK，与内核（伪装站）的 SYN-ACK 抢同一四元组；
 3. u32 规则依赖 DF 位，某些路径会清掉它。
 
-**实测后果**（2026-11-14，双端抓包）：客户端同时收到两个不同 ISN 的
-SYN-ACK（内核 `10.0.0.10` 与 flowtls `203.0.113.10` 各一个）。
-客户端取到内核那个后，后续所有伪数据包的 ack 全错，表现为
-**偶发约 3×RTT 的握手延迟（73ms → 214ms）与连接状态抖动**。
+**wscale=12（第二代）**：TCP 选项是端到端字段、NAT 不改写，但它要求
+wscale 必须做得和真实 Linux 一样（9~10）才不像伪造，一旦改成真实的
+就失去了识别能力；且「wscale=12」本身就是一条可写死的 DPI 规则。
 
-### 2.2 现行方案：wscale = 12
-
-伪 SYN / SYN-ACK 的 TCP 选项固定为：
+**实测后果**（2026-11-28 三角测量，同一客户端二进制只换目标）：
 
 ```
-MSS 1460 | SACK permitted | TS | NOP | wscale 12
+家宽 198.51.100.7 → tk3:8443     IP ID 保留      隧道正常
+hk1 203.0.113.10  → sg1:8443     IP ID 保留      隧道正常
+hk1 203.0.113.10  → tk3:8443     IP ID 被随机化  握手超时
 ```
 
-- **TCP 选项是端到端字段，NAT / 云网关不改写**（实测同一路径上 MSS 会被
-  clamp 成 1400，wscale 原样保留）；
-- 真实 Linux 的 wscale 是 7~10（常见 9），12 在真实栈上极小概率出现；
-- 只在 SYN / SYN-ACK 里携带，稳态数据包外观不受影响。
+同一台 hk1、同一条出向链路，差别只在中间路径有没有改写 IP ID 的设备。
+一旦被改写：规则不命中 → 伪包进内核 → 内核回 SYN-ACK/RST → 隧道彻底不通，
+且两端日志毫无线索。
+
+### 2.2 现行方案：TCP ISN 低 16 位标记
+
+需要同时满足三条：① 中间设备绝不改写；② 不改变协议语义；
+③ 内核能静态匹配。
+
+| 字段 | ①不被改写 | ②语义无影响 | ③可静态匹配 |
+|---|---|---|---|
+| IP ID | ✗ 会被随机化 | ✓ | ✓ |
+| TCP 窗口 | △ NAT 可能改 | ✓ | ✓ |
+| wscale | ✗ 必须像真 Linux | ✓ | ✓ |
+| TCP 时间戳 | ✓ | △ 改了解破坏 PAWS | △ nft 要算选项偏移，脆弱 |
+| **TCP 序列号 ISN** | **✓ 改了 TCP 就废了** | **✓** | **✓** |
+
+- 标记由 `HKDF-SHA256(password, "flowtls isn mark v1")` **派生**：两端自动一致、
+  部署间自动不同；服务端为**每条**凭据各派生一个，全部纳入识别范围。
+- 只写在 **SYN 一个包**上（`ApplyISNMark` 覆盖低 16 位，保留高 16 位随机性）；
+  后续数据包的 seq 从 `ISN+1` 正常递增，低位立即打散，DPI 无法静态命中。
+- **服务端回 SYN-ACK 时把自己这一侧的 ISN 也打上同一标记**（客户端据此确认
+  对面是我们的服务端），后续数据包的 seq 从它 + 1 连续推进。
+- 数据包不靠标记：靠 nft **动态集合**（键 `ip saddr . tcp sport`，超时 10 分钟、
+  每条命中都刷新）。真实浏览器不命中任何标记规则，落到 `notrack` 兜底
+  （`nf_nat_inet_fn()` 在无 conntrack 条目时直接 `NF_ACCEPT`，这也是抗劫持的硬保证）。
 
 服务端两处判断，缺一不可：
 
 | 位置 | 判断 |
 |---|---|
-| `listener.go handlePacket` | `p.WScale == 12` 才当作伪 SYN，否则**交给内核**（伪装站） |
-| `rules.go ServerRules` | raw PREROUTING 按 `--tcp-flags SYN,ACK SYN` + u32 偏移 56 = `0x0103030c` DROP |
+| `listener.go handlePacket` | 纯 SYN 且 `ISNMarkOf(p.Seq)` 命中任一凭据派生值才当伪 SYN |
+| `rules.go nftServerScript` | raw prerouting：`tcp flags syn @th,48,16 <mark>` → 记账 + DROP |
 
-u32 的偏移推导（IP 头 20 + TCP 基础头 20 = 40）：
-
-```
-偏移 40: 02 04 05 b4   MSS 1460
-偏移 44: 04 02         SACK permitted
-偏移 46: 08 0a ...     时间戳
-偏移 56: 01 03 03 0c   NOP + wscale=12   ← 匹配这四个字节
-```
-
-IP ID 规则保留为**辅助**：数据包（带载荷）不经过运营商 NAT 的改写路径时
-它仍然有效，属于双保险。
-
-数据包不参与识别：它们靠四元组查表，只有已鉴权会话才存在表项。
+nft 的 **`@th` 偏移单位是 bit**（`@th,48,16` 读 TCP 头第 48 位起的 16 位，
+即序列号低 16 位；写成 `@th,32,16` 会读到高 16 位，规则永不命中）。
+iptables 回落路径用 `-m u32 "24&0x0000FFFF=0x<mark>"`（字节偏移 24 = 序列号）。
 
 ## 3. 握手时序（标准三次握手）
 
@@ -152,51 +172,94 @@ IP ID 规则保留为**辅助**：数据包（带载荷）不经过运营商 NAT
 
 ```
 客户端                                  服务端
-  │── SYN（wscale=12, ISN=c_isn）──────▶│  记录 c_isn，立即回 SYN-ACK
-  │◀──────── SYN-ACK（ISN=s_isn）───────│  记录 s_isn
-  │── ACK（seq=c_isn+1, ack=s_isn+1）──▶│
-  │── 伪 ClientHello（16 03 01 + SNI）─▶│
-  │── QUIC Initial（17 03 03 封装）────▶│  endpoint.handle → NewConnection
-  │◀──────── 伪 ServerHello + 数据 ─────│  复用 s_isn，seq 连续
+  │── SYN（ISN=c_isn | mark）─────────────▶│  记录 c_isn，立即回 SYN-ACK
+  │◀──────── SYN-ACK（ISN=s_isn | mark）───│  记录 s_isn（已带标记）
+  │── ACK（seq=c_isn+1, ack=s_isn+1）───▶│
+  │── 伪 ClientHello（16 03 01 + SNI）──▶│
+  │── QUIC Initial（17 03 03 封装）────▶│  → QUIC 握手
+  │◀──────── 伪 ServerHello + 数据 ──────│  seq 从 s_isn+1 连续推进
 ```
 
 关键点：
 
-- 服务端在收到 SYN 时就把 ISN 记入 `syn_isns`，`NewConnection` 时复用同一个值，**不重复发 SYN-ACK**；
-- 客户端在 `awaiting_syn_ack` 期间不调用 `drain_transmits`，保证握手完成前不产生任何数据包；
-- 代价是建连多 1 个 RTT（约 70ms），之后所有请求在这条 QUIC 长连接上开新流，不再握手。
+- 服务端在收到 SYN 时就把 ISN 记入 `pending`（`synState.ourISN`，**已是打标后的值**），
+  首包到达时用 `ourISN+1` 作为会话首字节 seq —— 必须与线上 SYN-ACK 的 `seq+1`
+  完全相等，否则服务端→客户端的字节流从第一个数据包起就不连续（rev.19 及更早的 bug，
+  rev.20 修复）；
+- 重传 SYN 复用同一 ISN（真实 TCP 行为）；换凭据（标记变化）时重新随机；
+- 客户端在 `awaitingSYNACK` 期间不发送任何 QUIC 数据，保证握手完成前不产生数据包；
+- 代价是建连多 1 个 RTT（约 70~140ms），之后所有请求在这条 QUIC 长连接上开新流，不再握手。
 
 ## 4. 鉴权
 
 详见 1.2。要点：
 
-- 密钥与身份标识都由 HKDF-SHA256 从密码派生，salt 为 `flowtls-faketcp-v2`；
+- 密钥与身份标识都由 HKDF-SHA256 从密码派生，salt 为 `flowtls-faketcp-v3`
+  （v2 时代的 `-v2` salt 已随 ChaCha20-Poly1305 一起废弃）；
 - 身份标识（authID，16 字节）明文出现在首包，仅用于服务端查表；
 - 真正的鉴权是首包的 AEAD 认证：认证失败静默丢弃，不回任何响应；
-- 后续包不再携带身份，靠连接自身持有的密钥解密。
+- 后续包不再携带身份，靠连接自身持有的密钥解密；
+- 发送侧 nonce = 4 字节随机前缀 + 8 字节计数器，计数器**初值随机**且按方向
+  分半区（服务端高位为 1、客户端为 0），避免同一密钥下两个方向撞 nonce。
 
 ## 5. 端口分流
 
 | 流量 | 处理 |
 |---|---|
-| 真实 SYN（wscale 8~9） | 内核 TCP → rustls 真证书 → 内置 HTML 网站 |
-| 伪 SYN（wscale=12） | iptables raw 表 DROP（阻止内核回 SYN-ACK）+ raw socket 记录 ISN 并回 SYN-ACK |
-| 伪数据包 | raw socket 验签 → QUIC；内核侧会回 RST，客户端 iptables 将其丢弃 |
-| 其它垃圾包 | 内核 TCP 处理，网站返回正常响应或 RST |
+| 真实 SYN（ISN 低位不命中标记） | 内核 TCP → 真证书 → 伪装网站 |
+| 伪 SYN（ISN 低 16 位命中标记） | nft raw prerouting DROP（阻止内核回 SYN-ACK）+ raw socket 回 SYN-ACK |
+| 伪数据包（四元组在动态集合里） | nft raw prerouting DROP + raw socket 验签 → QUIC |
+| 其它垃圾包 | nft `notrack` 交给内核，网站返回正常响应或 RST |
 
-服务端 iptables 规则（两条，顺序即优先级）：
+**nft 是主路径，iptables 只是回落**（OpenWrt 22.03+ 是 fw4/nftables，
+`xtables-legacy` 的表不在 hook 链上）。服务端脚本（`flowtls/rules.go`
+的 `nftServerScript`）：
 
-```bash
-# 伪 SYN：按 TCP 序列号低 16 位匹配（rev.17 起）
-# 序列号在 IP 头偏移 24（无 IP 选项时 TCP 头从 20 开始，seq 在 TCP 头内偏移 4）
-# nft 写法（主路径）：tcp flags syn @th,48,16 <mark>
-iptables -t raw -A PREROUTING -p tcp --dport 8443 --syn \
-  -m u32 --u32 "24&0x0000FFFF=0x<mark>" \
-  -m recent --name flowtls_8443 --set -j DROP
-# 同一条流的后续数据包（靠 recent 列表，粒度是源 IP）
-iptables -t raw -A PREROUTING -p tcp --dport 8443 \
-  -m recent --name flowtls_8443 --rcheck -j DROP
+```nft
+table inet flowtls
+set ft_8443 { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }
+chain in_8443 { type filter hook prerouting priority raw; policy accept;
+  # 1. 我们的纯 SYN：记下四元组，然后 DROP（内核看不见 → 不会抢答）
+  fib daddr type local tcp dport 8443 tcp flags syn @th,48,16 <mark> \
+      update @ft_8443 { ip saddr . tcp sport } drop
+  # 2. 该流后续的数据包：按集合 DROP，并刷新条目（否则长连接 10 分钟后丢保护）
+  fib daddr type local tcp dport 8443 ip saddr . tcp sport @ft_8443 \
+      update @ft_8443 { ip saddr . tcp sport } drop
+  # 3. 其它（真实浏览器）：notrack 交给内核 → 伪装站正常工作
+  fib daddr type local tcp dport 8443 notrack
+}
+chain out_8443 { type filter hook output priority raw; policy accept;
+  tcp sport 8443 notrack    # 我们发出的伪包不进 conntrack（否则 fw4 判 invalid，sendto 报 EPERM）
+}
 ```
+
+iptables 回落路径（老固件）用 `-m u32 "24&0x0000FFFF=0x<mark>"` + `-m recent`，
+粒度是源 IP（recent 不支持端口），只在没有 nft 时使用。
+
+客户端规则按**服务端地址**匹配（源端口动态分配，不能作为规则依据）：
+
+```nft
+chain cout_<server> { type filter hook output priority raw; policy accept;
+  ip daddr <server> tcp dport 8443 tcp flags syn @th,48,16 <mark> \
+      update @cft_... { ip daddr . tcp sport }     # 记账（不丢弃：SYN 必须真的发出去）
+  ip daddr <server> tcp dport 8443 tcp flags & rst == rst drop   # 挡内核回的 RST
+  ip daddr <server> tcp dport 8443 notrack
+}
+chain cin_<server> { type filter hook input priority raw; policy accept;
+  ip saddr <server> tcp sport 8443 ip saddr . tcp dport @cft_... \
+      update @cft_... { ip saddr . tcp dport } drop   # 挡内核处理回程包，同时续期
+}
+```
+
+**入向必须挂 `input` 钩子，不能挂 `prerouting`**：prerouting 阶段（早于
+dstnat）看到的回程包目的地址仍是本机 WAN 地址，`fib daddr type local` 对
+「本机回程」与「替 LAN 转发的回程」同时成立，一条都区分不出来（实测两条
+规则计数相同）。漏了这条，路由器会把它替 LAN 客户端转发回来的 SYN-ACK 一并
+DROP，表现为「LAN 客户端握手超时，而两端日志都正常」。
+
+**客户端重写规则时绝不能 flush 动态集合**：集合名按「服务端地址 + 端口」
+生成，同机所有去同一服务端的实例共享它，而 `EnsureClient` 在每次重连时都会
+执行 —— flush 一次就会清掉其它隧道的条目，它们的回程包立刻失去保护。
 
 **为什么不是 IP ID（早期做法）**：IP ID 会被中间设备随机化
 （RFC 6528 的防侧信道要求），一旦被改写这条规则永远不命中，
@@ -204,16 +267,6 @@ iptables -t raw -A PREROUTING -p tcp --dport 8443 \
 TCP 序列号没有任何设备会改写（改了 TCP 就废了）。
 完整字段对比与实测证据见 `flowtls/packet.go` 的
 `---- TCP ISN 分流标记 ----`。
-
-客户端规则（IP ID 只在反方向使用，可靠）：
-
-```bash
-# 1. 阻止内核对服务端 SYN-ACK 自动回 RST
-iptables -A OUTPUT -p tcp --sport 44300 --tcp-flags RST RST -j DROP
-# 2. 服务端发来的包交给 raw 层，内核不要处理
-iptables -A INPUT -p tcp --sport 8443 \
-  -m u32 --u32 "0x4&0xff00ffff=0x1e004000" -j DROP
-```
 
 ## 6. 流协议
 
@@ -311,6 +364,16 @@ UDP 不走 QUIC 流，走 **RFC 9221 DATAGRAM 扩展**。设计目标是与 hyst
 
 ## 7. 流控与背压
 
+> **时代标注（rev.20）**：本节以下（§7~§10）描述的是 **Rust 实现（quinn-proto）** 的
+> 内部机制，保留作为设计论证。现行 Go 实现的对应物：
+>
+> - 拥塞控制用 **Brutal**（`flowtls/quic/brutal.go`，与 hysteria2 同一份），
+>   速率由 `up_mbps` / `down_mbps` 建连时协商；
+> - 早期的 BBR + 自适应窗口（`cappedBbr`/`windowController`）已停用，
+>   并在 rev.20 删除（`flowtls/quic/capped.go` 已移除）；
+> - 接收组装器限制由 quic-go 自己管理（`receiveWindow` 16MB / 单流 4MB 已按
+>   其 MAX_CHUNKS 约束取安全值），不再需要应用层反算。
+
 ### 接收侧（quinn 硬限制）
 
 quinn-proto 的接收组装器有硬编码常量 `MAX_CHUNKS = 1024`，
@@ -366,6 +429,11 @@ quinn-proto 的接收组装器有硬编码常量 `MAX_CHUNKS = 1024`，
 本地监听（1080/8080/8443）不会重复绑定端口。
 
 ## 10. 与 quinn-proto 的对接
+
+> **时代标注（rev.20）**：本节是 Rust 实现的对接细节。Go 侧改用 `quic-go`：
+> 一条伪造 TCP 会话一个 `quic.Transport`，服务端用 `Listen`、客户端用 `Dial`；
+> 关闭顺序必须「先关 Session 再关 Transport」（Transport 的 reader 阻塞在
+> `Session.ReadFrom` 上）。具体见 `flowtls/quic/client.go` / `server.go`。
 
 - `quinn_proto::Endpoint::new(EndpointConfig, Some(ServerConfig), false, None)`
 - 入向：`endpoint.handle(now, client_addr, None, None, BytesMut, &mut buf)`

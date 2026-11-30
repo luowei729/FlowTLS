@@ -23,6 +23,7 @@ package quic
 // 比千兆少一截。之前把这个数误写成 100 Mbps，是把字节当成了比特。
 
 import (
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,48 @@ import (
 // 1 Gbps = 125_000_000 字节/秒。窗口仍按实测 RTT 算
 // （窗口 = 速率 × RTT × 2 ÷ 送达率），所以 RTT 变了不用改这个数。
 const defaultBrutalRate uint64 = 1_000_000_000 / 8
+
+// statsInterval 是统计采样周期（与 Rust 的 2 秒一致）。
+//
+// 原定义在 capped.go（windowController 的自适应循环）里；rev.20 删除
+// 已停用的 cappedBbr/windowController 后，只剩 Brutal 的统计循环用它。
+const statsInterval = 2 * time.Second
+
+// PathStats 是一次采样周期内的 QUIC 路径统计（对应 Rust 的「QUIC 路径统计」日志）。
+type PathStats struct {
+	// Remote 是本条连接的对端地址（多客户端时用于归属 RTT）。
+	Remote string
+	// RTT 是最近一次 RTT 采样；SmoothedRTT / MinRTT 是平滑值与最小值。
+	RTT         time.Duration
+	SmoothedRTT time.Duration
+	MinRTT      time.Duration
+	// SentPackets / LostPackets 是累计计数（不是本周期增量）。
+	SentPackets uint64
+	LostPackets uint64
+	// LossPct 是本采样周期的丢包率百分数（0~100）。
+	LossPct uint64
+	// WinCap 是当前发送速率（字节/秒）。Brutal 下它是协商结果
+	// min(本端 up, 对端 down)，不再是配置原值。
+	WinCap uint64
+	// Cwnd / InFlight 是拥塞窗口与在途字节。
+	Cwnd     uint64
+	InFlight uint64
+	// Conns 是参与统计的连接数。
+	Conns int
+}
+
+// LogStats 是给**联调工具**用的默认统计输出（对应 Rust 的 INFO 日志行）。
+//
+// 它直接走标准库 log，因此**绕过宿主的 log.level**——只允许在
+// `cmd/ftdial`、`cmd/ftserver` 这类不依赖 sing-box 的工具里使用。
+// sing-box 适配层必须传自己的 OnStats（走 logger.Debug），
+// 否则即使配置 `"level": "error"` 也会每 2 秒刷一行。
+func LogStats(s PathStats) {
+	log.Printf("flowtls: QUIC 路径统计 peer=%s rtt=%v cwnd=%dB inflight=%dB "+
+		"sent=%d lost=%d loss_pct=%d win_cap=%d conns=%d",
+		s.Remote, s.RTT.Round(time.Millisecond), s.Cwnd, s.InFlight,
+		s.SentPackets, s.LostPackets, s.LossPct, s.WinCap, s.Conns)
+}
 
 // brutalSender 给 Brutal 补上统计用的计数。
 //
@@ -99,7 +142,13 @@ type brutalController struct {
 // brutalEntry 是一条连接和它的控制器。
 type brutalEntry struct {
 	conn *quicgo.Conn
-	cc   *brutalSender
+	// cc 是当前生效的控制器，**必须用 atomic 访问**。
+	//
+	// SetRate 会在带宽协商完成后把它换成新的 brutalSender（BrutalSender
+	// 的速率是构造时写死的，没有修改入口）；而 loop 每 2 秒在锁外读它
+	// 取丢包计数与速率。普通字段在这种并发下是数据竞争（-race 会报），
+	// 虽然实际平台上字长对齐读不会撕裂，但读到旧控制器就会让统计串错。
+	cc atomic.Pointer[brutalSender]
 
 	// prevSent / prevLost 是该连接上一次采样时的累计值，
 	// 用于算它**自己**在本周期的丢包率（理由见 connEntry 同名字段）。
@@ -152,7 +201,7 @@ func (c *brutalController) SetRate(conn *quicgo.Conn, bps uint64) {
 	conn.SetCongestionControl(cc)
 	c.mu.Lock()
 	if e := c.conns[conn]; e != nil {
-		e.cc = cc
+		e.cc.Store(cc)
 	}
 	c.mu.Unlock()
 }
@@ -170,7 +219,9 @@ func (c *brutalController) attachAt(conn *quicgo.Conn, bps uint64) {
 		c.mu.Unlock()
 		return
 	}
-	c.conns[conn] = &brutalEntry{conn: conn, cc: cc}
+	e := &brutalEntry{conn: conn}
+	e.cc.Store(cc)
+	c.conns[conn] = e
 	c.mu.Unlock()
 }
 
@@ -224,12 +275,17 @@ func (c *brutalController) loop() {
 		}
 
 		for _, e := range entries {
+			cc := e.cc.Load()
+			if cc == nil {
+				// 理论上不可达（attachAt 先 Store 再入表），防御性跳过。
+				continue
+			}
 			s := e.conn.ConnectionStats()
 
 			// 本连接自己的周期增量（不打印全局聚合值，否则同一次采样的
 			// 所有连接会显示同一个丢包率，见 connEntry 的注释）。
 			sent := s.PacketsSent
-			lost := e.cc.lostPackets.Load()
+			lost := cc.lostPackets.Load()
 			var dSent, dLost uint64
 			if sent > e.prevSent {
 				dSent = sent - e.prevSent
@@ -254,9 +310,9 @@ func (c *brutalController) loop() {
 				LossPct:     uint64(loss * 100),
 				// WinCap 在 Brutal 下表示这条连接当前的发送速率（字节/秒）。
 				// 协商之后它是 min(本端 up, 对端 down)，不再是配置原值。
-				WinCap:   e.cc.rate(),
-				Cwnd:     uint64(e.cc.GetCongestionWindow()),
-				InFlight: e.cc.lastInFlight.Load(),
+				WinCap:   cc.rate(),
+				Cwnd:     uint64(cc.GetCongestionWindow()),
+				InFlight: cc.lastInFlight.Load(),
 				Conns:    len(entries),
 			})
 		}

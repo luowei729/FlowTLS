@@ -198,6 +198,13 @@ func TestClientNftRulesByServerAddr(t *testing.T) {
 	if outA == outB || inA == inB {
 		t.Fatalf("不同服务端应有不同链名：%s/%s vs %s/%s", outA, inA, outB, inB)
 	}
+	// **客户端脚本绝不能 flush 动态集合**：集合按「服务端地址 + 端口」命名，
+	// 同一台机器上所有去同一服务端的实例共享它，而 EnsureClient 在每次
+	// 重连（Dial）时都会执行。flush 一次就会清掉同机其它隧道的条目，
+	// 它们的回程包立刻失去 input 侧保护、内核开始回 RST。
+	if strings.Contains(script, "flush set") {
+		t.Fatalf("客户端脚本不得 flush 集合（会清掉同机其它隧道的条目）：\n%s", script)
+	}
 }
 
 // TestClientIngressUsesInputHook 钉住「客户端入向规则挂在 input 钩子」。

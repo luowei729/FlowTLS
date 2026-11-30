@@ -122,6 +122,56 @@ func TestMaintainLoopHonorsIdleTimeout(t *testing.T) {
 	}
 }
 
+// TestSYNACKSeqMatchesSessionStart 钉住「线上 SYN-ACK 的 seq+1 == 会话首字节 seq」。
+//
+// 回归用例（rev.19 及更早）：handleSYN 把**打标记前**的随机值存进
+// pending.ourISN，却在发送时才对局部变量 ApplyISNMark 并写进 SYN-ACK。
+// handleFirstPacket 用 pending.ourISN+1 作为会话首字节 seq，于是：
+//
+//	线上 SYN-ACK: seq = <随机高16位> | 0xF107
+//	服务端首字节: seq = <随机高16位> | <随机低16位> + 1
+//
+// 两条完全不同的流。约一半概率第二条 < 第一条，客户端
+// handleIncoming 的 `next-peerSeq < 0x8000_0000` 永远不成立，
+// peerSeq 整条连接不前进。虽然当前没有任何代码读 p.Ack（纯外观字段），
+// 但这是可被抓包器直接判定的协议违规（新连接立即乱序/重叠）。
+func TestSYNACKSeqMatchesSessionStart(t *testing.T) {
+	l := newTestListener()
+	const mark uint16 = 0xF107
+	l.isnMarks = []uint16{mark}
+	addr := netip.MustParseAddrPort("203.0.113.7:44300")
+
+	l.handleSYN(addr, ParsedPacket{
+		Src: addr.Addr(), SrcPort: addr.Port(), Seq: 0x11223344, Flags: TCPSYN,
+	}, mark)
+
+	st, ok := l.pending[addr]
+	if !ok {
+		t.Fatal("pending 未登记")
+	}
+	// pending.ourISN 就是线上 SYN-ACK 的 seq（handleSYN 原样用它构包），
+	// 所以它必须已经带上标记。
+	if got := ISNMarkOf(st.ourISN); got != mark {
+		t.Fatalf("pending.ourISN=%#08x 未携带标记 %#x：SYN-ACK 与"+
+			"会话首字节 seq（ourISN+1）会错位", st.ourISN, mark)
+	}
+	// 重传同一个 SYN：必须复用完全相同的 ISN（真实 TCP 的行为）。
+	first := st.ourISN
+	l.handleSYN(addr, ParsedPacket{
+		Src: addr.Addr(), SrcPort: addr.Port(), Seq: 0x11223344, Flags: TCPSYN,
+	}, mark)
+	if got := l.pending[addr].ourISN; got != first {
+		t.Fatalf("重传 SYN 必须复用同一 ISN：%#08x → %#08x", first, got)
+	}
+	// 换了凭据（标记变化）：不能复用旧 ISN，否则线上标记是旧的。
+	l.handleSYN(addr, ParsedPacket{
+		Src: addr.Addr(), SrcPort: addr.Port(), Seq: 0x11223344, Flags: TCPSYN,
+	}, 0x1234)
+	if got := ISNMarkOf(l.pending[addr].ourISN); got != 0x1234 {
+		t.Fatalf("换凭据后 ISN 标记应为 0x1234，得到 %#x", got)
+	}
+}
+
 // TestISNMarkOf 钉住 ISN 标记的提取语义。
 //
 // 标记占满低 16 位（不像旧的 IP ID 只能用高字节），所以 0x0000 之外

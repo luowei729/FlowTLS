@@ -85,7 +85,13 @@ return function(orig)
 		return "warn"
 	end
 
-	return function(var)
+	-- 包装器必须用**可变参数**转发。
+	--
+	-- PassWall 上游会改 gen_config 的签名（例如后来多了第二个参数）；
+	-- 写死 `function(var)` 并只 `orig(var)` 会把多出来的参数静默丢掉，
+	-- 而这类错误不会有任何日志，只表现为「某类节点配置生成得不对」。
+	return function(...)
+		local var = ...
 		-- 开关文件不存在时**完全不动** var，行为与没打补丁时一致。
 		if enabled() and type(var) == "table" then
 			-- 只在 PassWall 自己关掉了日志时接管；用户显式开了日志的
@@ -96,6 +102,6 @@ return function(orig)
 				var["loglevel"] = level()
 			end
 		end
-		return orig(var)
+		return orig(...)
 	end
 end

@@ -17,8 +17,4 @@ const TypeFlowTLS = "flowtls"
 // "unknown inbound type"，看不出是「没开 build tag」还是「type 拼错了」。
 var ErrFlowTLSNotIncluded = E.New(`flowtls is not included in this build, rebuild with -tags with_flowtls`)
 
-// ErrFlowTLSNotImplemented 标记 P0 骨架阶段：已注册但传输层还没落地。
-// P2/P4 完成后应删除。
-var ErrFlowTLSNotImplemented = E.New(`flowtls is registered but the transport layer is not implemented yet`)
-
 var ErrFlowTLSRequirePassword = E.New("flowtls: password is required")

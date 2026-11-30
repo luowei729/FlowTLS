@@ -22,8 +22,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	mrand "math/rand/v2"
 	"sync/atomic"
 )
 
@@ -89,7 +91,14 @@ type Codec struct {
 	authID [AuthIDLen]byte
 	// noncePrefix 是发送侧 nonce 的 4 字节固定前缀，进程启动时随机生成。
 	// 与下面的 64 位计数器拼成 12 字节 nonce：同一密钥下计数器严格单调，
-	// nonce 永不重复；前缀只用来降低「不同会话重启后计数器从 0 开始」撞车的概率。
+	// nonce 永不重复。
+	//
+	// **计数器初值也必须是随机的**（见 nonceCtrInit）：只用 4 字节前缀
+	// 区分不同进程时，每条连接（客户端每次重连都会新建 codec）只有
+	// 2^32 种前缀。N 次重连后撞前缀的概率约 N²/2³³ —— 一万次约 1.2%，
+	// 十万次几乎必然，而两边都是从 0 开始计数，撞前缀就等于 GCM nonce
+	// 复用（可恢复明文与认证密钥）。把随机性扩到 12 字节后碰撞概率
+	// 降到 2⁻⁹⁶ 量级。
 	noncePrefix [4]byte
 	// sendCtr 是发送侧 nonce 计数器。
 	//
@@ -127,6 +136,8 @@ type Codec struct {
 func NewClientCodec(password string) (*Codec, error) {
 	c := deriveCodec(password)
 	c.sendFirstHeader = true
+	// 客户端占计数器低半区（见 nonceCtrInit）。
+	c.sendCtr.Store(nonceCtrInit(false))
 	return c, nil
 }
 
@@ -138,7 +149,37 @@ func NewServerCodec(password string) (*Codec, error) {
 	c.sendFirstHeader = false
 	// 服务端不需要「等待确认」，直接置位避免多一次判断
 	c.established.Store(true)
+	// 服务端占计数器高半区（见 nonceCtrInit）。
+	c.sendCtr.Store(nonceCtrInit(true))
 	return c, nil
+}
+
+// nonceCtrInit 生成发送侧 nonce 计数器的初始值。
+//
+// 两个要求：
+//
+//  1. **随机起点**：每条连接（客户端每次重连新建 codec）都从随机值起算，
+//     把 nonce 的随机性从 32 位（仅前缀）扩到 96 位。只靠 4 字节前缀时，
+//     一万次重连撞前缀的概率约 1.2%，那等于 GCM nonce 复用。
+//  2. **方向隔离**：两端用同一个 AEAD 密钥（同一个 password 派生），
+//     如果两个方向的计数器区间可能重叠，同一前缀下就会撞 nonce。
+//     服务端固定用高半区（最高位置 1）、客户端固定用低半区（最高位置 0），
+//     两个方向永远不可能碰。计数器回绕需要 2⁶³ 个包，按 10 万 pps
+//     算也要 290 万年，实际不可达。
+func nonceCtrInit(server bool) uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand 在 Linux/Windows 上不会失败；真失败时退回数学随机，
+		// 至少保证进程能起来（随机起点只需不可预测，不要求密码学强度）。
+		binary.BigEndian.PutUint64(b[:], uint64(mrand.Uint32())<<32|uint64(mrand.Uint32()))
+	}
+	v := binary.BigEndian.Uint64(b[:])
+	if server {
+		v |= 1 << 63
+	} else {
+		v &^= 1 << 63
+	}
+	return v
 }
 
 // hkdfSalt 是本协议所有 HKDF 派生的公共 salt。

@@ -629,11 +629,26 @@ func (l *Listener) handleSYN(client netip.AddrPort, p ParsedPacket, isnMark uint
 	//
 	// 真实 TCP 对重传的 SYN 回**一模一样**的 SYN-ACK（ISN 不变），
 	// 客户端才能用同一个 ACK 完成握手。
+	//
+	// **ISN 必须在存入 pending 之前就把标记打上**：会话的首字节 seq 取自
+	// `pending.ourISN + 1`（见 handleFirstPacket），必须与线上 SYN-ACK 的
+	// `seq + 1` 完全相等，否则服务端→客户端的 TCP 字节流从第一个数据包起
+	// 就不连续（客户端会把它当乱序/重叠段，约一半概率判定为序号回退，
+	// 从此 peerSeq 不再前进）。
+	// 复用条件里必须带 `st.isnMark == isnMark`：同一四元组换了凭据时
+	// 标记会变，旧 ISN 的低 16 位属于另一个标记，不能再复用。
 	var isn, ts uint32
-	if st, ok := l.pending[client]; ok && now.Sub(st.at) < synStateTTL {
+	st, hasPending := l.pending[client]
+	if hasPending && now.Sub(st.at) < synStateTTL && st.isnMark == isnMark {
 		isn, ts = st.ourISN, st.ts
 	} else {
 		isn, ts = randomUint32(), randomUint32()
+		if isnMark != 0 {
+			// 自己这一侧的 ISN 也带上标记：客户端若按 ISN 通道识别回程包
+			// （中间设备把 IP ID 改写掉的那种场景），必须能在这个 SYN-ACK 上
+			// 看到它。isnMark 为 0 表示客户端没走 ISN 通道，保持纯随机。
+			isn = ApplyISNMark(isn, isnMark)
+		}
 	}
 	l.pending[client] = &synState{
 		peerISN: p.Seq,
@@ -662,12 +677,8 @@ func (l *Listener) handleSYN(client netip.AddrPort, p ParsedPacket, isnMark uint
 	if !srcIP.IsValid() {
 		srcIP = l.raw.localIP
 	}
-	// 自己这一侧的 ISN 也带上标记：客户端若按 ISN 通道识别回程包
-	// （中间设备把 IP ID 改写掉的那种场景），必须能在这个 SYN-ACK 上
-	// 看到它。isnMark 为 0 表示客户端没走 ISN 通道，保持纯随机。
-	if isnMark != 0 {
-		isn = ApplyISNMark(isn, isnMark)
-	}
+	// 上面生成 ISN 时已经打过标记（**不能在发送前再打**：pending 里存的就是
+	// 线上值，会话首字节 seq = 它 + 1，重新打标记会让两者错位）。
 	// 回包的 IP ID 不再承载任何标记：它就是个普通的随机起始值，
 	// 与真实内核的行为一致（内核用 per-destination 计数器）。
 	// 承载标记的责任完全在 ISN 上。

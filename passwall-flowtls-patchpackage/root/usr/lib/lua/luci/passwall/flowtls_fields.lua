@@ -104,6 +104,11 @@ local function build(m, s, s1)
 		return o
 	end
 
+	-- 后续多次 `o = opt(...)`。**必须在这里声明 local**：
+	-- 不写的话它们会写进 PassWall 环境的全局 `o`，而那个名字在
+	-- 1_sing-box.lua 的循环里也被使用，会互相覆盖（症状是字段错位或消失）。
+	local o
+
 	-- 密码说明（**只属于 FlowTLS** 的只读提示行）------------------------------
 	--
 	-- 为什么不直接改共享的 `password` 控件的 description：

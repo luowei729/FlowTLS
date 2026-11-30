@@ -395,12 +395,19 @@ do_verify() {
 	done
 	# 节点的 section 名：匿名的那些在排序/保存后会被 uci 换名字，
 	# 而 haproxy 的 lbss 把那个临时名当永久引用存着 → 排序后连不上。
+	#
+	# **只数 flowtls 节点**：do_fix_nodes 只改我们自己的协议（其它协议的
+	# 匿名节点改了名会弄断用户的规则引用），若在这里统计全部匿名节点，
+	# 就会「有非 flowtls 匿名节点时 verify 永返 1，而 apply 什么都不做」。
 	if [ -f /etc/config/passwall ]; then
-		_anon_n=$(node_anon_indexes | wc -l)
+		_anon_n=0
+		for _i in $(node_anon_indexes); do
+			[ "$(uci -q get "passwall.@nodes[$_i].protocol")" = flowtls ] && _anon_n=$((_anon_n + 1))
+		done
 		if [ "$_anon_n" = 0 ]; then
 			[ "$CMD" = status ] && printf '  [节点] 已用固定 section 名\n'
 		else
-			[ "$CMD" = status ] && printf '  [节点] 有 %s 个匿名节点，排序后会破坏 haproxy 引用（执行 apply 修复）\n' "$_anon_n"
+			[ "$CMD" = status ] && printf '  [节点] 有 %s 个 FlowTLS 匿名节点，排序后会破坏 haproxy 引用（执行 apply 修复）\n' "$_anon_n"
 		fi
 	fi
 
