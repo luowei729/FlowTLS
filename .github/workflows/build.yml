@@ -25,6 +25,15 @@ on:
         description: "手动同步 sing-box 正式版源码后填写发行版本；留空使用 VERSION"
         required: false
         type: string
+      prerelease:
+        # 预发布的用途：先拿 CI 产物做真链路验证（两端都从 Release 下载），
+        # 通过后再 `gh release edit --prerelease=false --latest` 转正式。
+        # 不这样做的话，验证期间 releases/latest 就已经指向未验证的产物，
+        # 而 PassWall 的组件更新页读的正是 releases/latest/download/。
+        description: "标记为预发布（验证通过后再转正式版）"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -429,7 +438,7 @@ jobs:
             artifacts/flowtls.pem
             artifacts/sha256sum.txt
           draft: false
-          prerelease: false
+          prerelease: ${{ inputs.prerelease }}
           body: |
             `sing-box ${{ needs.calculate_version.outputs.version }}` — FlowTLS rev 发行版。
 
