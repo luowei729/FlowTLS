@@ -2,6 +2,59 @@
 
 ## 2026-12-04 (北京时间)
 
+### 补齐 V2bX flowtls 的连接级与 QUIC 路径统计日志
+
+**wire format 与二进制协议行为未改动**，只加日志。
+
+#### 症状
+
+`Log.Level` 调到 `debug` 也看不到 flowtls 的任何连接信息，只有
+「防火墙规则」「节点已启动」「已追加 N 条凭据」三类。而同机 hysteria2
+节点有 `inbound connection to <target>`，8443 那条 sing-box 链路也有
+`flowtls: QUIC 路径统计 ...`。
+
+#### 根因
+
+V2bX 的 `core/flowtls/` 里 `acceptLoop` / `serveConn` / `serveStreams` /
+`handleStream` **一条日志都没有**；且 `ftquic.ServerOptions.OnStats`
+从未赋值（默认 nil，每 2 秒的统计直接被丢弃）。
+实现写在库里、宿主忘了接线 —— 与第 177 条「伪装站住在库里」是同一类问题。
+
+#### 补齐（级别与格式对齐其它 core）
+
+Info（常开，与 hysteria2 的 `inbound connection` 同级别）：
+
+- `flowtls: 新连接` — `peer` / `user`，确认客户端到底有没有连上来
+- `flowtls: 连接结束` — `peer` / `user` / `elapsed`，
+  频繁秒级断开意味着 IM 层握手失败，而不是空闲回收
+- `inbound connection to <target>` — 逐条代理流的目标地址（**原样沿用
+  这个措辞**，这样 vb 里 flowtls 与 hysteria2 的日志可以同一条 grep）
+
+Debug（量大，排查时开）：
+
+- `flowtls: QUIC 路径统计 peer=.. rtt=.. srtt=.. cwnd=.. inflight=..
+  sent=.. lost=.. loss_pct=.. win_cap=.. conns=..`
+  **字段名与顺序逐字对齐 sing-box 适配层的 `onStats`**：同一次统计在
+  两个宿主里长得不一样，运维就得学两套
+- `flowtls: UDP 会话建立` — `target` / `sid`，UDP 通不通的唯一线索
+
+#### 真机验证（44441）
+
+```
+INFO  flowtls: 新连接 peer=112.0.132.18:3889 user=...
+INFO  inbound connection to www.cloudflare.com:443
+INFO  inbound connection to 142.251.153.119:443
+DEBUG flowtls: QUIC 路径统计 peer=112.0.132.18:3889 rtt=72ms srtt=72ms
+      cwnd=1800550 inflight=0 sent=24623 lost=0 loss_pct=0
+      win_cap=12500000 conns=2
+```
+
+TCP 三次全 200、UDP ASSOCIATE 成功；`win_cap=12500000` 证实 Brutal 协商
+到了 min(100 Mbps 本端, 100 Mbps 对端) = 100 Mbps ≈ 12.5 MB/s，
+不是配置原值 —— 这正是这条日志的价值。
+
+## 2026-12-04 (北京时间)
+
 ### 版面变更：FlowTLS 端口 2053 → 44441（部署侧，无代码改动）
 
 面板里把节点端口从 2053 改成了 44441（443/8443 在国内出口被拦，

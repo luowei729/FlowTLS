@@ -6,6 +6,41 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 180. 「开了 debug 也没有日志」先看宿主有没有接线（2026-12-04 北京时间）
+
+### 症状
+
+V2bX 的 `Log.Level` 已经是 `debug`，但 flowtls 只打出三类日志：
+防火墙规则、节点已启动、已追加 N 条凭据。连接、目标、RTT 全都没有。
+而同机的 hysteria2 节点有 `inbound connection to <target>`。
+
+### 判断顺序
+
+1. **先确认级别真的生效**（读容器里的配置，不是宿主机上的）：
+   `docker exec vb cat /etc/vb/config.json | grep -A2 Log`
+   注意 V2bX 只在启动时读 `Log.Level`，**不处理 SIGHUP**，改完必须重启。
+2. **再确认日志点存不存在**：
+   `grep -rn "log\.\|logger\." core/<协议>/*.go | wc -l`
+   这次就是 0 —— `acceptLoop` / `serveConn` / `handleStream` 里
+   一条日志都没有，级别调多低都不会出现。
+
+### 两个容易漏的接线点
+
+- **回调没赋值 = 功能不存在**：`ftquic.ServerOptions.OnStats` 默认 nil，
+  不赋值就意味着库每 2 秒采到的 RTT/cwnd/丢包直接被丢进黑洞。
+  它不是「日志开关」，是**唯一的数据源**。
+- **级别选错等于没加**：路径统计每 2 秒一行、每条流一行目标地址，
+  必须用 Debug；而「新连接 / 连接结束」是用来看「到底有没有连上来」的，
+  必须用 Info —— 否则排查第一步就得改配置重启，而重启会让现场消失。
+
+### 格式为什么要逐字对齐
+
+`flowtls: QUIC 路径统计 peer=.. rtt=.. srtt=.. cwnd=..` 的字段名与顺序
+是照抄 sing-box 适配层 `onStats` 的。同一个协议在两个宿主里日志长得不一样，
+运维就得记两套字段名；而这两处本来就是**同一次统计**。
+同理逐条流的目标日志直接沿用 `inbound connection to <target>` 这个措辞 ——
+这样 `grep "inbound connection to"` 在 vb 里能同时捞到 flowtls 与 hysteria2。
+
 ## 179. 「排序锚点用名字」在两种真实数据上必坏（2026-12-04 北京时间）
 
 ### 背景
