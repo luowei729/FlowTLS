@@ -59,7 +59,7 @@ type Inbound struct {
 	opts   option.FlowTLSInboundOptions
 
 	server *ftquic.Server
-	masq   *masquerade
+	masq   *ft.Masquerade
 
 	// udpOn 对应 Rust `udp.enabled`；udpIdleTimeout / udpMaxSessions 对应
 	// `udp.timeout_secs` / `udp.max_sessions`。
@@ -271,7 +271,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		h.wg.Add(1)
 		go func() {
 			defer h.wg.Done()
-			m.serve()
+			m.Serve()
 		}()
 	}
 
@@ -388,7 +388,7 @@ func (h *Inbound) Close() error {
 			h.cancel()
 		}
 		if h.masq != nil {
-			h.masq.close()
+			h.masq.Close()
 		}
 		if h.server != nil {
 			_ = h.server.Close()

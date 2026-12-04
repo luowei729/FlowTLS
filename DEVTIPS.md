@@ -6,6 +6,48 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 177. 伪装站必须住在协议库里，不能住在宿主适配层（2026-12-04 北京时间）
+
+### 症状
+
+面板下发到 V2bX 的 flowtls 节点**没有伪装站**。端口上「TCP 能连、TLS 不应答」，
+主动探测一眼就是代理。而同一份协议在 sing-box 里是有伪装站的 ——
+因为实现写在了 `sing-box/protocol/flowtls/masquerade.go`（329 行），
+V2bX 的 `core/flowtls` 根本 import 不到。
+
+### 为什么不能「复制一份到 V2bX」
+
+伪装站的价值全部在**外观一致性**上：探测方看到的是响应头
+（`Server: nginx`、`Cache-Control`）、状态码（`/robots.txt` 200、
+`/favicon.ico` 204）、默认页内容。这些细节一旦有两个来源就一定会漂移 ——
+先改一边、另一边忘了，而漂移本身（比如只有某些端口返回 204）
+比「完全没有伪装站」更像异常。
+
+所以实现下沉到 `flowtls/masquerade.go`，宿主只做配置结构搬运：
+
+- sing-box：`newMasquerade` 20 行全局函数，把
+  `option.FlowTLSMasqueradeOptions` 搬成 `ft.MasqueradeConfig`；
+- V2bX：`node.startMasquerade` 直接 `ft.NewMasquerade(...)`。
+
+两处共用同一份 `web/index.html`（`//go:embed`）。**内置页必须是 nginx
+默认欢迎页**，自建页面会成为跨部署的公开指纹。
+
+### 接线时的两条硬要求
+
+1. **伪装站失败不能让节点起不来**。证书路径写错、端口被已有 nginx 占用，
+   都只记日志。顺序上放在隧道就绪之后：一个可选的外壳不能把整台机器的
+   代理打挂（先例见第 69 条与生产事故复盘）。
+2. **`close()` 必须先关伪装站再关隧道**。反过来会让残留的内核 TCP 监听
+   占住端口，重建同名节点时 bind 失败，而日志只说「伪装站启动失败」。
+
+### 顺带踩到的编译坑
+
+V2bX 的 `flowtls_mod` 是**子模块**（`replace github.com/luowei729/flowtls
+=> ./flowtls_mod/flowtls`），库里新增文件后必须先 push FlowTLS、再在子模块里
+checkout 新 commit，否则本地编译报 `undefined: ft.Masquerade` ——
+因为子模块工作区还停在旧 commit 上。这与第 9 条「依赖版本逐字节对齐」
+是同一类问题的两个面。
+
 ## 176. 序号类状态必须在「线上值」上对账，而不是各自的局部变量（2026-11-30 北京时间）
 
 ### 症状与发现方式

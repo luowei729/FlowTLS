@@ -1,0 +1,367 @@
+package flowtls
+
+// 同端口真网站（`masquerade`）。
+//
+// 对应 `legacy-rust:src/site/mod.rs`，行为逐条对齐：
+//
+//	TLS 1.3，ALPN 只宣告 http/1.1（真实世界大量站点如此，不成为指纹特征）
+//	TLS 握手 10s 超时，连接总时长 30s 超时
+//	单次请求头上限 16KB（防止被恶意超长请求拖垮）
+//	GET/HEAD      → 静态文件 → 目录 index.html → 编译时嵌入的 web/index.html
+//	/robots.txt   → Allow: /
+//	/favicon.ico  → 204（比 404 更像正常站点）
+//	其它方法      → 405
+//	keep-alive 由 Connection 头决定
+//	响应头固定 Server: nginx + Cache-Control: public, max-age=300
+//
+// # 为什么这一层在库里而不是各适配层各写一份
+//
+// 伪装站是**协议的一部分**，不是某个宿主的特性：主动探测者连上端口时，
+// 如果看不到一个正常的 HTTPS 站点，FlowTLS 就等于自报家门。
+// 因此 sing-box 适配层与 V2bX 的 core 必须表现得完全一样 ——
+// 两份实现迟早会在响应头、超时、404 页这些细节上走偏，
+// 而「外观不一致」正是伪装最怕的事。
+//
+// # 为什么要和隧道同端口
+//
+// 443/8443 的主动探测必须看到一个真实的 HTTPS 站点。
+// 伪包在 raw 表被防火墙 DROP，剩下的包才落到内核 TCP，由这里应答。
+//
+// # 没有反代（proxy_url）
+//
+// Rust 不做，Go v1/v2 加过，已删除。
+// 静态站点的目录结构、响应头、404 页都是可枚举的，确实不如反代隐蔽；
+// 但「原样移植」优先——要反代请用 nginx 监听别的端口再 detour。
+
+import (
+	"crypto/tls"
+	_ "embed"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 默认伪装页直接嵌入二进制，省略 SiteDir 时使用仓库维护的页面。
+//
+// 内容就是 nginx 的默认欢迎页：端口探测者看到的应该是一个
+// 「装好还没配置」的普通 web 服务器，这是公网上最常见、最不引起怀疑的形态。
+//
+//go:embed web/index.html
+var builtinIndexHTML string
+
+// BuiltinIndexHTML 返回内置的默认页（供适配层做「是否用了内置页」的断言）。
+func BuiltinIndexHTML() string { return builtinIndexHTML }
+
+const (
+	// 与 Rust 常量一致
+	masqueradeTLSTimeout    = 10 * time.Second
+	masqueradeConnTimeout   = 30 * time.Second
+	masqueradeMaxHeaderSize = 16 * 1024
+	masqueradeReadChunk     = 4096
+
+	robotsTXT = "User-agent: *\nAllow: /\n"
+)
+
+// MasqueradeConfig 是同端口伪装站的配置。
+//
+// 字段与 sing-box 的 option.FlowTLSMasqueradeOptions 一一对应，
+// 适配层只做字段搬运，不重新实现逻辑。
+type MasqueradeConfig struct {
+	// SiteDir 是静态站点根目录。
+	// 留空返回内置的 nginx 欢迎页——生产环境建议填真实内容，
+	// 因为「所有部署都是同一个 nginx 默认页」本身就是一种指纹。
+	SiteDir string
+	// CertificatePath / KeyPath 是**真证书**（Let's Encrypt / CF Origin 等）。
+	// 自签证书等于自报家门：探测者能直接看到证书链。
+	CertificatePath string
+	KeyPath         string
+}
+
+// Masquerade 是同端口伪装站点。
+type Masquerade struct {
+	listener net.Listener
+	logger   Logger
+	siteDir  string
+	certs    []tls.Certificate
+
+	closeOnce sync.Once
+	mu        sync.Mutex
+	conns     map[net.Conn]struct{}
+}
+
+// NewMasquerade 加载证书并 bind 内核 TCP 端口。
+//
+// **这是 flowtls 唯一 bind 内核 TCP 的地方**，且只在配了 masquerade 时发生。
+// 不配时端口留给 nginx/caddy，入站只做隧道。
+//
+// host 为 0.0.0.0 / :: / 空时按通配处理。
+func NewMasquerade(host string, port uint16, cfg MasqueradeConfig, logger Logger) (*Masquerade, error) {
+	if cfg.CertificatePath == "" || cfg.KeyPath == "" {
+		return nil, fmt.Errorf("flowtls: masquerade 需要证书与私钥路径（必须是真证书）")
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.CertificatePath, cfg.KeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("flowtls: 加载伪装站证书失败: %w", err)
+	}
+	if host == "" || host == "::" {
+		host = "0.0.0.0"
+	}
+	listenAddr := net.JoinHostPort(host, fmt.Sprint(port))
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("flowtls: 伪装站监听失败 %s: %w", listenAddr, err)
+	}
+	logger = loggerOr(logger)
+	logger.Info("flowtls 伪装网站已启动 ", listenAddr,
+		" (TLS 1.3, ALPN http/1.1, 站点目录: ", displayDir(cfg.SiteDir), ")")
+
+	return &Masquerade{
+		listener: ln,
+		logger:   logger,
+		siteDir:  cfg.SiteDir,
+		certs:    []tls.Certificate{cert},
+		conns:    make(map[net.Conn]struct{}),
+	}, nil
+}
+
+func displayDir(dir string) string {
+	if dir == "" {
+		return "内置页面（nginx 默认欢迎页）"
+	}
+	return dir
+}
+
+// Serve 接受连接，阻塞直到 Close。
+func (m *Masquerade) Serve() {
+	for {
+		conn, err := m.listener.Accept()
+		if err != nil {
+			// 已关闭：正常退出。
+			if m.isClosed() {
+				return
+			}
+			m.logger.Debug("flowtls: 伪装站 accept: ", err)
+			continue
+		}
+		go m.handle(conn)
+	}
+}
+
+// Addr 返回实际监听地址（测试与日志用）。
+func (m *Masquerade) Addr() net.Addr { return m.listener.Addr() }
+
+func (m *Masquerade) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.conns == nil
+}
+
+func (m *Masquerade) track(conn net.Conn) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.conns == nil {
+		return false
+	}
+	m.conns[conn] = struct{}{}
+	return true
+}
+
+func (m *Masquerade) untrack(conn net.Conn) {
+	m.mu.Lock()
+	if m.conns != nil {
+		delete(m.conns, conn)
+	}
+	m.mu.Unlock()
+}
+
+// handle 完成 TLS 握手并处理 HTTP/1.1 请求。
+func (m *Masquerade) handle(raw net.Conn) {
+	defer raw.Close()
+	if !m.track(raw) {
+		return
+	}
+	defer m.untrack(raw)
+
+	// TLS 握手失败通常说明对方不是浏览器（或指纹异常），直接断开即可。
+	// 不记录 Info 级日志：扫描器会刷满日志。
+	_ = raw.SetDeadline(time.Now().Add(masqueradeConnTimeout))
+	tlsConn := tls.Server(raw, m.tlsConfigFor())
+	_ = tlsConn.SetDeadline(time.Now().Add(masqueradeTLSTimeout))
+	if err := tlsConn.Handshake(); err != nil {
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Now().Add(masqueradeConnTimeout))
+	m.serveHTTP(tlsConn)
+	m.logger.Debug("flowtls: 伪装站连接结束 ", raw.RemoteAddr())
+}
+
+// tlsConfigFor 构造 TLS 配置。
+//
+// 单独提出成函数是为了让每次握手拿到的 *tls.Config 互不共享可变状态
+// （Go 的 tls.Server 会在内部写 handshake 状态）。
+func (m *Masquerade) tlsConfigFor() *tls.Config {
+	return &tls.Config{
+		Certificates: m.certs,
+		MinVersion:   tls.VersionTLS13,
+		// 只宣告 http/1.1：实现简单，且真实世界大量站点如此，不会成为指纹。
+		NextProtos: []string{"http/1.1"},
+	}
+}
+
+// serveHTTP 处理一条 TLS 连接上的 HTTP/1.1 请求，支持 keep-alive。
+func (m *Masquerade) serveHTTP(conn *tls.Conn) {
+	buf := make([]byte, 0, masqueradeReadChunk)
+	chunk := make([]byte, masqueradeReadChunk)
+
+	for {
+		// 每次请求最多读 16KB 头部，防止被恶意超长请求拖垮。
+		var headerEnd int
+		for {
+			n, err := conn.Read(chunk)
+			if n > 0 {
+				buf = append(buf, chunk[:n]...)
+				if pos := findHeadersEnd(buf); pos >= 0 {
+					headerEnd = pos
+					break
+				}
+				if len(buf) > masqueradeMaxHeaderSize {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+
+		head := string(buf[:headerEnd])
+		requestLine := head
+		if idx := strings.IndexAny(head, "\r\n"); idx >= 0 {
+			requestLine = head[:idx]
+		}
+		parts := strings.Fields(requestLine)
+		method, path := "GET", "/"
+		if len(parts) > 0 {
+			method = parts[0]
+		}
+		if len(parts) > 1 {
+			path = parts[1]
+		}
+		// 绝对 URI 形式（GET http://host/path HTTP/1.1）只取 path 部分。
+		if idx := strings.Index(path, "://"); idx >= 0 {
+			if slash := strings.Index(path[idx+3:], "/"); slash >= 0 {
+				path = path[idx+3+slash:]
+			} else {
+				path = "/"
+			}
+		}
+
+		status, body, ctype := m.route(method, path)
+
+		// 保持连接，除非客户端明确要求关闭。
+		keepAlive := !strings.Contains(strings.ToLower(head), "connection: close")
+		connState := "keep-alive"
+		if !keepAlive {
+			connState = "close"
+		}
+		resp := fmt.Sprintf(
+			"HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: %s\r\nServer: nginx\r\nCache-Control: public, max-age=300\r\n\r\n",
+			status, ctype, len(body), connState)
+		payload := append([]byte(resp), body...)
+		if method == "HEAD" {
+			payload = []byte(resp)
+		}
+		if _, err := conn.Write(payload); err != nil {
+			return
+		}
+
+		// 丢掉已处理的请求，保留可能粘在后面的下一请求。
+		buf = append(buf[:0], buf[headerEnd:]...)
+		if !keepAlive {
+			return
+		}
+	}
+}
+
+// route 决定响应。返回 status / body / content-type。
+func (m *Masquerade) route(method, path string) (string, []byte, string) {
+	if method != "GET" && method != "HEAD" {
+		// 只允许常规只读方法，异常方法返回 405，
+		// 避免看起来像可写的业务系统。
+		return "405 Method Not Allowed", []byte("Method Not Allowed"), "text/plain; charset=utf-8"
+	}
+	switch path {
+	case "/robots.txt":
+		return "200 OK", []byte(robotsTXT), "text/plain; charset=utf-8"
+	case "/favicon.ico":
+		// 返回 204 比返回 404 更像正常站点。
+		return "204 No Content", nil, "image/x-icon"
+	}
+
+	// 静态文件优先：也用于带宽对比测试。
+	rel := strings.TrimPrefix(path, "/")
+	if m.siteDir != "" && rel != "" && !strings.Contains(rel, "..") {
+		fp := filepath.Join(m.siteDir, rel)
+		if data, err := os.ReadFile(fp); err == nil {
+			return "200 OK", data, contentTypeOf(rel)
+		}
+	}
+
+	// 目录首页。
+	if m.siteDir != "" {
+		if data, err := os.ReadFile(filepath.Join(m.siteDir, "index.html")); err == nil {
+			return "200 OK", data, "text/html; charset=utf-8"
+		}
+	}
+	return "200 OK", []byte(builtinIndexHTML), "text/html; charset=utf-8"
+}
+
+// contentTypeOf 按扩展名给出 Content-Type，与 Rust 一致。
+func contentTypeOf(rel string) string {
+	switch {
+	case strings.HasSuffix(rel, ".bin"):
+		return "application/octet-stream"
+	case strings.HasSuffix(rel, ".png"):
+		return "image/png"
+	case strings.HasSuffix(rel, ".jpg"), strings.HasSuffix(rel, ".jpeg"):
+		return "image/jpeg"
+	case strings.HasSuffix(rel, ".css"):
+		return "text/css"
+	case strings.HasSuffix(rel, ".js"):
+		return "application/javascript"
+	case strings.HasSuffix(rel, ".html"):
+		return "text/html; charset=utf-8"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+// findHeadersEnd 找到 HTTP 头结束位置（\r\n\r\n），返回结束后的偏移。
+func findHeadersEnd(buf []byte) int {
+	for i := 0; i+3 < len(buf); i++ {
+		if buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n' {
+			return i + 4
+		}
+	}
+	return -1
+}
+
+// Close 停止监听并断开所有连接。
+func (m *Masquerade) Close() {
+	m.closeOnce.Do(func() {
+		_ = m.listener.Close()
+		m.mu.Lock()
+		conns := make([]net.Conn, 0, len(m.conns))
+		for c := range m.conns {
+			conns = append(conns, c)
+		}
+		m.conns = nil
+		m.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+}

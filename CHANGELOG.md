@@ -2,6 +2,55 @@
 
 ## 2026-12-04 (北京时间)
 
+### 伪装站下沉到库 + V2bX 启用同端口网页伪装（rev.23）
+
+**wire format 未改动**：记录布局、AAD、HKDF 参数、nonce 布局、ISN 标记
+语义全部不变，rev.22 ↔ 本次可互通。
+
+#### 为什么动这个
+
+伪装站（同端口真证书网站）此前**只**在 `sing-box/protocol/flowtls/`
+里实现。V2bX 走的是自己的 `core/flowtls`，完全拿不到这份能力，
+于是面板下发到 vb 的 flowtls 节点**没有伪装站**——端口上「TCP 能连、
+TLS 不应答」，主动探测一眼就能认出来。这正是本协议最怕的指纹。
+
+#### 1. 实现下沉到库（`flowtls/masquerade.go`，新文件）
+
+伪装站是**协议的一部分**，不是某个宿主的特性：探测方看到的响应
+必须与「这是个普通 nginx」完全一致，两份实现迟早会在响应头、
+超时、404 页上走偏，而「外观不一致」本身就是线索。所以：
+
+- 新增 `MasqueradeConfig{SiteDir, CertificatePath, KeyPath}`；
+- 新增 `Masquerade` 类型与 `NewMasquerade(host, port, cfg, logger)`、
+  `Serve()`、`Addr()`、`Close()`、`BuiltinIndexHTML()`；
+- 内置页用 `//go:embed web/index.html`，内容**就是 nginx 默认欢迎页**。
+  用自建页面会成为跨部署的公开指纹，所以不自己画；
+- 行为与原 sing-box 实现逐条对齐：TLS 1.3 + ALPN `http/1.1`；
+  `Server: nginx` + `Cache-Control: public, max-age=300`；
+  `/robots.txt` → 200（`Allow: /`）、`/favicon.ico` → 204、
+  非 GET/HEAD → 405；16KB 请求头上限、30s 连接超时、支持 keep-alive。
+
+`sing-box/protocol/flowtls/masquerade.go` 从 329 行缩到 20 行薄封装
+（只把 `option.FlowTLSMasqueradeOptions` 搬成 `ft.MasqueradeConfig`），
+`inbound.go` 的 `h.masq` 类型改为 `*ft.Masquerade`，调用
+`m.Serve()` / `h.masq.Close()`。原来的 25 行单测搬进库
+（`flowtls/masquerade_test.go`，4 个用例：内置页 = nginx 首页、
+特殊路径、site_dir 优先且拒绝目录穿越、HTTP 头结束位置）。
+
+#### 2. V2bX 接线（`core/flowtls/node.go`）
+
+`AddNode` 在隧道就绪后调 `startMasquerade(listenIP, port, CertConfig)`：
+
+- 证书来自节点配置的 `CertConfig.CertFile/KeyFile`（与其它协议同一份）；
+- **默认开启**：有证书就起站点，没证书记一条 Warn 说明「主动探测可直接
+  识别」，节点照常只跑隧道；
+- **失败不影响节点**：证书路径写错、端口被占都只记日志。放在隧道之后
+  是刻意的——不能让一个伪装站把整台机器的代理打挂；
+- `close()` 先关伪装站再关隧道，否则残留的监听会让重建节点时端口冲突；
+- 启动日志多一个 `masquerade=true/false` 字段，方便一眼确认。
+
+## 2026-12-04 (北京时间)
+
 ### IPv6 支持 + 动态用户 + 面板（V2bX / v2board）对接
 
 **wire format 未改动**：记录布局、AAD、HKDF 参数、nonce 布局、ISN 标记
