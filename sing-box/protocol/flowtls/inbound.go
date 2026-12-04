@@ -359,7 +359,6 @@ func (h *Inbound) DelUsers(passwords []string) error {
 	}
 	h.usersMu.Lock()
 	server := h.server
-	cancel := h.cancel
 	if server == nil {
 		// 还没启动：从待建表里摘掉即可。
 		drop := make(map[string]struct{}, len(passwords))
@@ -377,7 +376,9 @@ func (h *Inbound) DelUsers(passwords []string) error {
 		return nil
 	}
 	h.usersMu.Unlock()
-	_ = cancel // 会话关闭由 Listener 负责（见 RemovePasswords）
+	// 会话关闭由 Listener 负责（见 RemovePasswords）：它持有会话表，
+	// 能精确挑出「使用这条凭据」的那些连接；在这里 cancel 整机上下文
+	// 会把所有用户的连接一起断掉。
 	return server.RemovePasswords(passwords)
 }
 

@@ -36,6 +36,7 @@ package flowtls
 import (
 	"crypto/tls"
 	_ "embed"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -62,6 +63,13 @@ const (
 	masqueradeConnTimeout   = 30 * time.Second
 	masqueradeMaxHeaderSize = 16 * 1024
 	masqueradeReadChunk     = 4096
+
+	// masqueradeAcceptBackoff 是 Accept 连续失败时的最小退避。
+	//
+	// 只为避开忙循环（见 Serve 注释），不是重试策略：真正的恢复靠
+	// 下一次 Accept 自己成功。100ms 足以把 CPU 占用从 100% 降到可忽略，
+	// 又不会让新建连接感知到延迟（backlog 里的连接会立即被下一次取走）。
+	masqueradeAcceptBackoff = 100 * time.Millisecond
 
 	robotsTXT = "User-agent: *\nAllow: /\n"
 )
@@ -144,7 +152,18 @@ func (m *Masquerade) Serve() {
 			if m.isClosed() {
 				return
 			}
+			// **不能直接 continue**：Close() 里是「先关 listener、再置
+			// conns=nil」，两步之间 isClosed() 仍返回 false。那一瞬间
+			// Accept 会持续返回同样的错误，本循环会空转吃满一个核；
+			// 若 listener 因别的原因失效（fd 被外力关闭）更会永久忙等。
+			//
+			// 用 errClosed 判定 + 退避：临时性错误（EMFILE 等）也能
+			// 慢慢恢复，而不是把 CPU 烧在一个永远不会成功的调用上。
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			m.logger.Debug("flowtls: 伪装站 accept: ", err)
+			time.Sleep(masqueradeAcceptBackoff)
 			continue
 		}
 		go m.handle(conn)

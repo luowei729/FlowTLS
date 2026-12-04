@@ -141,8 +141,9 @@ export default async () => {
   /**
    * 取出分享链接里的节点名（`#` 之后的部分）。
    *
-   * vmess 这类把内容塞进 base64 JSON 的链接没有 `#`，返回空串 ——
-   * 调用方必须能接受「这个锚点不可用」。
+   * **取不到就返回空串，不要猜**：vmess 这类把内容塞进 base64 JSON 的链接
+   * 没有 `#`，名字在 JSON 的 `ps` 字段里。调用方必须能接受「名字不可用」，
+   * 所以排序的主锚点不能是名字（见 nodesFromEntries）。
    * @param {string} link
    * @returns {string}
    */
@@ -156,7 +157,7 @@ export default async () => {
   /**
    * 按**原始顺序**拆出每一行的类型与名称。
    *
-   * 只拆类型不拆内容：这里只需要「flowtls 前面是哪一条」这个信息，
+   * 只拆类型不拆内容：这里只需要「flowtls 前面有哪几条」这个信息，
    * 真正的内容解析交给 parseFlowtlsLink 与 proxy-utils。
    *
    * 为什么需要顺序：面板的节点是有序的（`sort` 字段），用户也按顺序
@@ -197,12 +198,20 @@ export default async () => {
   /**
    * 按原始顺序从 entries 里产出「带排序锚点」的节点。
    *
-   * 锚点 `__after` 记的是它前面那条链接的名字，而不是下标：
-   * Clash 输出会过滤掉 mihomo 不认识的协议，两边数量不一定相同，
-   * 按下标插会错位；名字在三种输出里都是同一个（面板的 name 字段）。
+   * 锚点有两个，插入时**下标优先、名字兜底**：
    *
-   * prevTag 在放入一个 flowtls 后要前移到该节点自己的名字：
-   * 否则连续两个 flowtls 会拿到同一个锚点，插回去时顺序被颠倒。
+   *   `__afterIndex` —— 前面出现过多少条**非 flowtls** 链接。
+   *     这是主锚点。Clash 输出只是「去掉 mihomo 不认识的协议」，
+   *     其余顺序与分享链接列表一致，所以「第 N 条非 flowtls」在两边
+   *     指向同一个节点。实测面板 26 条链接 → clash 25 条，只少 flowtls。
+   *     用下标而不是名字，是因为名字有两个必坏的场景：
+   *       ① vmess 的链接是 base64(JSON)，名字在 `ps` 里，`#` 取不到；
+   *       ② 面板本来就允许两个节点重名（都叫「香港」）。
+   *     这两种情况下按名字找会插错位置，而按序号不会。
+   *
+   *   `__after` —— 前一条链接的名字，只在前一条有 `#` 名字时记录。
+   *     当下标超出范围（例如用户的 include/exclude 过滤掉了前面的节点）
+   *     时用它兜底，比盲目追加到末尾更接近原来的位置。
    *
    * @param {{kind: string, tag: string, raw: string}[]} entries
    * @returns {object[]}
@@ -210,19 +219,52 @@ export default async () => {
   const nodesFromEntries = (entries) => {
     const nodes = []
     let prevTag = ''
+    let otherCount = 0
+    // pending 是本批次里已经产出的 flowtls 数量。
+    //
+    // 必须加进锚点：插入是按 nodes 顺序逐条 splice 的，先插进去的那条
+    // 会把后面的元素整体后移一位。若两条 flowtls 都用同一个下标，
+    // 第二条会插到第一条**前面**（实测 A1,FL1,FL2 → A1,FL2,FL1）。
+    // 加上 pending 之后，第 n 条 flowtls 的锚点正好指向「它应该在的位置」。
+    let pending = 0
     for (const entry of entries) {
       if (entry.kind === 'flowtls') {
         const node = parseFlowtlsLink(entry.raw)
         if (node) {
-          node.__after = prevTag
+          node.__afterIndex = otherCount + pending
+          if (prevTag) node.__after = prevTag
           nodes.push(node)
+          pending++
           prevTag = node.tag
         }
-      } else if (entry.tag) {
-        prevTag = entry.tag
+      } else {
+        otherCount++
+        if (entry.tag) prevTag = entry.tag
       }
     }
     return nodes
+  }
+
+  /**
+   * 给一个节点算出插入位置。
+   *
+   * @param {number} length 目标数组长度
+   * @param {(index: number) => boolean} isAnchorAt 判断第 index 项是否是锚点
+   * @param {object} node
+   * @returns {number} 插入下标
+   */
+  const insertIndexFor = (length, isAnchorAt, node) => {
+    // 1) 下标锚点：最可靠
+    const idx = node.__afterIndex
+    if (typeof idx === 'number' && idx >= 0 && idx <= length) return idx
+    // 2) 名字兜底
+    if (node.__after && isAnchorAt) {
+      for (let i = 0; i < length; i++) {
+        if (isAnchorAt(i)) return i + 1
+      }
+    }
+    // 3) 老缓存（无锚点字段）或锚点全失效：追加到末尾
+    return length
   }
 
   /**
@@ -357,33 +399,14 @@ export default async () => {
    * 看到的顺序就该和 v2rayN / PassWall 一致。一律追加会让每次刷新后的
    * 位置都跟别处对不上。
    *
-   * 定位靠 `__after`（解析时记下的「前一条非 flowtls 链接名」）：
-   * 名字比下标稳——Clash 输出的代理数量与分享链接列表不一定相同
-   * （面板会对 clash 过滤掉不支持的协议），按下标插会错位。
-   *
-   * 三种情况要分清：
-   *   - `__after` 是非空名 → 插到该节点后面；
-   *   - `__after` 是空串 → 它是面板里的**第一条**，插到开头（0）；
-   *   - 没有 `__after` 字段 → 旧版本缓存，不知道位置，追加到末尾。
-   * 后两者不能用同一个判断：`''` 与 `undefined` 的语义完全不同。
-   *
-   * 锚点在结果里找不到（用户用 include/exclude 排除了锚点节点）也追加末尾：
-   * 插错位置比放末尾更容易让人误判成「节点少了」。
-   *
    * @param {object[]} proxies 已转成 sing-box 出站的数组
-   * @param {object[]} nodes parseFlowtlsLink 的返回值（带 __after）
+   * @param {object[]} nodes parseFlowtlsLink 的返回值（带排序锚点）
    * @returns {object[]} 新数组，不修改入参
    */
   const insertFlowtls = (proxies, nodes) => {
     const result = proxies.slice()
     for (const node of nodes) {
-      let at = result.length
-      if (node.__after) {
-        const idx = result.findIndex((p) => p && p.tag === node.__after)
-        if (idx >= 0) at = idx + 1
-      } else if (node.__after === '') {
-        at = 0
-      }
+      const at = insertIndexFor(result.length, (i) => result[i] && result[i].tag === node.__after, node)
       result.splice(at, 0, flowtlsToSingBox(node))
     }
     return result
@@ -506,19 +529,12 @@ export default async () => {
     //
     // 按缓存里的锚点插回原位，而不是一律追加到末尾：追加会让这次导出的
     // 顺序与订阅里的顺序不一致，粘贴进客户端后节点位置全变。
-    // 锚点找不到就落到末尾（旧版本缓存没有 `__after`，也是这样）。
+    // 锚点失效就落到末尾（旧版本缓存没有锚点字段，也是这样）。
     const flowtlsNodes = await readFlowtlsCache(subscription)
     if (flowtlsNodes.length) {
       const lines = result ? result.split(/\r?\n/).filter(Boolean) : []
       for (const node of flowtlsNodes) {
-        let at = lines.length
-        if (node.__after) {
-          const idx = lines.findIndex((l) => tagOfLink(l) === node.__after)
-          if (idx >= 0) at = idx + 1
-        } else if (node.__after === '') {
-          // 与 insertFlowtls 同一套语义：空锚点 = 面板里的第一条
-          at = 0
-        }
+        const at = insertIndexFor(lines.length, (i) => tagOfLink(lines[i]) === node.__after, node)
         lines.splice(at, 0, flowtlsToURI(node))
       }
       // 末尾补换行：拼出去的是给人粘贴用的文本，最后一行没有换行时

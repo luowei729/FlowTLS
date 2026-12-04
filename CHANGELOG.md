@@ -2,6 +2,74 @@
 
 ## 2026-12-04 (北京时间)
 
+### 全量代码审查（今日改动）—— 修 4 个缺陷
+
+审查范围为今天全部提交：flowtls 库（IPv6/动态用户/masquerade）、
+sing-box 适配层、V2bX `core/flowtls`、v2board PHP、passwall 补丁包、
+`plugin-node-convert.js`。**wire format 未改动**，rev.23 ↔ 本次可互通。
+
+#### 1. `flowtls/masquerade.go`：`Serve()` 可能忙循环（吃满一个核）
+
+原实现是 `Accept` 出错 → `isClosed()` 为 false → `continue`。
+而 `Close()` 的顺序是「先关 listener、再置 `conns = nil`」，
+两步之间 `isClosed()` 仍返回 false，那一瞬间 `Accept` 会持续返回
+同一个错误，循环空转；若 listener 因外力失效（fd 被关）则永久忙等。
+
+改为 `errors.Is(err, net.ErrClosed)` 直接退出 + 100ms 退避兜其它错误。
+新增 `masquerade_lifecycle_test.go` 三条断言钉住：`Close` 后 `Serve`
+必须返回、端到端 TLS 能拿到含 `Server: nginx` 的 200、缺证书必须报错。
+
+#### 2. `V2bX/core/flowtls/node.go`：AddNode 与 DelNode 的竞态
+
+原顺序是「先写入 `f.nodes` → 启动 acceptLoop → 启动伪装站」。
+面板若在中间删节点：`DelNode` 取到 `n`（此时 `n.masq` 还是 nil）、
+`close()` 返回，随后 AddNode 继续起一个**没人持有**的监听 ——
+端口泄漏，且重建同名节点时 bind 失败（日志只说「伪装站启动失败」）。
+
+改为「acceptLoop → 伪装站 → 最后注册」，借 `f.mu` 建立 happens-before，
+`DelNode` 看到的 `n.masq` 一定是最终值（同时消除无锁读字段的竞争）。
+
+#### 3. `plugin-node-convert.js`：排序锚点在两种真实场景下必错
+
+改用「下标锚点优先、名字兜底」（`__afterIndex` / `__after`）：
+
+- **vmess 链接没有 `#`**（名字在 base64 JSON 的 `ps` 里），
+  按名字找不到锚点 → flowtls 被插到更早的位置；
+- **面板允许重名节点**（两个都叫「香港」），`findIndex` 永远命中第一个。
+
+下标锚点 = 「前面出现过多少条非 flowtls 链接」。
+Clash 输出只是去掉 mihomo 不认识的协议，其余顺序与分享链接列表一致，
+所以两边同一个序号指向同一个节点（实测面板 26 条 → clash 25 条）。
+
+另修：连续两个 flowtls 时锚点必须加 `pending`（已产出的 flowtls 数），
+否则第二条会插到第一条**前面**（实测 `A1,FL1,FL2` → `A1,FL2,FL1`）。
+
+#### 4. `sing-box/protocol/flowtls/inbound.go`：无用的 `cancel` 变量
+
+`DelUsers` 里 `cancel := h.cancel` 后接 `_ = cancel`，是遗留物。
+删掉并补注释说明「为什么不能在这里 cancel 整机上下文」。
+
+#### 验证
+
+| 项 | 结果 |
+|---|---|
+| 库层 `go vet` / `go test -race` | 通过 |
+| 冻结向量门禁 `interop_check.sh` | PASS（3/3） |
+| 泄露检查 `leak_check.sh` | PASS |
+| 跨平台编译 `make platforms` | 8/8 通过 |
+| masquerade 单测（7 条） | 通过 |
+| 插件排序回归（6 例，含 vmess/重名/连续） | 6/6 通过 |
+| 插件端到端（真实订阅 26 条 + 三个导出钩子） | 全部一致 |
+| V2bX 完整构建 | 通过 |
+| v2board PHP `php -l` | 无语法错误 |
+| passwall lua / shell | 无语法错误 |
+
+**已知环境限制**（非本次引入，已用 stash 对照确认）：本机 `make build`
+失败于 `with_tailscale` 下 `go-json-experiment/json` 版本不匹配，
+改动前后现象一致；CI 上 rev.23 构建成功即为该路径可用的证据。
+
+## 2026-12-04 (北京时间)
+
 ### 修复：GUI for sing-box 订阅不到 FlowTLS 节点（插件，无版本变更）
 
 **wire format 与二进制均未改动**，只改 `plugin-node-convert.js`。
