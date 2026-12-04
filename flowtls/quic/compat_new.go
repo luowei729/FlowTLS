@@ -35,6 +35,13 @@ func initialPacketSizeCompat(conn *quicgo.Conn) congestion.ByteCount {
 	return conn.InitialPacketSize()
 }
 
+// 编译期断言：quic-go 只在控制器满足 CongestionControlEx 时才调用
+// OnCongestionEventEx（SetCongestionControl 里是运行时类型断言，失败不报错，
+// 只会悄悄退化成普通 ccAdapter）。签名一旦写错，lost= / loss_pct= 会恒为 0
+// 且 Brutal 的送达率不再更新，而运行时没有任何提示 —— 所以这里让它在
+// 编译期就炸。两个 compat 文件都必须有这一行。
+var _ congestion.CongestionControlEx = (*brutalSender)(nil)
+
 // OnCongestionEventEx 先记丢包，再交给 Brutal 更新送达率（新版签名）。
 func (b *brutalSender) OnCongestionEventEx(
 	priorInFlight congestion.ByteCount,

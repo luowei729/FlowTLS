@@ -6,6 +6,64 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 182. `OnCongestionEventEx` 的 eventTime 类型写错，`lost=` 会永远为 0 且毫无提示（2026-12-04 北京时间）
+
+### 症状
+
+V2bX 的 flowtls 节点在 debug 下每 2 秒打一行路径统计，`sent` 一路涨到
+十几万，`lost` 恒为 0、`loss_pct` 恒为 0，`cwnd` 又恰好等于
+`win_cap × srtt × 2`（`ackRate` 恒为 1.0 时的退化值）。拓扑上明明有丢包。
+
+### 根因：运行时类型断言失败是**静默**的
+
+quic-go 只在拥塞控制器满足 `congestion.CongestionControlEx` 时才回调
+`OnCongestionEventEx`（`sent_packet_handler.go` 的 `SetCongestionControl`）：
+
+```go
+if ccEx, isEx := cc.(congestionExt.CongestionControlEx); isEx {
+    h.congestion = &ccAdapterEx{ccEx}   // 会收到 ack/lost 明细
+} else {
+    h.congestion = &ccAdapter{cc}       // 只收 OnCongestionEvent，Ex 永不触发
+}
+```
+
+而该接口的 `eventTime` 类型在 quic-go 演进中换过：
+
+| quic-go | eventTime 类型 |
+|---|---|
+| v0.47 | `time.Time` |
+| v0.55 / v0.61 | `monotime.Time`（8 字节 int64） |
+
+`flowtls/quic/compat_old.go`（V2bX 用 `-tags flowtls_olddeps`）当时按 v0.47
+写成 `time.Time`，而 V2bX 的 `replace` 把 quic-go 钉在 **v0.55.0-sing-box-mod.2**。
+签名差一个类型 → 断言失败 → 退化成普通 `ccAdapter`：
+
+- 外层 `brutalSender.lostPackets` 永不累加 → 日志 `lost=0 loss_pct=0`；
+- 内层 Brutal 的 `updateAckRate` 永不调用 → `ackRate` 恒 1.0
+  （`GetCongestionWindow() = bps × srtt × 2 ÷ ackRate`），窗口少了
+  按丢包补偿的那 1/0.8 倍。
+
+**整条链路上没有任何日志**：编译通过、运行正常、只是数字是假的。
+
+### 正确的修法：编译期断言
+
+```go
+var _ congestion.CongestionControlEx = (*brutalSender)(nil)
+```
+
+两个 compat 文件都必须有（`compat_new.go` / `compat_old.go`），
+因为接口来自 quic-go，而两条依赖路径用的是不同版本。
+`compat_old.go` 里调用 sing-quic v0.6 的 `BrutalSender` 时再用
+`eventTime.ToTime()` 转回去（它仍按老签名收 `time.Time`，只用 `Unix()`
+做 1 秒槽位分桶，`ToTime()` 换算出的时刻与实际一致）。
+
+### 教训
+
+**「接口实现靠运行时类型断言」的依赖，一律加 `var _ Iface = (*T)(nil)`。**
+这类错误编译期不报、运行期不报、日志不报，只能靠数字反推 ——
+而数字假了，后续所有性能分析都会建在假数据上（同一个坑已经在
+`PacketsLost` 上踩过一次，见第 273 条时代的 BBR 窗口自适应）。
+
 ## 181. Debug 级日志不许「按阈值过滤」——那会把缓慢恶化滤成正常（2026-12-04 北京时间）
 
 ### 曾经的错误做法

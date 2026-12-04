@@ -2,6 +2,79 @@
 
 ## 2026-12-04 (北京时间)
 
+### 修复：V2bX 构建里 `lost=` / `loss_pct=` 恒为 0（`OnCongestionEventEx` 签名不匹配）
+
+**wire format 与协议行为未改动**，但**改变了 Brutal 的窗口计算**（见下）。
+
+#### 症状
+
+V2bX 的 flowtls 节点在 debug 下：
+
+```
+flowtls: QUIC 路径统计 peer=... rtt=75ms srtt=74ms cwnd=3714400 inflight=10796
+        sent=148076 lost=0 loss_pct=0 win_cap=25000000 conns=2
+```
+
+`sent` 一路涨，`lost` 恒 0；且 `cwnd` 恰好等于
+`win_cap × srtt × 2 = 25e6 × 0.074 × 2 ≈ 3.7MB`，正是 `ackRate = 1.0`
+时的退化值。
+
+#### 根因
+
+`flowtls/quic/compat_old.go`（V2bX 构建加 `-tags flowtls_olddeps`）把
+`OnCongestionEventEx` 的 `eventTime` 写成了 `time.Time`，而 V2bX 的
+`replace` 把 quic-go 钉在 **v0.55.0-sing-box-mod.2**，该版本的
+`congestion.CongestionControlEx` 要求 `monotime.Time`。
+
+quic-go 的 `SetCongestionControl` 用**运行时类型断言**：
+
+```go
+if ccEx, isEx := cc.(congestionExt.CongestionControlEx); isEx {
+    h.congestion = &ccAdapterEx{ccEx}
+} else {
+    h.congestion = &ccAdapter{cc}   // ← 这里，静默退化
+}
+```
+
+断言失败不报错，于是 Ex 回调永不触发：
+
+- 外层 `brutalSender.lostPackets` 永不累加 → `lost=0`、`loss_pct=0`；
+- 内层 Brutal 的 `updateAckRate` 永不调用 → `ackRate` 恒 1.0，
+  窗口少了「按丢包补偿」的 1/0.8 倍（丢包链路上偏保守）。
+
+主仓（sing-box 侧，quic-go v0.61 + `compat_new.go`）用的是
+`monotime.Time`，一直是正确的 —— 所以同一条链路在 sing-box 部署里
+`lost` 有数字，在 V2bX 里没有。
+
+#### 修法
+
+1. `compat_old.go`：签名改为 `monotime.Time`，调用 sing-quic v0.6 的
+   `BrutalSender` 时用 `eventTime.ToTime()` 转回 `time.Time`
+   （它只用 `Unix()` 做 1 秒槽位分桶）。
+2. 两个 compat 文件都加**编译期断言**，让签名错误再也不可能静默通过：
+
+```go
+var _ congestion.CongestionControlEx = (*brutalSender)(nil)
+```
+
+加断言后用 V2bX 的真实依赖编译会直接报错（`have time.Time / want
+monotime.Time`），改完即通过。
+
+#### 验证
+
+| 检查 | 结果 |
+|---|---|
+| `cd V2bX && go build -tags "flowtls flowtls_olddeps" ./core/flowtls/` | 通过（断言在） |
+| 加断言的旧代码同命令 | **编译失败**，错误正是签名不匹配 |
+| `cd flowtls && go build ./... && go test ./quic/` | 通过（v0.61 路径） |
+
+#### 生效前提
+
+线上 `vb` 容器里的二进制是本次修复**之前**构建的，需要重新构建镜像
+（CI 或本地交叉编译）并重启容器，`lost=` 才会开始有真实数字。
+
+## 2026-12-04 (北京时间)
+
 ### 路径统计日志**不做节流**（回滚上一版的节流改动）
 
 **wire format 与协议行为未改动**。

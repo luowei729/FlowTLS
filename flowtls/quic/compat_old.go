@@ -23,6 +23,7 @@ import (
 
 	quicgo "github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/congestion"
+	"github.com/sagernet/quic-go/monotime"
 	hycongestion "github.com/sagernet/sing-quic/hysteria/congestion"
 )
 
@@ -42,15 +43,34 @@ func initialPacketSizeCompat(conn *quicgo.Conn) congestion.ByteCount {
 	return oldInitialPacketSize
 }
 
-// OnCongestionEventEx 先记丢包，再交给 Brutal 更新送达率（旧版签名用 time.Time）。
+// 编译期断言：类型对不上就别想跑。
+//
+// 为什么必须有：quic-go 在 SetCongestionControl 里做的是
+// `cc.(CongestionControlEx)`，**断言失败不报错**，只是悄悄换成普通
+// ccAdapter —— Ex 回调从此永不触发。表现是日志里 lost= / loss_pct=
+// 恒为 0（真实丢包也统计不到），而 Brutal 的送达率更新同样不会走。
+// 这个错误在运行时没有任何日志，只加断言才能让它在编译期炸出来。
+var _ congestion.CongestionControlEx = (*brutalSender)(nil)
+
+// OnCongestionEventEx 先记丢包，再交给 Brutal 更新送达率。
+//
+// **签名里的 eventTime 必须是 monotime.Time**：接口是 quic-go 定义的，
+// v0.47 之后就从 time.Time 换成了 8 字节的 monotime.Time。写成 time.Time
+// 不会报错，只会让类型断言失败、回调永远不来（见上面的断言与
+// DEVTIPS「lost= 恒为 0」条）。
+//
+// 内层 sing-quic v0.6 的 BrutalSender 仍按老签名收 time.Time（它只用
+// eventTime.Unix() 做 1 秒槽位分桶），所以这里转一次。monotime.Time 的
+// 绝对值是「进程启动基准 + 经过时间」，ToTime() 换算出来的时刻与实际
+// 时刻一致，分桶语义不受影响。
 func (b *brutalSender) OnCongestionEventEx(
 	priorInFlight congestion.ByteCount,
-	eventTime time.Time,
+	eventTime monotime.Time,
 	ackedPackets []congestion.AckedPacketInfo,
 	lostPackets []congestion.LostPacketInfo,
 ) {
 	if len(lostPackets) > 0 {
 		b.lostPackets.Add(uint64(len(lostPackets)))
 	}
-	b.BrutalSender.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
+	b.BrutalSender.OnCongestionEventEx(priorInFlight, eventTime.ToTime(), ackedPackets, lostPackets)
 }
