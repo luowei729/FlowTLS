@@ -49,6 +49,14 @@ const FLOWTLS_SCHEME = 'flowtls://'
 const FLOWTLS_CACHE_PREFIX = 'data/.cache/tmp_flowtls_'
 
 /**
+ * 记录上次同步状态的文件前缀（用于「只在变化时提示」）。
+ *
+ * 订阅是定时刷新的，每次刷新都弹一条 toast 会让人以为节点天天在变，
+ * 也把真正需要看的那一次（新增/删除/改名）淹没掉。
+ */
+const FLOWTLS_STATE_PREFIX = 'data/.cache/tmp_flowtls_state_'
+
+/**
  * 二次抓取订阅时使用的 User-Agent。
  *
  * 为什么必须二次抓取：GUI for sing-box 新建订阅时**默认请求头就是
@@ -131,11 +139,35 @@ export default async () => {
   const isFlowtlsLink = (line) => typeof line === 'string' && line.trim().startsWith(FLOWTLS_SCHEME)
 
   /**
-   * 从一段文本里挑出所有 FlowTLS 链接，并把它们从原文中剥离。
-   * @param {string} text
-   * @returns {{ flowtls: string[], rest: string }}
+   * 取出分享链接里的节点名（`#` 之后的部分）。
+   *
+   * vmess 这类把内容塞进 base64 JSON 的链接没有 `#`，返回空串 ——
+   * 调用方必须能接受「这个锚点不可用」。
+   * @param {string} link
+   * @returns {string}
    */
-  const splitFlowtlsLinks = (text) => {
+  const tagOfLink = (link) => {
+    const text = String(link || '')
+    const hash = text.indexOf('#')
+    if (hash < 0) return ''
+    return safeDecodeURIComponent(text.slice(hash + 1)).trim()
+  }
+
+  /**
+   * 按**原始顺序**拆出每一行的类型与名称。
+   *
+   * 只拆类型不拆内容：这里只需要「flowtls 前面是哪一条」这个信息，
+   * 真正的内容解析交给 parseFlowtlsLink 与 proxy-utils。
+   *
+   * 为什么需要顺序：面板的节点是有序的（`sort` 字段），用户也按顺序
+   * 记节点（「新加坡」在「法兰克福」前面）。一律 append 到末尾会让
+   * GFS 里的顺序与 v2rayN / PassWall 不一致 —— 每次刷新还看起来像换了节点。
+   *
+   * @param {string} text
+   * @returns {{ entries: {kind: string, tag: string, raw: string}[], flowtls: string[], rest: string }}
+   */
+  const splitLinksWithOrder = (text) => {
+    const entries = []
     const flowtls = []
     const rest = []
     for (const line of String(text || '').split(/\r?\n/)) {
@@ -143,11 +175,54 @@ export default async () => {
       if (!trimmed) continue
       if (isFlowtlsLink(trimmed)) {
         flowtls.push(trimmed)
+        entries.push({ kind: 'flowtls', tag: tagOfLink(trimmed), raw: trimmed })
       } else {
         rest.push(line)
+        entries.push({ kind: 'other', tag: tagOfLink(trimmed), raw: trimmed })
       }
     }
-    return { flowtls, rest: rest.join('\n') }
+    return { entries, flowtls, rest: rest.join('\n') }
+  }
+
+  /**
+   * 从一段文本里挑出所有 FlowTLS 链接，并把它们从原文中剥离。
+   * @param {string} text
+   * @returns {{ flowtls: string[], rest: string }}
+   */
+  const splitFlowtlsLinks = (text) => {
+    const { flowtls, rest } = splitLinksWithOrder(text)
+    return { flowtls, rest }
+  }
+
+  /**
+   * 按原始顺序从 entries 里产出「带排序锚点」的节点。
+   *
+   * 锚点 `__after` 记的是它前面那条链接的名字，而不是下标：
+   * Clash 输出会过滤掉 mihomo 不认识的协议，两边数量不一定相同，
+   * 按下标插会错位；名字在三种输出里都是同一个（面板的 name 字段）。
+   *
+   * prevTag 在放入一个 flowtls 后要前移到该节点自己的名字：
+   * 否则连续两个 flowtls 会拿到同一个锚点，插回去时顺序被颠倒。
+   *
+   * @param {{kind: string, tag: string, raw: string}[]} entries
+   * @returns {object[]}
+   */
+  const nodesFromEntries = (entries) => {
+    const nodes = []
+    let prevTag = ''
+    for (const entry of entries) {
+      if (entry.kind === 'flowtls') {
+        const node = parseFlowtlsLink(entry.raw)
+        if (node) {
+          node.__after = prevTag
+          nodes.push(node)
+          prevTag = node.tag
+        }
+      } else if (entry.tag) {
+        prevTag = entry.tag
+      }
+    }
+    return nodes
   }
 
   /**
@@ -276,6 +351,45 @@ export default async () => {
   const flowtlsToURI = (node) => node.link
 
   /**
+   * 把 flowtls 节点按面板的原始顺序插回结果数组。
+   *
+   * 为什么不能简单 push 到末尾：面板是有序的，用户在 GFS 里点「手动选择」
+   * 看到的顺序就该和 v2rayN / PassWall 一致。一律追加会让每次刷新后的
+   * 位置都跟别处对不上。
+   *
+   * 定位靠 `__after`（解析时记下的「前一条非 flowtls 链接名」）：
+   * 名字比下标稳——Clash 输出的代理数量与分享链接列表不一定相同
+   * （面板会对 clash 过滤掉不支持的协议），按下标插会错位。
+   *
+   * 三种情况要分清：
+   *   - `__after` 是非空名 → 插到该节点后面；
+   *   - `__after` 是空串 → 它是面板里的**第一条**，插到开头（0）；
+   *   - 没有 `__after` 字段 → 旧版本缓存，不知道位置，追加到末尾。
+   * 后两者不能用同一个判断：`''` 与 `undefined` 的语义完全不同。
+   *
+   * 锚点在结果里找不到（用户用 include/exclude 排除了锚点节点）也追加末尾：
+   * 插错位置比放末尾更容易让人误判成「节点少了」。
+   *
+   * @param {object[]} proxies 已转成 sing-box 出站的数组
+   * @param {object[]} nodes parseFlowtlsLink 的返回值（带 __after）
+   * @returns {object[]} 新数组，不修改入参
+   */
+  const insertFlowtls = (proxies, nodes) => {
+    const result = proxies.slice()
+    for (const node of nodes) {
+      let at = result.length
+      if (node.__after) {
+        const idx = result.findIndex((p) => p && p.tag === node.__after)
+        if (idx >= 0) at = idx + 1
+      } else if (node.__after === '') {
+        at = 0
+      }
+      result.splice(at, 0, flowtlsToSingBox(node))
+    }
+    return result
+  }
+
+  /**
    * 二次抓取订阅，只为拿到 flowtls 链接。
    *
    * 只在 onSubscribe 里「本次订阅内容不含 flowtls」时调用，
@@ -287,9 +401,9 @@ export default async () => {
    * 失败交给调用方处理 —— 订阅本身不能因为这个挂掉。
    *
    * @param {object} subscription GFS 传进来的订阅对象
-   * @returns {Promise<object[]>}
+   * @returns {Promise<object[]>} 节点数组，每项带 `__after`（排序锚点）
    */
-  const fetchFlowtlsNodes = async (subscription) => {
+  const fetchFlowtls = async (subscription) => {
     const url = subscription && subscription.url
     if (!url || !/^https?:\/\//i.test(String(url))) return []
 
@@ -312,8 +426,7 @@ export default async () => {
     // 面板对 v2ray UA 返回 base64；个别面板直接返回明文链接。
     // 判据：已经出现 `<scheme>://` 就当明文，否则按 base64 解。
     const decoded = /[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : decodeBase64(text)
-    const { flowtls } = splitFlowtlsLinks(decoded)
-    return flowtls.map(parseFlowtlsLink).filter(Boolean)
+    return nodesFromEntries(splitLinksWithOrder(decoded).entries)
   }
 
   /**
@@ -335,6 +448,46 @@ export default async () => {
   }
 
   /**
+   * 把本次 flowtls 同步状态与上次比对，**只在变化时**提示并落盘。
+   *
+   * 为什么不能每次都提示：订阅是定时刷新的，几条日志级别的 toast
+   * 会让人以为节点天天在变，也把真正需要看的那一次（新增/删除/改名）淹没掉。
+   *
+   * 落盘放在变化之后：内容没变就不写，避免定时任务每几分钟磨一次 flash。
+   *
+   * @param {object} subscription
+   * @param {boolean} ok 二次抓取是否成功
+   * @param {string} err 失败原因
+   * @param {object[]} nodes
+   */
+  const notifyFlowtlsChange = async (subscription, ok, err, nodes) => {
+    const stateFile = FLOWTLS_STATE_PREFIX + subscription.id + '.json'
+    const stateNow = JSON.stringify({ ok: ok, tags: nodes.map((n) => n.tag) })
+
+    let stateLast = ''
+    try {
+      if (await Plugins.FileExists(stateFile)) {
+        stateLast = String((await Plugins.ReadFile(stateFile)) || '').trim()
+      }
+    } catch (e) {
+      // 读不到就当「上次没有状态」，本次照常提示一次
+    }
+    if (stateNow === stateLast) return
+
+    try {
+      await Plugins.WriteFile(stateFile, stateNow)
+    } catch (e) {
+      // 写不进不影响订阅，只是下次还会再提示一次
+    }
+
+    if (!ok) {
+      Plugins.message.warn(`FlowTLS 节点获取失败（其它节点不受影响）：${err}`)
+    } else if (nodes.length) {
+      Plugins.message.info(`已导入 ${nodes.length} 个 FlowTLS 节点`)
+    }
+  }
+
+  /**
    * 订阅上下文菜单 - 导出为URI
    */
   const ExportAsURI = async (subscription) => {
@@ -351,15 +504,26 @@ export default async () => {
     // FlowTLS 用原始链接原样导出：v2ray 链接体系里没有 flowtls，
     // 但 flowtls:// 本身就是「给客户端看的分享链接」，原样保留最准确。
     //
-    // 补一个换行再追加：proxy-utils 的 produce 末尾**不保证**有换行
-    // （不同版本行为不同），拼上去会变成
-    // `...#HY2节点flowtls://...`，把第一条 flowtls 链接污染成废链接。
+    // 按缓存里的锚点插回原位，而不是一律追加到末尾：追加会让这次导出的
+    // 顺序与订阅里的顺序不一致，粘贴进客户端后节点位置全变。
+    // 锚点找不到就落到末尾（旧版本缓存没有 `__after`，也是这样）。
     const flowtlsNodes = await readFlowtlsCache(subscription)
     if (flowtlsNodes.length) {
-      if (result && !result.endsWith('\n')) result += '\r\n'
+      const lines = result ? result.split(/\r?\n/).filter(Boolean) : []
       for (const node of flowtlsNodes) {
-        result += flowtlsToURI(node) + '\r\n'
+        let at = lines.length
+        if (node.__after) {
+          const idx = lines.findIndex((l) => tagOfLink(l) === node.__after)
+          if (idx >= 0) at = idx + 1
+        } else if (node.__after === '') {
+          // 与 insertFlowtls 同一套语义：空锚点 = 面板里的第一条
+          at = 0
+        }
+        lines.splice(at, 0, flowtlsToURI(node))
       }
+      // 末尾补换行：拼出去的是给人粘贴用的文本，最后一行没有换行时
+      // 再粘一条会在不同客户端里表现不一致。
+      result = lines.join('\r\n') + '\r\n'
     }
     await Plugins.ClipboardSetText(result)
     Plugins.message.success('已复制')
@@ -390,12 +554,11 @@ export default async () => {
     const produced = proxies && proxies.length
       ? ProxyUtils.produce(proxies, 'singbox', 'internal')
       : []
-    const list = Array.isArray(produced) ? produced : [produced]
+    const list = Array.isArray(produced) ? produced : produced ? [produced] : []
+    // 按锚点插回原位，而不是追加到末尾：导出的顺序要和订阅里一致
     const flowtlsNodes = await readFlowtlsCache(subscription)
-    for (const node of flowtlsNodes) {
-      list.push(flowtlsToSingBox(node))
-    }
-    await Plugins.ClipboardSetText(JSON.stringify(list))
+    const merged = insertFlowtls(list, flowtlsNodes)
+    await Plugins.ClipboardSetText(JSON.stringify(merged))
     Plugins.message.success('已复制')
   }
 
@@ -487,23 +650,26 @@ export default async () => {
     if (isBase64) {
       // GFS 给到的是 base64 原文，要先解开才能按行筛选
       const raw = decodeBase64(proxies[0].base64)
-      const { flowtls: links, rest } = splitFlowtlsLinks(raw)
-      if (links.length) {
-        flowtlsNodes = links.map(parseFlowtlsLink).filter(Boolean)
+      const { entries, rest } = splitLinksWithOrder(raw)
+      flowtlsNodes = nodesFromEntries(entries)
+      if (flowtlsNodes.length) {
         // 把剩下的内容编码回 base64，保持上游期待的输入形态
         proxies = [{ base64: encodeBase64(rest) }]
       }
     } else if (Array.isArray(proxies)) {
       // 已经是数组时（手动管理的订阅），可能夹杂 flowtls 链接字符串
       const kept = []
+      const entries = []
       for (const p of proxies) {
         if (typeof p === 'string' && isFlowtlsLink(p)) {
-          const node = parseFlowtlsLink(p)
-          if (node) flowtlsNodes.push(node)
+          entries.push({ kind: 'flowtls', tag: tagOfLink(p), raw: p })
         } else {
           kept.push(p)
+          // 普通对象用 tag/name 当锚点名（手动订阅存的是 sing-box 出站）
+          entries.push({ kind: 'other', tag: (p && (p.tag || p.name)) || '', raw: '' })
         }
       }
+      flowtlsNodes = nodesFromEntries(entries)
       if (flowtlsNodes.length) proxies = kept
     }
 
@@ -515,15 +681,15 @@ export default async () => {
     // 等不到它。这才是「GFS 订阅不到 flowtls」的真正原因。
     //
     // 抓取失败只影响 flowtls：其它节点照常导入，老缓存继续有效。
+    // 提示统一挪到函数末尾，只在状态变化时弹一次（见那里的注释）。
     let flowtlsFetchOK = true
+    let flowtlsErr = ''
     if (isGFS && !flowtlsNodes.length) {
       try {
-        flowtlsNodes = await fetchFlowtlsNodes(subscription)
+        flowtlsNodes = await fetchFlowtls(subscription)
       } catch (e) {
         flowtlsFetchOK = false
-        Plugins.message.warn(
-          `FlowTLS 节点获取失败（其它节点不受影响）：${(e && e.message) || e}`
-        )
+        flowtlsErr = String((e && e.message) || e)
       }
     }
 
@@ -564,7 +730,9 @@ export default async () => {
 
     // 如果是clash格式，并且是GFS，则转为sing-box格式
     if (isClashProxies && isGFS) {
-      proxies = ProxyUtils.produce(proxies, 'singbox', 'internal')
+      const produced = ProxyUtils.produce(proxies, 'singbox', 'internal')
+      // 与 parse 同理：单条时可能返回单个对象，后面假设数组
+      proxies = Array.isArray(produced) ? produced : produced ? [produced] : []
     }
 
     if (isGFS) {
@@ -573,16 +741,21 @@ export default async () => {
         delete proxy.domain_resolver
       })
 
-      // ---- 最后：把 flowtls 出站并进结果 ----
+      // ---- 最后：把 flowtls 出站按原始顺序插进结果 ----
       //
       // 放在 domain_resolver 清理之后：flowtls 本来就不该有那个字段，
       // 顺序反过来会让它被一次无意义的 delete 扫过。
       if (flowtlsNodes.length) {
-        for (const node of flowtlsNodes) {
-          proxies.push(flowtlsToSingBox(node))
-        }
-        Plugins.message.info(`已导入 ${flowtlsNodes.length} 个 FlowTLS 节点`)
+        proxies = insertFlowtls(proxies, flowtlsNodes)
       }
+
+      // ---- 只在「状态变了」时提示 ----
+      //
+      // 订阅是定时刷新的：每次都弹一条 toast 会让人以为节点天天在变，
+      // 也把真正需要看的那一次（新增/删除/改名）淹没掉。
+      // 状态只记「抓取是否成功 + 节点名列表」，比整份内容稳定 ——
+      // 节点换端口、换密码都不该触发提示。
+      await notifyFlowtlsChange(subscription, flowtlsFetchOK, flowtlsErr, flowtlsNodes)
     }
 
     return proxies
