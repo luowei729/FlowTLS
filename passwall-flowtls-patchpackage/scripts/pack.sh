@@ -126,7 +126,38 @@ cat > "$WORK/scripts/post-install" <<'EOF'
 # 升级安装时 IPKG_INSTROOT 指向临时根目录，此刻不能动宿主机
 [ -n "${IPKG_INSTROOT:-}" ] && exit 0
 
+# 先把旧包的残留模块清掉再装新的：
+# 升级时旧 flowtls_*.lua 已被 apk 覆盖，但 PassWall 源码里的注入点还在，
+# 若此刻 apply 恰好失败，用户看到的是「注入点在、模块是新的」这种
+# 半新半旧状态，比完全没打更难查。先跑一次让 apply 自己对齐。
 /usr/bin/passwall-flowtls apply --quiet 2>/dev/null
+
+# **验证 + 重试一次**：装完就该能用，不能指望 5 分钟后的 cron 补上。
+#
+# 为什么需要重试：安装本包时若 PassWall 正好也在升级（apk 事务交叠），
+# subscribe.lua 可能正在被替换，第一次 apply 会读到半截文件而跳过。
+# 等一秒再试一次基本必成。
+/usr/bin/passwall-flowtls verify >/dev/null 2>&1
+_rc=$?
+if [ "$_rc" -ne 0 ] && [ "$_rc" -ne 2 ]; then
+        sleep 1
+        /usr/bin/passwall-flowtls apply --quiet 2>/dev/null
+        /usr/bin/passwall-flowtls verify >/dev/null 2>&1
+        _rc=$?
+fi
+# 仍然不完整就必须留痕。
+#
+# 之前这里是 `apply --quiet 2>/dev/null` 一句话，失败**完全静默** ——
+# 用户装完立刻拉订阅，PassWall 报「暂时不支持 <类型> 类型的节点订阅」，
+# 而两边日志都看不到任何线索，只能等 5 分钟后 cron 自己好。
+# （2026-12-04 真机踩过：装完 14:25 拉订阅失败，14:40 手动 apply 才恢复。）
+#
+# 退出码 2 表示「没装 PassWall」，那是正常情况，不算失败。
+if [ "$_rc" -eq 1 ]; then
+        logger -t passwall-flowtls "post-install: 补丁未完整就位（verify=$_rc），订阅/PROTOCOL 可能不可用；请执行 passwall-flowtls apply"
+        # 不影响包安装成功：补丁不完整时 PassWall 本身仍可用，
+        # 让 apk 报错回滚反而更糟。
+fi
 
 # 清 LuCI 缓存：node_config 的类型文件列表是每次请求现扫目录，
 # 但已被 require 过的 Lua 模块会缓存在 /tmp，清掉更保险。

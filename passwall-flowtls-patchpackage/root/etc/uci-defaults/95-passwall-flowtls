@@ -6,4 +6,11 @@
 # uci-defaults 的脚本执行后会被 rc.local 自动删除，所以不需要自己 rm。
 [ -x /usr/bin/passwall-flowtls ] || exit 0
 /usr/bin/passwall-flowtls apply --quiet
+
+# 失败留痕：开机时补丁没打上就会表现为「订阅拉不到 FlowTLS、节点页没字段」，
+# 而 apply 的 --quiet 什么都不说，只能看到现象看不到原因。
+# 退出码 2 表示没装 PassWall，那是正常情况。
+/usr/bin/passwall-flowtls verify >/dev/null 2>&1
+_rc=$?
+[ "$_rc" -eq 1 ] && logger -t passwall-flowtls "启动自愈: 补丁未完整就位，请手动执行 passwall-flowtls apply"
 exit 0

@@ -1,0 +1,16 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../v2board"
+		},
+		{
+			"path": "../V2bX"
+		}
+	],
+	"settings": {
+		"chat.defaultModel": "glm/glm-5.3-flash"
+	}
+}

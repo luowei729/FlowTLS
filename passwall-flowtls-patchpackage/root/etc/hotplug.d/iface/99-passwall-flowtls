@@ -11,4 +11,11 @@
 [ "$ACTION" = ifup ] || exit 0
 [ -x /usr/bin/passwall-flowtls ] || exit 0
 /usr/bin/passwall-flowtls apply --quiet
+
+# 失败留痕：这台设备重启后补丁没恢复，用户看到的是「订阅里没有 FlowTLS」，
+# 而 apply 是 --quiet 的，一条日志都不会留。
+# 退出码 2 表示没装 PassWall，那是正常情况。
+/usr/bin/passwall-flowtls verify >/dev/null 2>&1
+_rc=$?
+[ "$_rc" -eq 1 ] && logger -t passwall-flowtls "WAN 上线自愈: 补丁未完整就位，请手动执行 passwall-flowtls apply"
 exit 0
