@@ -70,6 +70,17 @@ type Inbound struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	closeOnce sync.Once
+
+	// usersMu 保护 server / pendingPasswords 的并发访问。
+	//
+	// 面板（V2bX）会在运行期调 AddUsers/DelUsers（用户同步任务），
+	// 而 Start 可能同时发生（节点重建）。不用锁的话，
+	// 「Start 刚赋值 server」与「AddUsers 读到 nil 于是写进 pending」
+	// 会交错，结果是那批用户被遗留在 pending 里永不生效 ——
+	// 症状是「面板显示用户已添加，客户端却一直是密码错误」。
+	usersMu sync.Mutex
+	// pendingPasswords 是 Start 之前收到的凭据（见 AddUsers）。
+	pendingPasswords []string
 }
 
 // NewInbound 只校验参数。真正的监听在 Start(StartStateStart)。
@@ -88,8 +99,16 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	// 复用 ft.NormalizePasswords 而不是在这里重写一遍判断：
 	// 互斥/空值/去重三套规则分散在两层各写一份，一旦走偏就会出现
 	// 「check 通过但起不来」这种最难查的不一致。
-	if _, err := ft.NormalizePasswords(options.Password, options.Passwords, legacyPasswords(options.Users)); err != nil {
+	initialPasswords, err := ft.NormalizePasswords(options.Password, options.Passwords, legacyPasswords(options.Users))
+	if err != nil {
 		return nil, err
+	}
+	// 静态配置（非 dynamic_users）必须至少一条凭据：
+	// 忘了写 password 时不能静默变成一个谁都连不上的服务端。
+	// 动态模式（V2bX 等面板）允许先空着，凭据随后从 AddPasswords 进来。
+	if len(initialPasswords) == 0 && !options.DynamicUsers {
+		return nil, E.New("flowtls: 服务端必须配置 password 或 passwords" +
+			"（若凭据由面板下发，请设 dynamic_users=true）")
 	}
 	if options.ListenPort == 0 {
 		return nil, E.New("flowtls: listen_port is required")
@@ -183,6 +202,8 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		UDPEnabled:     &h.udpOn,
 		UDPTimeoutSecs: int(h.udpIdleTimeout / time.Second),
 		UDPMaxSessions: h.udpMaxSessions,
+		// 面板模式下允许零凭据启动（凭据随后从 AddUsers 进来）。
+		DynamicUsers: h.opts.DynamicUsers,
 		// 直接注入 sing-box 的 logger：它的 Debug/Info/Warn/Error
 		// 签名与 ft.Logger 逐字一致，因此不需要适配器。
 		//
@@ -192,8 +213,8 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	}
 	if h.opts.LocalIP != "" {
 		a, perr := netip.ParseAddr(h.opts.LocalIP)
-		if perr != nil || !a.Unmap().Is4() {
-			return E.New("flowtls: local_ip 不是合法 IPv4: ", h.opts.LocalIP)
+		if perr != nil || (!a.Unmap().Is4() && !a.Unmap().Is6()) {
+			return E.New("flowtls: local_ip 不是合法 IP: ", h.opts.LocalIP)
 		}
 		cfg.LocalIP = a.Unmap()
 	}
@@ -219,7 +240,22 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if err != nil {
 		return E.Cause(err, "flowtls: start server on ", listenAddr)
 	}
+	// 把 Start 之前收到的凭据一并建进表，再发布 server。
+	// 顺序不能反：先发布 server 会让并发的 AddUsers 走 AddPasswords，
+	// 而 pendingPasswords 又在下一次被合入时重复添加（虽然幂等，
+	// 但会掩盖「哪条路径生效了」这个排查线索）。
+	h.usersMu.Lock()
+	pending := h.pendingPasswords
+	h.pendingPasswords = nil
 	h.server = srv
+	h.usersMu.Unlock()
+	if len(pending) > 0 {
+		if uerr := srv.AddPasswords(pending); uerr != nil {
+			_ = srv.Close()
+			return E.Cause(uerr, "flowtls: 导入待建凭据")
+		}
+		h.logger.Info("flowtls: 已导入 ", len(pending), " 条启动前收到的凭据")
+	}
 	h.logger.Info("flowtls 服务端已就绪 ", srv.Addr(),
 		"（凭据 ", srv.Credentials(), " 条）; 发送路径: ", srv.SendMode())
 
@@ -250,33 +286,99 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 // listenAddrPort 把配置里的 listen / listen_port 归一成 netip.AddrPort。
 //
-// 空 listen 视为全部 IPv4 地址（0.0.0.0）：FakeTCP 目前只支持 IPv4，
-// 显式落到 IPv4 上比交给内核双栈判断更可控。
+// 空 listen 视为全部 IPv4 地址（0.0.0.0），与 Rust 的默认值一致；
+// 要 IPv6 就显式写 `"listen": "::"`（或具体的 v6 地址）。
+//
+// **不给 "::" 做双栈**：伪 TCP 走 raw socket，socket 的地址族在建连时
+// 就固定了（见 flowtls/socket_linux.go 的 rawSocket.isV6），
+// 一个 inbound 只能服务一个地址族。双栈请配两个 inbound（不同 tag、同名端口）。
 func (h *Inbound) listenAddrPort() (netip.AddrPort, error) {
-	addr, err := h.listenIPv4()
+	addr, err := h.listenAddr()
 	if err != nil {
 		return netip.AddrPort{}, err
 	}
 	return netip.AddrPortFrom(addr, h.opts.ListenPort), nil
 }
 
-// listenIPv4 只是 listenAddrPort 的拆解，mask/伪装站 也要用。
-func (h *Inbound) listenIPv4() (netip.Addr, error) {
+// listenAddr 只是 listenAddrPort 的拆解，mask/伪装站 也要用。
+func (h *Inbound) listenAddr() (netip.Addr, error) {
 	// Rust 的 `[server] listen` 默认 0.0.0.0:8443；这里用同一个默认值。
 	addr := h.opts.Listen.Build(netip.IPv4Unspecified()).Unmap()
-	if !addr.Is4() {
-		return netip.Addr{}, E.New("flowtls: listen 必须是 IPv4，得到 ", addr)
+	if !addr.Is4() && !addr.Is6() {
+		return netip.Addr{}, E.New("flowtls: listen 必须是 IPv4 或 IPv6 地址，得到 ", addr)
 	}
 	return addr, nil
 }
 
 // masqueradeHost 给出伪装站 bind 的 IP 文本。
+//
+// 伪装站是**真 TLS**，走内核 TCP，所以它可以和隧道不同地址族
+// ——但保持同族更符合「同一个端口上服务同一批访客」的预期，
+// 也避免 v6 隧道配 v4 站点时访客从 v6 访问不到。
 func (h *Inbound) masqueradeHost() string {
-	addr, err := h.listenIPv4()
+	addr, err := h.listenAddr()
 	if err != nil || addr.IsUnspecified() {
+		if addr.Is6() {
+			return "::"
+		}
 		return "0.0.0.0"
 	}
 	return addr.String()
+}
+
+// AddUsers 运行期追加凭据（面板同步用）。
+//
+// 参数语义与其它协议的 AddUsers 一致：**每条密码就是一个用户**。
+// V2bX / v2board 把用户 uuid 当密码下发，所以这里的密码同时也是
+// 路由层的 user 标识（见 handleStream 里的 metadata.User）。
+//
+// 未启动时（server == nil）缓存起来，Start 时一并建表 ——
+// 这样 AddUsers 先于 Start 调用也不会丢用户。
+func (h *Inbound) AddUsers(passwords []string) error {
+	if len(passwords) == 0 {
+		return nil
+	}
+	h.usersMu.Lock()
+	server := h.server
+	if server == nil {
+		h.pendingPasswords = append(h.pendingPasswords, passwords...)
+		h.usersMu.Unlock()
+		return nil
+	}
+	h.usersMu.Unlock()
+	return server.AddPasswords(passwords)
+}
+
+// DelUsers 运行期删除凭据（面板删除用户）。
+//
+// 同时关闭使用这些凭据的现有会话：不关的话密钥已在内存里，
+// 被删的用户能继续用完这条连接（计费漏洞）。
+func (h *Inbound) DelUsers(passwords []string) error {
+	if len(passwords) == 0 {
+		return nil
+	}
+	h.usersMu.Lock()
+	server := h.server
+	cancel := h.cancel
+	if server == nil {
+		// 还没启动：从待建表里摘掉即可。
+		drop := make(map[string]struct{}, len(passwords))
+		for _, p := range passwords {
+			drop[p] = struct{}{}
+		}
+		kept := h.pendingPasswords[:0]
+		for _, p := range h.pendingPasswords {
+			if _, hit := drop[p]; !hit {
+				kept = append(kept, p)
+			}
+		}
+		h.pendingPasswords = kept
+		h.usersMu.Unlock()
+		return nil
+	}
+	h.usersMu.Unlock()
+	_ = cancel // 会话关闭由 Listener 负责（见 RemovePasswords）
+	return server.RemovePasswords(passwords)
 }
 
 // Close 停止服务。
@@ -378,6 +480,16 @@ func (h *Inbound) handleStream(ctx context.Context, conn *quicgo.Conn, stream *q
 	metadata.InboundType = h.Type()
 	metadata.Source = M.SocksaddrFromNet(conn.RemoteAddr())
 	metadata.Destination = destination
+	// 用户标识 = 这条连接使用的凭据明文。
+	//
+	// 为什么要填：V2bX / v2board 把「用户 uuid」当作 flowtls 密码下发，
+	// 于是凭据明文就是那个 uuid —— 路由层的流量统计与限速全都按
+	// metadata.User 归集（见 V2bX core/sing/hook.go）。不填的话
+	// 每条流量的 user 都是空串，计费与限速整体失效。
+	//
+	// **这个值不进日志**：flowtls 自己的日志用 authID 派生的 uXXXXXXXX，
+	// 适配层也不打印它。
+	metadata.User = h.server.CredentialOf(conn)
 
 	h.logger.InfoContext(ctx, "inbound connection to ", destination)
 	// quic-go 的 Stream 只有 Read/Write/Close/Deadline，
@@ -482,6 +594,8 @@ func (h *Inbound) serveDatagrams(ctx context.Context, conn *quicgo.Conn) {
 			metadata.InboundType = h.Type()
 			metadata.Source = M.SocksaddrFromNet(conn.RemoteAddr())
 			metadata.Destination = target
+					// UDP 同样按凭据归集（理由见 handleStream 里的说明）。
+					metadata.User = h.server.CredentialOf(conn)
 			h.logger.DebugContext(ctx, "inbound UDP to ", target, " session=", id)
 
 			sessCtx, sessConn := canceler.NewPacketConn(pc.ctx, pc, h.udpIdleTimeout)

@@ -266,7 +266,12 @@ sudo ./dist/sing-box-1.14.4-rev.1-linux-amd64 run -c client.json   # 客户端
 
 ## 已知限制
 
-- FakeTCP 目前只支持 IPv4。
+- **FakeTCP 支持 IPv4 与 IPv6，但一个 inbound 只服务一个地址族**。
+  双栈请在 sing-box 里配两个 flowtls inbound（不同 tag、不同 listen）；
+  V2bX 侧同理（两个节点）。IPv6 发送恒走 `AF_INET6 + IPPROTO_RAW`
+  （不做 NDP 邻居发现），因此吞吐低于 IPv4 的 AF_PACKET 路径；
+  带扩展头的 IPv6 报文一律不解析（本协议从不发送扩展头）。
+  分流机制不变：ISN 标记在 TCP 头里，与 IP 版本无关。
 - **平台支持**：Linux 是唯一「完整验证」的目标；Windows 走 WinDivert 驱动，
   **代码从未在真机上跑过**——只有交叉编译和过滤器编码的字节级单测通过。
   首次部署必须按 `PROJECT_PLAN.md` §W9 的手工清单验证（管理员权限、

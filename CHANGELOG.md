@@ -1,5 +1,110 @@
 # CHANGELOG
 
+## 2026-12-04 (北京时间)
+
+### IPv6 支持 + 动态用户 + 面板（V2bX / v2board）对接
+
+**wire format 未改动**：记录布局、AAD、HKDF 参数、nonce 布局、ISN 标记
+语义全部不变（ISN 在 IPv4/IPv6 上是同一个字段），rev.20 ↔ 本次可互通。
+
+#### IPv6
+
+1. **报文层双栈**（`flowtls/packet.go`）。`ParseFrame` 按 EtherType 分发：
+   0x0800 → IPv4（20 字节头，分片丢弃），0x86DD → IPv6（40 字节固定头，
+   **带扩展头一律拒绝**）。构包 `BuildPacketInto` 按地址族写头：
+   IPv6 没有校验和/ID/DF，TCP 伪头是 40 字节（源16+目的16+长度4+零3+协议1）。
+   共用 `parseTCPHeader` 与 TCP 校验和计算，避免两个地址族解析走样。
+   **分流不需要第二套机制**：ISN 标记在 TCP 头里，与 IP 版本无关。
+
+2. **收发层**（`flowtls/socket_linux.go`）。一个 `rawSocket` 只服务一个地址族
+   （要双栈请配两个 inbound，与 sing-box 其它协议一致）：
+   - 接收：AF_PACKET 按族绑 `ETH_P_IP` / `ETH_P_IPV6`；
+   - 发送：IPv4 维持 AF_PACKET 优先（性能），**IPv6 恒走
+     `AF_INET6 + IPPROTO_RAW + IPV6_HDRINCL`** —— v6 的下一跳 MAC 要靠 NDP，
+     而 `/proc/net/arp` 只有 v4 条目；AF_PACKET 发 v6 需要自己实现邻居发现，
+     成本远大于收益（内核替我们做，代价是多走一遍 IP 层）。
+   - `localIPFor` 按族建 socket（v6 用 AF_INET6），源地址族不匹配时强制
+     重新探测：v6 隧道里填 v4 源地址会写出 `::ffff:a.b.c.d`，对端无法回包。
+
+3. **服务端地址选取修正**（`flowtls/listener.go`）。原来无条件用 8.8.8.8
+   探测出口，在「只有 link-local / 还没配全局 v6」的机器上直接
+   `network is unreachable`，连 `listen: ::1` 的本机联调都起不来。
+   现在：源地址优先用 `listen` 的具体地址，探测目的也优先用它；
+   只有 listen 是通配地址时才用公网地址逼出默认路由。
+
+4. **防火墙**（`flowtls/rules.go`）。nft 服务端脚本**双栈**：同端口同时写
+   `ft_<port>`（ipv4_addr）与 `ft6_<port>`（ipv6_addr）两个集合，
+   每条凭据两对规则（`meta nfproto ipv4/ipv6` + `ip saddr`/`ip6 saddr`）。
+   iptables 回落按族切 `iptables`/`ip6tables`，u32 偏移 v4=24、v6=44
+   （IPv6 固定头多 20 字节）。客户端的 `ip daddr`/`ip6 daddr` 与集合类型
+   都按服务端地址族生成。
+
+5. **适配层**（`sing-box/protocol/flowtls/`）。`listen` 接受任意 IPv4/IPv6
+   地址；`local_ip` 同样；客户端 `resolveServer` 支持 v6 与只含 AAAA 的域名。
+
+#### 动态用户（面板必需）
+
+6. **凭据表支持运行期增删**（`flowtls/listener.go`）。`userTable` 加读写锁，
+   `Listener` 新增 `AddPasswords` / `RemovePasswords`：
+   - 幂等（面板可能重复下发全量列表）；
+   - 增删后**重算 ISN 标记并重写防火墙** —— 少了这步新用户的 SYN 在内核层
+     就被 RST，而服务端日志里只有「没有新连接」；
+   - 删除时**主动关闭使用该凭据的会话**（密钥已在内存里，不关就是计费漏洞）。
+   `isnMarks` 改成 `atomic.Pointer` 快照（收包热路径读，另一个协程写）。
+   显式配置的 `isn_mark` 在增删时保持不变（兼容冻结部署）。
+
+7. **`dynamic_users` 开关**（`flowtls/config.go` + `option/flowtls.go`）。
+   为 true 时允许零凭据启动（先监听、随后加用户），并保证**空表 = 全拒**
+   （鉴权仍逐包 AEAD）。静态配置仍强制要求至少一条密码，
+   否则「忘了写 password」会变成没有任何提示的不可用服务端。
+
+8. **连接身份**（`flowtls/session.go` + `quic/server.go`）。
+   `Session.CredentialPassword()` 与 `quic.Server.CredentialOf(conn)` 暴露
+   「这条连接用的是哪条凭据」，sing-box 适配层把它填进 `metadata.User`。
+   这是面板按用户计费/限速的唯一入口；明文只用于身份映射，**不进任何日志**
+   （flowtls 自己的日志仍只用 authID 派生的 uXXXXXXXX）。
+
+#### sing-box 子模块
+
+9. **动态创建的 inbound 当场启动**（`sing-box/adapter/inbound/dynamic_start.go`
+   + manager.go 两行）。上游假设 inbound 全部来自配置文件，Create 只构造不启动；
+   面板在 Box.Start 之后才 Create 节点，那批 inbound 会静静躺着永不 listen
+   （现象：「面板显示在线，客户端连不上」，日志无错误）。用**新文件**补齐
+   同样的语义，`git subtree pull` 不冲突。
+
+10. **`flowtls_olddeps` 构建标签**（`flowtls/quic/compat_*.go`）。
+    V2bX 依赖 sing-box 1.13 生态（quic-go v0.55 / sing v0.8 / sing-quic v0.6），
+    而 FlowTLS 主仓是 v0.61 / v0.9 / v0.7。三处 API 差异（Brutal 构造签名、
+    拥塞事件时间类型、`InitialPacketSize`）全部收进两个 8 行文件；
+    V2bX 构建加 `-tags flowtls_olddeps`，主仓默认路径不变。
+
+#### 面板对接
+
+11. **v2board**（`v2board` 仓库）：新增 `ServerFlowtls` 模型、
+    `FlowtlsController`（save/drop/update/copy）、4 条后台路由、
+    `ServerService` 三个查询、`UniProxyController::config` 的 `flowtls` 分支、
+    `CacheKey` 三个键、建表 SQL（install/update）、后台页签与表单
+    （`update-flowtls.sh` 一键更新）。
+    **节点不下发 password**：凭据按用户下发（uuid 即密码），
+    否则所有用户共用一条凭据，计费与限速整体失效。
+    订阅生成（Singbox）新增 `buildFlowtls`，**不输出 tls 块**（外层是伪 TLS）。
+
+12. **V2bX**：新增**独立 core**（`core/flowtls/`），与 `core/hy2` 同构。
+    为什么不塞进 `core/sing`：实测把 sing-box 换成 1.14 后，上游移除了
+    `Inbound.AddUsers` / `InboundManager.Remove` / `RealityOptions.Xver`，
+    V2bX 的整棵依赖树（含 xray、sing-tun）也会因为 quic-go/qpack 升版本
+    而编译失败。独立 core 只依赖 flowtls 库本身：
+    `AddNode` 建监听、`AddUsers` 加凭据、`DelUsers` 吊销并断连、
+    双向计数上报、限速走 `limiter.CheckLimit`、UDP 走 DATAFRAM 会话表。
+
+#### 已知限制（新增）
+
+- 一个 flowtls inbound 只服务一个地址族；双栈请配两个 inbound
+  （同端口不同 listen 地址，或不同端口）。
+- IPv6 发送恒走 IPPROTO_RAW，吞吐低于 IPv4 的 AF_PACKET 路径
+  （IPv4 已有的性能结论不适用于 v6）。
+- IPv6 报文带扩展头一律不解析（本协议从不发送扩展头）。
+
 ## 2026-11-30 (北京时间)
 
 ### 全量代码审查修复 + rev.20 发行

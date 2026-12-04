@@ -14,7 +14,7 @@ import (
 // 否则 "f1004000" 会被按十进制解析失败并返回 0，规则永不命中。
 // 后果很隐蔽——`iptables -C` 报告规则存在，但内核照旧回 RST 把连接打断。
 func TestU32ExprHasHexPrefix(t *testing.T) {
-	rules := serverRules(8443, []uint16{0xF107})
+	rules := serverRules(8443, []uint16{0xF107}, false)
 	// 一个标记两条：①认出 SYN 并记入 recent 列表 ②该来源的后续包一并丢弃。
 	if len(rules) != 2 {
 		t.Fatalf("一个标记应生成 2 条规则（记账 + 查表），得到 %d", len(rules))
@@ -44,8 +44,8 @@ func TestU32ExprHasHexPrefix(t *testing.T) {
 
 // TestServerRuleFollowsMagic 验证标记值来自配置，不写死。
 func TestServerRuleFollowsMagic(t *testing.T) {
-	a := strings.Join(serverRules(8443, []uint16{0xF107})[0].spec, " ")
-	b := strings.Join(serverRules(8443, []uint16{0x1E07})[0].spec, " ")
+	a := strings.Join(serverRules(8443, []uint16{0xF107}, false)[0].spec, " ")
+	b := strings.Join(serverRules(8443, []uint16{0x1E07}, false)[0].spec, " ")
 	if a == b {
 		t.Fatal("不同 magic 必须生成不同规则")
 	}
@@ -60,8 +60,8 @@ func TestServerRuleFollowsMagic(t *testing.T) {
 // 有 1/256 ≈ 0.39% 会被误 DROP。ISN 可以自由用低 16 位，
 // 误判率降到 1/65536 —— 这是换用 ISN 的附带收益。
 func TestISNMarkUsesAllBits(t *testing.T) {
-	a := strings.Join(serverRules(8443, []uint16{0xF100})[0].spec, " ")
-	b := strings.Join(serverRules(8443, []uint16{0xF1FF})[0].spec, " ")
+	a := strings.Join(serverRules(8443, []uint16{0xF100}, false)[0].spec, " ")
+	b := strings.Join(serverRules(8443, []uint16{0xF1FF}, false)[0].spec, " ")
 	if a == b {
 		t.Fatal("ISN 标记的低字节必须参与匹配（与 IP ID 的旧行为不同）")
 	}
@@ -72,7 +72,7 @@ func TestISNMarkUsesAllBits(t *testing.T) {
 
 // TestServerRuleShape 验证服务端规则的表、链、端口与动作。
 func TestServerRuleShape(t *testing.T) {
-	r := serverRules(8443, []uint16{0xF107})[0]
+	r := serverRules(8443, []uint16{0xF107}, false)[0]
 	if r.table != "raw" {
 		t.Fatalf("服务端规则必须在 raw 表，实际 %q", r.table)
 	}
@@ -265,7 +265,7 @@ func TestClientIngressUsesInputHook(t *testing.T) {
 // 服务端启动直接 FATAL。旧单测只 Join(spec) 判断内容，看不出来，
 // 所以这里必须检查**完整参数列表**里动作词的出现次数。
 func TestNoDuplicatedAction(t *testing.T) {
-	all := append(serverRules(8443, []uint16{0xF107}),
+	all := append(serverRules(8443, []uint16{0xF107}, false),
 		clientRules(netip.MustParseAddrPort("203.0.113.9:8443"), 0xF107)...)
 	for i, r := range all {
 		for _, op := range []string{"-A", "-C", "-D"} {
@@ -308,11 +308,16 @@ func TestNftServerScriptShape(t *testing.T) {
 		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 notrack",
 		// 动态集合：只有 ISN 标记的 SYN 才记账，数据包的 DROP 全靠它
 		"add set inet flowtls ft_8443 { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
-		// 每条凭据的 ISN 标记各一条记账规则（多凭据部署的核心）
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 tcp flags syn @th,48,16 0x1e00 update @ft_8443 { ip saddr . tcp sport } drop",
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 tcp flags syn @th,48,16 0xc500 update @ft_8443 { ip saddr . tcp sport } drop",
+		// IPv6 集合与链共存：同端口可能同时有 v4/v6 两个 inbound
+		"add set inet flowtls ft6_8443 { type ipv6_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
+		// 每条凭据的 ISN 标记各两条记账规则（v4 + v6，多凭据部署的核心）
+		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv4 tcp flags syn @th,48,16 0x1e00 update @ft_8443 { ip saddr . tcp sport } drop",
+		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv6 tcp flags syn @th,48,16 0x1e00 update @ft6_8443 { ip6 saddr . tcp sport } drop",
+		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv4 tcp flags syn @th,48,16 0xc500 update @ft_8443 { ip saddr . tcp sport } drop",
+		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv6 tcp flags syn @th,48,16 0xc500 update @ft6_8443 { ip6 saddr . tcp sport } drop",
 		// 该流后续包按集合丢弃（否则内核逐包回 RST），同时刷新条目
 		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 ip saddr . tcp sport @ft_8443 update @ft_8443 { ip saddr . tcp sport } drop",
+		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 ip6 saddr . tcp sport @ft6_8443 update @ft6_8443 { ip6 saddr . tcp sport } drop",
 	}
 	for _, m := range musts {
 		if !strings.Contains(s, m) {
@@ -382,7 +387,7 @@ func TestNftSetMatchRulesRefresh(t *testing.T) {
 // 的包），等于无差别丢包。这条路径只有在 password 派生异常或配置出错时
 // 才会走到，但后果极严重，必须挡住。
 func TestServerRulesSkipZeroMark(t *testing.T) {
-	rules := serverRules(8443, []uint16{0, 0x1E00})
+	rules := serverRules(8443, []uint16{0, 0x1E00}, false)
 	// 0x1E00 那个标记生成 2 条（记账 + 查表）；mark=0 一条都不生成。
 	if len(rules) != 2 {
 		t.Fatalf("mark=0 必须被跳过，只应剩 2 条规则，得到 %d", len(rules))

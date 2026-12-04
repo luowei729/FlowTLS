@@ -98,6 +98,16 @@ type Session struct {
 	// 直接沿用它就是**零配置且永远正确**的源地址。
 	localIP netip.Addr
 
+	// credentialPassword 是本会话所用凭据的明文。
+	//
+	// **只给上层做身份映射，不参与任何日志。**
+	// 用法见 userEntry.password 的注释：上层把用户 uuid 当作密码，
+	// 于是它就能把连接归到具体用户上（计费/限速）。
+	//
+	// 客户端会话留空（客户端不知道也不需要知道自己用的是哪条凭据的
+	// “别人视角”）；服务端在建会话时填入。
+	credentialPassword string
+
 	// mu 保护下面所有 TCP 状态与写缓冲。
 	//
 	// quic-go 的发送协程调 WriteTo（改 seq/ipid）与我们的收包协程
@@ -189,6 +199,16 @@ type Session struct {
 	// （Rust 没有存活判定，见文件头）。
 	lastSeenAt atomic.Int64
 }
+
+// CredentialPassword 返回本会话所用凭据的明文，供上层映射用户身份。
+//
+// **调用方绝不能把它写进日志。**
+// 日志里要标识凭据请用 flowtls 自己打印的 id（uXXXXXXXX），
+// 那是 authID 的短摘要，能对上下游但不泄露密钥。
+//
+// 返回空串表示本端是客户端，或服务端没能定位凭据
+// （正常情况下不会发生：服务端会话一定经过首包鉴权）。
+func (s *Session) CredentialPassword() string { return s.credentialPassword }
 
 // net.PacketConn 接口断言。编译期即可发现签名不一致。
 var _ net.PacketConn = (*Session)(nil)

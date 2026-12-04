@@ -129,7 +129,7 @@ func NextIPID(cur uint16) uint16 {
 	return cur + 1 // uint16 自然回绕，与内核行为一致
 }
 
-// ParsedPacket 是解析后的 IPv4 + TCP 报文视图。
+// ParsedPacket 是解析后的 IPv4/IPv6 + TCP 报文视图。
 //
 // Payload 直接借用接收缓冲区，零拷贝。
 // 部分字段当前没有读取（Ack/Window/TSecr），但保留它们是有意的：
@@ -139,7 +139,11 @@ type ParsedPacket struct {
 	SrcPort, DstPort uint16
 	Seq, Ack         uint32
 	Flags            uint8
-	IPID             uint16
+	// IPID 只对 IPv4 有意义；IPv6 头没有 ID 字段，恒为 0。
+	//
+	// 分流早已不用它（改用 TCP ISN，见 mark.go），
+	// 保留字段只为「抓包对照」时能看清对端设了什么值。
+	IPID uint16
 	// Window 是 TCP 窗口字段（未经 wscale 放大）
 	Window uint16
 	// WScale 是 TCP 选项里的窗口缩放因子（kind=3）；-1 表示未携带。
@@ -176,8 +180,15 @@ func fold(sum uint32) uint16 {
 	return ^uint16(sum)
 }
 
-// ParseFrame 解析 AF_PACKET 收到的以太网帧，提取 IPv4 + TCP 视图。
-// 只支持无分片的 IPv4 单播报文；分片、IPv6、非 TCP 一律返回 false。
+// ParseFrame 解析 AF_PACKET 收到的以太网帧，提取 IPv4/IPv6 + TCP 视图。
+//
+// 支持无分片的 IPv4 与无扩展头的 IPv6 单播报文；
+// 分片、带扩展头、非 TCP 一律返回 false。
+//
+// **IPv6 扩展头直接拒绝而不是跳过**：本协议自己构造的包永远不带扩展头
+// （BuildPacketInto 只写 40 字节固定头），所以正常流量不会走到这条路径。
+// 而跳过扩展头要处理长度可变的链式结构，任何一处算错都会让后续偏移错位 ——
+// 那种错误会把无关流量解析成「看起来合理」的伪包，比直接拒绝危险得多。
 func ParseFrame(frame []byte) (ParsedPacket, bool) {
 	var zero ParsedPacket
 	// 以太网头最短 14 字节
@@ -196,12 +207,22 @@ func ParseFrame(frame []byte) (ParsedPacket, bool) {
 		etherType = binary.BigEndian.Uint16(frame[off+2 : off+4])
 		off += 4
 	}
-	// 只关心 IPv4
-	if etherType != 0x0800 || len(frame) < off+20 {
+	switch etherType {
+	case 0x0800:
+		return parseIPv4TCP(frame[off:])
+	case 0x86dd:
+		return parseIPv6TCP(frame[off:])
+	default:
 		return zero, false
 	}
+}
 
-	ip := frame[off:]
+// parseIPv4TCP 解析 IPv4 + TCP（无分片）。
+func parseIPv4TCP(ip []byte) (ParsedPacket, bool) {
+	var zero ParsedPacket
+	if len(ip) < IPHdrLen {
+		return zero, false
+	}
 	if ip[0]>>4 != 4 {
 		return zero, false
 	}
@@ -225,8 +246,42 @@ func ParseFrame(frame []byte) (ParsedPacket, bool) {
 	var srcOct, dstOct [4]byte
 	copy(srcOct[:], ip[12:16])
 	copy(dstOct[:], ip[16:20])
+	return parseTCPHeader(ip[ihl:totalLen], netip.AddrFrom4(srcOct),
+		netip.AddrFrom4(dstOct), binary.BigEndian.Uint16(ip[4:6]))
+}
 
-	tcp := ip[ihl:totalLen]
+// parseIPv6TCP 解析 IPv6 + TCP（固定头，无扩展头）。
+func parseIPv6TCP(ip []byte) (ParsedPacket, bool) {
+	var zero ParsedPacket
+	if len(ip) < IPv6HdrLen {
+		return zero, false
+	}
+	if ip[0]>>4 != 6 {
+		return zero, false
+	}
+	// Next Header 在固定头偏移 6；必须是 TCP。
+	// 6/17/43/44/50/51/60 都是扩展头，一律拒绝（见 ParseFrame 注释）。
+	if ip[6] != 6 {
+		return zero, false
+	}
+	payloadLen := int(binary.BigEndian.Uint16(ip[4:6]))
+	totalLen := IPv6HdrLen + payloadLen
+	if totalLen > len(ip) {
+		return zero, false
+	}
+	var srcOct, dstOct [16]byte
+	copy(srcOct[:], ip[8:24])
+	copy(dstOct[:], ip[24:40])
+	return parseTCPHeader(ip[IPv6HdrLen:totalLen], netip.AddrFrom16(srcOct),
+		netip.AddrFrom16(dstOct), 0)
+}
+
+// parseTCPHeader 解析 TCP 头与选项，ipID 只对 IPv4 传入非零值。
+//
+// 两种 IP 版本共用这一段：TCP 头与选项的解析完全相同，
+// 分开放两份必然会在「改一处忘另一处」时表现出只在某个地址族上失灵。
+func parseTCPHeader(tcp []byte, src, dst netip.Addr, ipID uint16) (ParsedPacket, bool) {
+	var zero ParsedPacket
 	if len(tcp) < 20 {
 		return zero, false
 	}
@@ -236,14 +291,14 @@ func ParseFrame(frame []byte) (ParsedPacket, bool) {
 	}
 
 	p := ParsedPacket{
-		Src:     netip.AddrFrom4(srcOct),
-		Dst:     netip.AddrFrom4(dstOct),
+		Src:     src,
+		Dst:     dst,
 		SrcPort: binary.BigEndian.Uint16(tcp[0:2]),
 		DstPort: binary.BigEndian.Uint16(tcp[2:4]),
 		Seq:     binary.BigEndian.Uint32(tcp[4:8]),
 		Ack:     binary.BigEndian.Uint32(tcp[8:12]),
 		Flags:   tcp[13],
-		IPID:    binary.BigEndian.Uint16(ip[4:6]),
+		IPID:    ipID,
 		Window:  binary.BigEndian.Uint16(tcp[14:16]),
 		WScale:  -1,
 	}
@@ -289,6 +344,12 @@ const (
 	TCPHdrWithTS = 20 + TSOptLen
 	// IPHdrLen 是 IPv4 基础头长度。
 	IPHdrLen = 20
+	// IPv6HdrLen 是 IPv6 固定头长度。
+	//
+	// **IPv6 头没有校验和、没有 IP ID、没有选项**：
+	// 长度固定 40 字节，扩展头链不参与（我们从不发送扩展头，
+	// 解析侧也直接拒绝，见 ParseFrame）。
+	IPv6HdrLen = 40
 
 	// WScale 是伪 SYN / SYN-ACK 携带的 TCP 窗口缩放因子。
 	//
@@ -426,8 +487,10 @@ func seqLen(flags uint8, payloadLen int) uint32 {
 	return n
 }
 
-// BuildPacket 构造一个完整的 IPv4 + TCP 报文（不含以太网头）。
+// BuildPacket 构造一个完整的 IP + TCP 报文（不含以太网头）。
 //
+// 地址族由 dstIP 决定：IPv4 写 20 字节头（带校验和），
+// IPv6 写 40 字节固定头（无校验和）。
 // 分配一块刚好够用的缓冲；热路径请用 BuildPacketInto 复用缓冲。
 func BuildPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seg TcpSeg) []byte {
 	optsLen := TSOptLen
@@ -438,7 +501,7 @@ func BuildPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seg TcpSeg) [
 	return BuildPacketInto(out, srcIP, dstIP, srcPort, dstPort, seg)
 }
 
-// BuildPacketInto 把一个完整的 IPv4 + TCP 报文写进 out。
+// BuildPacketInto 把一个完整的 IP + TCP 报文写进 out。
 //
 // **语义与 Rust `build_packet_into` 一致：把 out 调整到 total_len，
 // 然后从偏移 0 覆写（不是 append）。** 这样稳态可以复用同一块缓冲：
@@ -446,6 +509,11 @@ func BuildPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seg TcpSeg) [
 //
 // 选项为空 = 数据包/纯 ACK，统一带 12 字节时间戳；
 // 否则用调用方给的完整选项表（SYN / SYN-ACK）。
+//
+// **地址族跟 dstIP 走，不看 srcIP**：dstIP 决定了包要发到哪里，
+// 而 srcIP 在「配置写错被自动纠正」的路径上可能还是旧值。
+// 两者不一致时以 dst 为准至少能保证包发得出去（源地址会在
+// newRawSocket 里被纠正到同族）。
 func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seg TcpSeg) []byte {
 	autoTS := len(seg.Options) == 0
 	headerLen := TCPHdrWithTS
@@ -453,7 +521,16 @@ func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint1
 		headerLen = 20 + len(seg.Options)
 	}
 	tcpLen := headerLen + len(seg.Payload)
-	totalLen := IPHdrLen + tcpLen
+
+	// IPv6 判定用 Is6() && !Is4In6()：
+	// ::ffff:1.2.3.4 这种映射地址必须按 IPv4 处理，否则会写出
+	// 一个「目的地址其实是 v4」的 v6 包，到网关就被丢。
+	isV6 := dstIP.Is6() && !dstIP.Is4In6()
+	ipHdrLen := IPHdrLen
+	if isV6 {
+		ipHdrLen = IPv6HdrLen
+	}
+	totalLen := ipHdrLen + tcpLen
 
 	// 复用容量：resize 只改长度，已分配的堆内存保留；下面每个字节都会被覆盖，
 	// 因此不需要先清零（少一次 memset）。
@@ -463,24 +540,57 @@ func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint1
 		out = out[:totalLen]
 	}
 
-	srcOct := srcIP.As4()
-	dstOct := dstIP.As4()
+	// 伪头缓冲按最大需求（IPv6 的 40 字节）在栈上开，
+	// 两个分支共用，避免在热路径上多一次分配。
+	var pseudo [40]byte
+	var pseudoLen int
 
-	// ---- IPv4 头 ----
-	out[0] = 0x45 // 版本 4，头长 5*4=20
-	out[1] = 0    // TOS 普通
-	binary.BigEndian.PutUint16(out[2:4], uint16(totalLen))
-	binary.BigEndian.PutUint16(out[4:6], seg.IPID)
-	binary.BigEndian.PutUint16(out[6:8], 0x4000) // DF 位，禁止分片
-	out[8] = 64                                  // TTL
-	out[9] = 6                                   // TCP
-	out[10], out[11] = 0, 0                      // 校验和先占位
-	copy(out[12:16], srcOct[:])
-	copy(out[16:20], dstOct[:])
-	binary.BigEndian.PutUint16(out[10:12], fold(sum16(out[:IPHdrLen])))
+	if isV6 {
+		// ---- IPv6 固定头 ----
+		//
+		// 没有校验和、没有 ID、没有 DF 位：这些字段在 v6 里根本不存在，
+		// 抄 IPv4 的写法会写出损坏的包。
+		src16 := srcIP.As16()
+		dst16 := dstIP.As16()
+		out[0] = 0x60 // 版本 6，无流量类别（TOS 等价位全 0，与普通站点流量一致）
+		binary.BigEndian.PutUint16(out[4:6], uint16(tcpLen)) // payload length
+		out[6] = 6                                          // next header = TCP
+		out[7] = 64                                         // hop limit，与 IPv4 的 TTL 64 对齐
+		copy(out[8:24], src16[:])
+		copy(out[24:40], dst16[:])
+
+		// 伪头：源(16) + 目的(16) + 长度(4) + 零(3) + next header(1)
+		copy(pseudo[0:16], src16[:])
+		copy(pseudo[16:32], dst16[:])
+		binary.BigEndian.PutUint32(pseudo[32:36], uint32(tcpLen))
+		pseudo[39] = 6
+		pseudoLen = 40
+	} else {
+		// ---- IPv4 头 ----
+		srcOct := srcIP.As4()
+		dstOct := dstIP.As4()
+		out[0] = 0x45 // 版本 4，头长 5*4=20
+		out[1] = 0    // TOS 普通
+		binary.BigEndian.PutUint16(out[2:4], uint16(totalLen))
+		binary.BigEndian.PutUint16(out[4:6], seg.IPID)
+		binary.BigEndian.PutUint16(out[6:8], 0x4000) // DF 位，禁止分片
+		out[8] = 64                                  // TTL
+		out[9] = 6                                   // TCP
+		out[10], out[11] = 0, 0                      // 校验和先占位
+		copy(out[12:16], srcOct[:])
+		copy(out[16:20], dstOct[:])
+		binary.BigEndian.PutUint16(out[10:12], fold(sum16(out[:IPHdrLen])))
+
+		// 伪头：源(4) + 目的(4) + 零(1) + 协议(1) + TCP 长度(2)
+		copy(pseudo[0:4], srcOct[:])
+		copy(pseudo[4:8], dstOct[:])
+		pseudo[9] = 6
+		binary.BigEndian.PutUint16(pseudo[10:12], uint16(tcpLen))
+		pseudoLen = 12
+	}
 
 	// ---- TCP 头 ----
-	t := out[IPHdrLen : IPHdrLen+headerLen]
+	t := out[ipHdrLen : ipHdrLen+headerLen]
 	binary.BigEndian.PutUint16(t[0:2], srcPort)
 	binary.BigEndian.PutUint16(t[2:4], dstPort)
 	binary.BigEndian.PutUint32(t[4:8], seg.Seq)
@@ -499,19 +609,15 @@ func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint1
 	}
 
 	// 载荷拷贝到 TCP 头之后
-	copy(out[IPHdrLen+headerLen:], seg.Payload)
+	copy(out[ipHdrLen+headerLen:], seg.Payload)
 
 	// ---- TCP 校验和（伪头 + TCP 头 + 载荷，全程零额外拷贝）----
-	// 伪头 12 字节放栈上：源 IP(4) + 目的 IP(4) + 0 + 协议(1) + TCP 长度(2)
-	var pseudo [12]byte
-	copy(pseudo[0:4], srcOct[:])
-	copy(pseudo[4:8], dstOct[:])
-	pseudo[9] = 6
-	binary.BigEndian.PutUint16(pseudo[10:12], uint16(tcpLen))
+	//
+	// 伪头已经在上面按地址族填好（12 字节 v4 / 40 字节 v6）。
 	// TCP 头里的校验和字段此刻是 0，正好符合反码求和规则；
-	// TCP 头与载荷在 out 中是连续的，一次遍历覆盖两段
-	sum := sum16(pseudo[:]) + sum16(out[IPHdrLen:totalLen])
-	binary.BigEndian.PutUint16(out[IPHdrLen+16:IPHdrLen+18], fold(sum))
+	// TCP 头与载荷在 out 中是连续的，一次遍历覆盖两段。
+	sum := sum16(pseudo[:pseudoLen]) + sum16(out[ipHdrLen:totalLen])
+	binary.BigEndian.PutUint16(out[ipHdrLen+16:ipHdrLen+18], fold(sum))
 
 	return out
 }

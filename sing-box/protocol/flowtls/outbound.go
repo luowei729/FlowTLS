@@ -220,22 +220,34 @@ func (o *Outbound) Close() error {
 	return nil
 }
 
-// resolveServer 解析服务端地址，只取 IPv4（FakeTCP 的已知限制）。
+// resolveServer 解析服务端地址。
+//
+// 支持 IPv4 与 IPv6。**不做 v4/v6 的自动回落**（例如解析到 v6 不可达时
+// 改试 v4）：伪 TCP 的一个 outbound 就是一条固定四元组通道，
+// 在连上之前换地址意味着 hasSettled 之后的每条流都可能换 IP，
+// NAT 侧会看到「同一隧道忽 v4 忽 v6」，排查成本远高于收益。
+// 需要回落就在 route 里配两个 outbound。
+//
+// 域名解析优先取地址族的 **A/AAAA 都查**（LookupNetIP "ip"）：
+// 只查 ip4 会让「只有 AAAA 记录」的服务端域名完全不可用，
+// 而用户看到的只是「解析失败」。
 func (o *Outbound) resolveServer() (netip.AddrPort, error) {
 	if a, err := netip.ParseAddr(o.opts.Server); err == nil {
-		if !a.Unmap().Is4() {
-			return netip.AddrPort{}, E.New("flowtls: server 必须是 IPv4 地址，得到 ", a)
+		a = a.Unmap()
+		if !a.Is4() && !a.Is6() {
+			return netip.AddrPort{}, E.New("flowtls: server 不是合法 IP，得到 ", a)
 		}
-		return netip.AddrPortFrom(a.Unmap(), o.opts.ServerPort), nil
+		return netip.AddrPortFrom(a, o.opts.ServerPort), nil
 	}
-	// 域名必须在这里解析成 IPv4：伪 TCP 层需要真实 IP 才能构造报文头。
-	addrs, err := net.DefaultResolver.LookupNetIP(o.ctx, "ip4", o.opts.Server)
+	// 域名必须在这里解析成真实 IP：伪 TCP 层需要具体地址才能构造报文头。
+	addrs, err := net.DefaultResolver.LookupNetIP(o.ctx, "ip", o.opts.Server)
 	if err != nil {
 		return netip.AddrPort{}, E.Cause(err, "解析服务端域名 ", o.opts.Server)
 	}
 	if len(addrs) == 0 {
-		return netip.AddrPort{}, E.New("flowtls: ", o.opts.Server, " 没有 IPv4 地址")
+		return netip.AddrPort{}, E.New("flowtls: ", o.opts.Server, " 没有可用地址")
 	}
+	// 取第一个：操作系统返回的顺序已经是 RFC 6724 的偏好顺序（v6 优先）。
 	return netip.AddrPortFrom(addrs[0].Unmap(), o.opts.ServerPort), nil
 }
 

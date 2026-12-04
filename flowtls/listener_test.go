@@ -15,16 +15,17 @@ import (
 // errSocketClosed，被 noteSendError 忽略，不需要 root 也不会真的发包。
 // localIP 必须有值，否则构包时 As4() 会 panic。
 func newTestListener() *Listener {
-	return &Listener{
-		raw:      newTestRawSocket(),
-		port:     8443,
-		isnMarks: []uint16{0xF107},
-		byAddr:   make(map[netip.AddrPort]*Session),
-		pending:  make(map[netip.AddrPort]*synState),
+	l := &Listener{
+		raw:     newTestRawSocket(),
+		port:    8443,
+		byAddr:  make(map[netip.AddrPort]*Session),
+		pending: make(map[netip.AddrPort]*synState),
 		// 手工构造会绕过 NewListener 的 loggerOr 归一，
 		// 必须显式给个实现：nil 接口调方法会 panic。
 		logger: nopLogger{},
 	}
+	l.storeMarks([]uint16{0xF107})
+	return l
 }
 
 // newTestRawSocket 由平台测试文件提供（socket_linux_test.go / socket_windows_test.go）：
@@ -138,7 +139,7 @@ func TestMaintainLoopHonorsIdleTimeout(t *testing.T) {
 func TestSYNACKSeqMatchesSessionStart(t *testing.T) {
 	l := newTestListener()
 	const mark uint16 = 0xF107
-	l.isnMarks = []uint16{mark}
+	l.storeMarks([]uint16{mark})
 	addr := netip.MustParseAddrPort("203.0.113.7:44300")
 
 	l.handleSYN(addr, ParsedPacket{
@@ -178,7 +179,7 @@ func TestSYNACKSeqMatchesSessionStart(t *testing.T) {
 // 任何值都是合法标记。高 16 位必须完全不参与匹配。
 func TestISNMarkOf(t *testing.T) {
 	l := newTestListener()
-	l.isnMarks = []uint16{0xF107}
+	l.storeMarks([]uint16{0xF107})
 
 	hit := ParsedPacket{Seq: 0x1234F107, Flags: TCPSYN}
 	if got := l.isnMarkOf(hit); got != 0xF107 {

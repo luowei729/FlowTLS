@@ -118,6 +118,13 @@ type FlowTLSInboundOptions struct {
 	// 不配时 inbound 只做隧道，端口由其它进程（nginx/caddy）负责，
 	// 与 Rust 版不配 site 时的行为一致。
 	Masquerade *FlowTLSMasqueradeOptions `json:"masquerade,omitempty"`
+	// DynamicUsers 表示凭据由上层在**运行期**下发（面板模式，如 V2bX）。
+	//
+	// 为 true 时允许 password / passwords 全空：先建监听，随后逐个加用户；
+	// 不设时仍然强制要求至少一条凭据（静态配置忘了写密码必须报错）。
+	//
+	// **空表不会放行任何人**：鉴权仍然逐包 AEAD，表空就是全拒。
+	DynamicUsers bool `json:"dynamic_users,omitempty"`
 }
 
 // FlowTLSMasqueradeOptions 对应 Rust `SiteFile` + `TlsFile`。

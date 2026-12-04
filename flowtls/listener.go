@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -75,7 +76,16 @@ type Listener struct {
 	// 不知道对方用的是哪条凭据，所以只能把每条凭据的派生标记都纳入范围
 	// （见 ServerConfig.ISNMarks）。这是多凭据部署下「标记从 password
 	// 派生」能成立的关键 —— 服务端不需要预先知道谁来连。
-	isnMarks []uint16
+	//
+	// **用原子快照而不是普通切片**：AddPasswords/RemovePasswords 会在
+	// 运行期换掉整份列表（面板加用户），而 isnMarkOf 在收包协程的每帧
+	// 热路径上读它。普通切片换写会产生数据竞争。
+	isnMarks atomic.Pointer[[]uint16]
+	// fixedMark 是配置里显式钉死的标记（0 表示按凭据派生）。
+	// 非 0 时增删用户不改变标记集合。
+	fixedMark uint16
+	// firewallFamily 是本 Listener 的地址族，重写防火墙规则时要用。
+	firewallFamily bool
 	// logger 是诊断日志出口，恒非 nil（构造时经 loggerOr 归一）。
 	//
 	// 服务端所有会话共享它：收包路径是单协程共享 socket，
@@ -140,16 +150,36 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	// 凭据的标记都纳入识别范围。
 	isnMarks := cfg.ISNMarks()
 
-	// 探测用的目的地址**不能是监听地址**。
+	// 源地址与探测目的的选取，按优先级：
 	//
-	// 服务端 listen 通常是 0.0.0.0，拿它去查路由/网关 MAC 必然失败：
-	// 0.0.0.0 没有下一跳。与 Rust 一致：固定用 8.8.8.8（必然走默认路由）。
-	dst := netip.MustParseAddr("8.8.8.8")
+	//   1. 源地址：配置的 local_ip 优先（NAT 云主机要显式填内网地址）；
+	//      没配时**用 listen 的具体地址**——客户端发往的就是这个地址，
+	//      回包源地址填它永远正确，而且不需要任何路由探测。
+	//   2. 探测目的：listen 是具体地址时就用它（回环/单 IP 机器可离线建 socket）；
+	//      listen 是通配地址（0.0.0.0 / ::）时才用公网地址逼出默认路由。
+	//
+	// 为什么必须这样：之前无条件用 8.8.8.8 探测，在只有 link-local 的机器
+	// （或 IPv6 还没配全局地址的云主机）上会直接 `network is unreachable`，
+	// 连 `listen: ::1` 的本机联调都起不来。用 listen 自身地址就不依赖出口。
+	listenAddr := cfg.Listen.Addr().Unmap()
+	isV6 := listenAddr.Is6()
+	local := cfg.LocalIP
+	if !local.IsValid() && !listenAddr.IsUnspecified() {
+		local = listenAddr
+	}
+	dst := listenAddr
+	if dst.IsUnspecified() || !dst.IsValid() {
+		if isV6 {
+			dst = netip.MustParseAddr("2001:4860:4860::8888")
+		} else {
+			dst = netip.MustParseAddr("8.8.8.8")
+		}
+	}
 	// 服务端传 true：下载方向的服务端要发全部数据，
 	// AF_PACKET 在 1 核 ARM 上比 IPPROTO_RAW 快 3~4 倍（见 socket_linux.go 文件头）。
 	//
 	// role 只有 Windows 用（WinDivert 过滤器在 Open() 时固定，需要监听端口）。
-	raw, err := newRawSocket(dst, cfg.LocalIP, logger, true, socketRole{
+	raw, err := newRawSocket(dst, local, logger, true, socketRole{
 		server:     true,
 		listenPort: cfg.Listen.Port(),
 	})
@@ -165,7 +195,10 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	// **没有开关**（同客户端）：这些规则是协议能工作的前提，不是可选优化。
 	// 少了它们内核会自己回 SYN-ACK / RST，把伪连接和同端口的真实网站都搞乱。
 	// 写不进去就带着原因失败，比静默不通强。
-	if err := EnsureServer(cfg.Listen.Port(), isnMarks); err != nil {
+	//
+	// isV6 只影响 nft 不可用时的 iptables 回落（ip6tables + u32 偏移 44）；
+	// nft 脚本本身是双栈的（同一个端口可能同时跑 v4/v6 两个 inbound）。
+	if err := EnsureServer(cfg.Listen.Port(), isnMarks, isV6); err != nil {
 		_ = raw.Close()
 		cancel()
 		return nil, err
@@ -179,10 +212,7 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 		raw:   raw,
 		port:  cfg.Listen.Port(),
 		creds: creds,
-		// isnMarks 漏传时字段是 nil，`isnMarkOf` 恒返回 0，现象是
-		// 「服务端永远不回 SYN-ACK」，而且日志上完全看不出原因。
-		isnMarks: isnMarks,
-		logger:   logger,
+		logger: logger,
 		// 这两个必须从 opts 抄过来。漏掉时字段是 0，
 		// maintainLoop 里 `idleFor() > 0` 对任何刚收到包的会话都成立，
 		// 下一秒就把会话关掉。客户端还以为隧道在，请求全部超时，
@@ -195,7 +225,13 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 		sessionDone:      make(chan netip.AddrPort, opts.AcceptQueue),
 		ctx:              ctx,
 		cancel:           cancel,
+		// 显式钉死的标记在增删用户时保持不变（兼容已冻结的部署）。
+		fixedMark:      cfg.ISNMark,
+		firewallFamily: isV6,
 	}
+	// isnMarks 漏传时 `isnMarkOf` 恒返回 0，现象是「服务端永远不回 SYN-ACK」，
+	// 而且日志上完全看不出原因。先存一份初始快照。
+	l.storeMarks(isnMarks)
 
 	l.wg.Add(2)
 	go l.recvLoop()
@@ -219,6 +255,108 @@ func (l *Listener) SendMode() string { return l.raw.SendMode() }
 // 它是**密码的条数**，不是在线客户端数：多条客户端共用一条密码时
 // 这里仍然是 1。这个语义是刻意的 —— 共用密码的设备本来就不可区分。
 func (l *Listener) Credentials() int { return l.creds.len() }
+
+// AddPasswords 运行期追加凭据（面板新增用户）。
+//
+// 做三件事，缺一不可：
+//  1. 插进凭据表（鉴权用）；
+//  2. 重算 ISN 标记集合并重写防火墙规则 —— 少了这步，新用户的 SYN
+//     在内核层就被放行到 TCP 栈，内核回 RST，隧道完全连不上，
+//     而服务端日志里只有「没有新连接」，看起来像客户端没发；
+//  3. 记住新标记供 protocolOwned 识别。
+//
+// 幂等：同一条密码重复添加不报错（面板可能重复下发全量列表）。
+func (l *Listener) AddPasswords(passwords []string) error {
+	added := 0
+	for _, p := range passwords {
+		before := l.creds.len()
+		if err := l.creds.add(p); err != nil {
+			return err
+		}
+		if l.creds.len() != before {
+			added++
+		}
+	}
+	if added == 0 {
+		return nil
+	}
+	l.refreshMarks()
+	l.logger.Info("flowtls: 已追加 ", added, " 条凭据，当前共 ", l.creds.len(), " 条")
+	return nil
+}
+
+// RemovePasswords 运行期删除凭据（面板删除用户）。
+//
+// 删除后会**主动关闭**使用该凭据的会话：只从表里删掉的话，
+// 已建立的 QUIC 连接会继续跑（密钥已经在内存里），
+// 用户被删了还能继续用直到连接自然结束 —— 那是计费漏洞。
+func (l *Listener) RemovePasswords(passwords []string) error {
+	removed := 0
+	gone := make(map[string]struct{}, len(passwords))
+	for _, p := range passwords {
+		if l.creds.remove(p) {
+			removed++
+			gone[p] = struct{}{}
+		}
+	}
+	if removed == 0 {
+		return nil
+	}
+	l.refreshMarks()
+	// 关闭受影响会话。
+	l.mu.Lock()
+	var victims []*Session
+	for _, s := range l.byAddr {
+		if _, hit := gone[s.credentialPassword]; hit {
+			victims = append(victims, s)
+		}
+	}
+	l.mu.Unlock()
+	for _, s := range victims {
+		_ = s.Close()
+	}
+	l.logger.Info("flowtls: 已删除 ", removed, " 条凭据，关闭 ", len(victims),
+		" 条会话，当前共 ", l.creds.len(), " 条")
+	return nil
+}
+
+// refreshMarks 按当前凭据表重算标记并重写防火墙。
+//
+// 显式钉死标记（fixedMark != 0）时保持原值不变：
+// 那种部署的客户端配置写死了同一个 mark，换掉会让所有客户端失联。
+func (l *Listener) refreshMarks() {
+	if l.fixedMark != 0 {
+		return // 标记固定，增删用户不影响分流
+	}
+	seen := make(map[uint16]struct{})
+	var marks []uint16
+	for _, p := range l.creds.passwords() {
+		m := DeriveISNMark(p)
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		marks = append(marks, m)
+	}
+	l.storeMarks(marks)
+	// 重写防火墙：nft 脚本是「先 flush chain 再整批 add」，
+	// 所以新标记会自动生效，旧标记自动消失。
+	if err := EnsureServer(l.port, marks, l.firewallFamily); err != nil {
+		// 这里不能返回错误给调用方：凭据已经加进去了，用户能连上
+		// （Linux 上 AF_PACKET 是内核处理的被动复制，规则只决定
+		// 「内核要不要同时处理同一个包」）。报错会让面板以为整轮同步失败。
+		l.logger.Error("flowtls: 更新防火墙规则失败（新凭据可能需要重启生效）: ", err)
+	}
+}
+
+// storeMarks 原子替换标记快照。
+//
+// 必须拷贝一份再存：调用方可能复用同一个切片，
+// 直接存指针会让后续修改在不加锁的情况下影响收包协程。
+func (l *Listener) storeMarks(marks []uint16) {
+	cp := append([]uint16(nil), marks...)
+	l.isnMarks.Store(&cp)
+}
 
 // Accept 阻塞等待一条已鉴权的会话。
 //
@@ -519,19 +657,28 @@ func (l *Listener) protocolOwned(p ParsedPacket) bool {
 // 所以调用方必须先判 `SYN && 无载荷`，与 IP ID 分支的判据一致
 // （见 handlePacket 第 1 分支）。
 func (l *Listener) isnMarkOf(p ParsedPacket) uint16 {
-	if len(l.isnMarks) == 0 {
+	marks := l.marks()
+	if len(marks) == 0 {
 		return 0
 	}
 	m := ISNMarkOf(p.Seq)
 	if m == 0 {
 		return 0
 	}
-	for _, want := range l.isnMarks {
+	for _, want := range marks {
 		if m == want {
 			return m
 		}
 	}
 	return 0
+}
+
+// marks 返回当前生效的标记快照（nil 安全）。
+func (l *Listener) marks() []uint16 {
+	if p := l.isnMarks.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // handlePacket 是分流核心（对应 Rust `handle_packet`）。
@@ -775,7 +922,7 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	clock := NewTcpClockAt(ts + 2)
 	clock.Observe(p.TSVal, p.HasTS)
 
-	sess := newServerSession(l.raw, entry.codec, client, l.port, ourISN+1, peerISN+1, clock, isnMark, p.Dst, l.logger)
+	sess := newServerSession(l.raw, entry.codec, client, l.port, ourISN+1, peerISN+1, clock, isnMark, p.Dst, entry.password, l.logger)
 
 	// ---- 发伪 ServerHello（与 Rust 一致）----
 	//
@@ -820,9 +967,11 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 //
 // logger 由 Listener 传入而不是从 ServerConfig 重新取：
 // 同一进程里可能有多个 inbound，从配置取会让日志打错 tag。
+//
+// credentialPassword 是本会话所用凭据的明文，只给上层做用户映射（见 Session 字段）。
 func newServerSession(raw *rawSocket, codec *Codec, peer netip.AddrPort,
 	localPort uint16, seq, peerSeq uint32, clock *TcpClock, mark uint16,
-	localIP netip.Addr, logger Logger) *Session {
+	localIP netip.Addr, credentialPassword string, logger Logger) *Session {
 	s := &Session{
 		raw:   raw,
 		codec: codec,
@@ -850,6 +999,8 @@ func newServerSession(raw *rawSocket, codec *Codec, peer netip.AddrPort,
 		lastAck: time.Now(),
 		rx:      make(chan []byte, rxQueueDepth),
 		closeCh: make(chan struct{}),
+		// 只给上层做身份映射，任何日志都不能引用它。
+		credentialPassword: credentialPassword,
 	}
 	// 首包已确认鉴权：服务端方向本来就不带首包头
 	codec.MarkEstablished()
@@ -935,12 +1086,26 @@ type userEntry struct {
 	// 十条以内可以忽略；真撞了也只是日志里两行同名，不影响鉴权。
 	id    string
 	codec *Codec
+	// password 是这条凭据的明文。
+	//
+	// **只用于把连接映射回调用方的用户标识，绝不能进日志。**
+	// 上层（V2bX / v2board）把「用户 uuid」当作 password 用，
+	// 于是这里拿到的就是那个 uuid —— 那是计费与限速需要的身份。
+	// 而本包自己的所有日志一律只用 id（uXXXXXXXX），
+	// 这样「共用密码的设备不可区分」与「能按用户计费」两件事同时成立。
+	password string
 }
 
 // userTable 用 authID 做 O(1) 查表。
 //
 // 不能遍历试解：100 条凭据就是 100 倍 AEAD 开销，且试验次数可被计时。
+//
+// **并发安全**：收包协程在热路径上 lookup（RLock），
+// 而 AddPasswords/RemovePasswords 来自另一个协程（V2bX 的用户同步任务）。
+// 用读写锁而不是 atomic.Pointer 换整张表：增删是低频操作（用户变动几分钟一次），
+// 而 lookup 只需要读锁，开销与原子读同量级。
 type userTable struct {
+	mu       sync.RWMutex
 	byAuthID map[[AuthIDLen]byte]*userEntry
 }
 
@@ -951,25 +1116,92 @@ type userTable struct {
 // 启动日志只说 3 条」，且不告诉少的是哪条。NormalizePasswords 已经在
 // 明文层面拦了重复，这里只兜底「两条不同密码派生出同一 authID」
 // （概率 2^-128，正常不可能发生）。
+//
+// **允许空列表**：动态用户模式（V2bX 面板下发）先建 Listener 再逐个加用户，
+// 中间必然存在「零凭据」的窗口。空表意味着「暂时谁都不接受」，
+// 不是「谁都能连」——鉴权仍然逐包 AEAD，不会因为表空而放行任何人。
+// 静态配置是否允许空表由 ServerConfig.Validate 决定（它默认拒绝）。
 func newUserTable(passwords []string) (*userTable, error) {
-	if len(passwords) == 0 {
-		return nil, errors.New("flowtls: 服务端必须配置 password 或 passwords")
-	}
 	t := &userTable{byAuthID: make(map[[AuthIDLen]byte]*userEntry, len(passwords))}
 	for i, password := range passwords {
-		c, err := NewServerCodec(password)
-		if err != nil {
-			return nil, err
+		if err := t.addLocked(password); err != nil {
+			return nil, fmt.Errorf("flowtls: 第 %d 条 password: %w", i+1, err)
 		}
-		authID := c.AuthID()
-		if prev, dup := t.byAuthID[authID]; dup {
-			return nil, fmt.Errorf(
-				"flowtls: 第 %d 条 password 与凭据 %s 派生出同一个 authID（密码重复？）",
-				i+1, prev.id)
-		}
-		t.byAuthID[authID] = &userEntry{id: credentialID(authID), codec: c}
 	}
 	return t, nil
+}
+
+// addLocked 插入一条凭据，调用方必须持有写锁（构造期除外）。
+func (t *userTable) addLocked(password string) error {
+	if password == "" {
+		return errors.New("密码不能为空")
+	}
+	c, err := NewServerCodec(password)
+	if err != nil {
+		return err
+	}
+	authID := c.AuthID()
+	if prev, dup := t.byAuthID[authID]; dup {
+		return fmt.Errorf(
+			"与凭据 %s 派生出同一个 authID（密码重复？）", prev.id)
+	}
+	t.byAuthID[authID] = &userEntry{id: credentialID(authID), codec: c, password: password}
+	return nil
+}
+
+// add 运行期插入一条凭据（幂等：同一条密码重复添加视为成功）。
+//
+// 幂等很重要：面板的用户同步任务可能把「全量列表」重复下发，
+// 第二次遇到同一密码时报错会让整轮同步失败，而用户实际没变。
+func (t *userTable) add(password string) error {
+	if password == "" {
+		return errors.New("flowtls: 密码不能为空")
+	}
+	c, err := NewServerCodec(password)
+	if err != nil {
+		return err
+	}
+	authID := c.AuthID()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if prev, dup := t.byAuthID[authID]; dup {
+		if prev.password == password {
+			return nil // 已存在，幂等
+		}
+		return fmt.Errorf("flowtls: 新密码与凭据 %s 派生出同一个 authID", prev.id)
+	}
+	t.byAuthID[authID] = &userEntry{id: credentialID(authID), codec: c, password: password}
+	return nil
+}
+
+// remove 运行期删除一条凭据，返回是否真的删掉了。
+func (t *userTable) remove(password string) bool {
+	if password == "" {
+		return false
+	}
+	c, err := NewServerCodec(password)
+	if err != nil {
+		return false
+	}
+	authID := c.AuthID()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.byAuthID[authID]; !ok {
+		return false
+	}
+	delete(t.byAuthID, authID)
+	return true
+}
+
+// passwords 返回当前全部凭据明文（重算 ISN 标记用）。
+func (t *userTable) passwords() []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	out := make([]string, 0, len(t.byAuthID))
+	for _, e := range t.byAuthID {
+		out = append(out, e.password)
+	}
+	return out
 }
 
 // credentialID 把 authID 压成日志用的短标识：u + 前 4 字节十六进制。
@@ -978,8 +1210,14 @@ func credentialID(authID [AuthIDLen]byte) string {
 }
 
 func (t *userTable) lookup(authID [AuthIDLen]byte) (*userEntry, bool) {
+	t.mu.RLock()
 	e, ok := t.byAuthID[authID]
+	t.mu.RUnlock()
 	return e, ok
 }
 
-func (t *userTable) len() int { return len(t.byAuthID) }
+func (t *userTable) len() int {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return len(t.byAuthID)
+}

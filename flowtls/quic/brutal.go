@@ -30,7 +30,6 @@ import (
 
 	quicgo "github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/congestion"
-	"github.com/sagernet/quic-go/monotime"
 	hycongestion "github.com/sagernet/sing-quic/hysteria/congestion"
 )
 
@@ -96,7 +95,7 @@ type brutalSender struct {
 // newBrutalSender 用目标速率（字节/秒）构造控制器。
 func newBrutalSender(bps uint64, initialPacketSize congestion.ByteCount) *brutalSender {
 	return &brutalSender{
-		BrutalSender: hycongestion.NewBrutalSender(bps, initialPacketSize, false, nil),
+		BrutalSender: newBrutalSenderCompat(bps, initialPacketSize),
 		bps:          bps,
 	}
 }
@@ -104,18 +103,10 @@ func newBrutalSender(bps uint64, initialPacketSize congestion.ByteCount) *brutal
 // rate 返回这条连接当前的发送速率（字节/秒）。
 func (b *brutalSender) rate() uint64 { return b.bps }
 
-// OnCongestionEventEx 先记丢包，再交给 Brutal 更新送达率。
-func (b *brutalSender) OnCongestionEventEx(
-	priorInFlight congestion.ByteCount,
-	eventTime monotime.Time,
-	ackedPackets []congestion.AckedPacketInfo,
-	lostPackets []congestion.LostPacketInfo,
-) {
-	if len(lostPackets) > 0 {
-		b.lostPackets.Add(uint64(len(lostPackets)))
-	}
-	b.BrutalSender.OnCongestionEventEx(priorInFlight, eventTime, ackedPackets, lostPackets)
-}
+// OnCongestionEventEx 的实现见 compat_new.go / compat_old.go：
+// 它的签名随 quic-go 版本变化（事件时间类型从 time.Time 改成 monotime.Time），
+// 而它是 congestion.CongestionControl 的接口方法，签名必须与接口一致，
+// 所以只能整段放进带 build tag 的文件里。
 
 // CanSend 记录在途字节，供统计日志使用。判断本身交给 Brutal。
 func (b *brutalSender) CanSend(bytesInFlight congestion.ByteCount) bool {
@@ -197,7 +188,7 @@ func (c *brutalController) SetRate(conn *quicgo.Conn, bps uint64) {
 	if closed || !ok {
 		return
 	}
-	cc := newBrutalSender(bps, conn.InitialPacketSize())
+	cc := newBrutalSender(bps, initialPacketSizeCompat(conn))
 	conn.SetCongestionControl(cc)
 	c.mu.Lock()
 	if e := c.conns[conn]; e != nil {
@@ -211,7 +202,7 @@ func (c *brutalController) attachAt(conn *quicgo.Conn, bps uint64) {
 	if bps == 0 {
 		bps = c.bps
 	}
-	cc := newBrutalSender(bps, conn.InitialPacketSize())
+	cc := newBrutalSender(bps, initialPacketSizeCompat(conn))
 	conn.SetCongestionControl(cc)
 
 	c.mu.Lock()

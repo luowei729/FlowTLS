@@ -85,8 +85,17 @@ func (c *ClientConfig) Validate() error {
 	if !c.Server.IsValid() {
 		return errors.New("flowtls: server 不能为空")
 	}
-	if !c.Server.Addr().Is4() {
-		return fmt.Errorf("flowtls: server 必须是 IPv4 地址，得到 %s", c.Server.Addr())
+	// 必须是具体的单播地址：支持 IPv4 与 IPv6。
+	//
+	// 拒绝通配/多播/映射地址：伪 TCP 要把对端地址写进 IP 头，
+	// 0.0.0.0 / :: 这类地址写进去的包没有任何路由器会转发，
+	// 现象是「日志说握手已发出，对端一个包都收不到」。
+	a := c.Server.Addr().Unmap()
+	if !a.Is4() && !a.Is6() {
+		return fmt.Errorf("flowtls: server 必须是 IPv4 或 IPv6 地址，得到 %s", c.Server.Addr())
+	}
+	if a.IsUnspecified() || a.IsMulticast() {
+		return fmt.Errorf("flowtls: server 不能是通配或多播地址，得到 %s", a)
 	}
 	if c.Server.Port() == 0 {
 		return errors.New("flowtls: server_port 不能为 0")
@@ -169,6 +178,15 @@ type ServerConfig struct {
 	// 服务端所有会话共享 Listener 的 logger：伪造 TCP 的收包路径是
 	// 单协程共享 socket，按会话注入只会让同一份日志被重复打出来。
 	Logger Logger
+	// DynamicUsers 表示凭据由上层在**运行期**下发（面板模式）。
+	//
+	// 为 true 时允许 `Password` / `Passwords` 全空：先建监听，
+	// 随后用 AddPasswords 逐个加用户。为 false（默认）时仍然强制要求
+	// 至少一条凭据 —— 静态配置忘了写 password 必须报错，
+	// 不能静默变成一个「谁都能连」或「谁都连不上」的服务端。
+	//
+	// 空表本身不会放行任何人：鉴权仍然逐包 AEAD，表为空就是全拒。
+	DynamicUsers bool
 }
 
 // UDPOn 返回 UDP 是否启用（默认 true，与 Rust `default_udp_enabled` 一致）。
@@ -183,8 +201,15 @@ func (s *ServerConfig) Validate() error {
 	}
 	// 凭据：互斥来源、空值、重复项都收在 NormalizePasswords 里。
 	// 这里不重复实现，避免与 option 层的检查走偏。
-	if _, err := NormalizePasswords(s.Password, s.Passwords, nil); err != nil {
+	//
+	// 动态用户模式（面板下发）允许全空：真实凭据在 AddPasswords 时进来。
+	passwords, err := NormalizePasswords(s.Password, s.Passwords, nil)
+	if err != nil {
 		return err
+	}
+	if len(passwords) == 0 && !s.DynamicUsers {
+		return errors.New("flowtls: 服务端必须配置 password 或 passwords" +
+			"（若凭据由面板下发，请设 dynamic_users=true）")
 	}
 	// ISNMark 参见 ISNMarks()：0 表示按每条密码各自派生。
 	// 显式配置时所有凭据共用一个标记（兼容已经钉死标记的部署）。
@@ -209,6 +234,7 @@ func (s *ServerConfig) Validate() error {
 // 三个参数是**互斥**的来源：单密码、多密码、旧版 users[] 的密码列表
 // （legacy 已废弃，只为让 rev.11 及更早的配置继续能启动）。
 // 必须恰好填一个，返回实际生效的密码列表（保持原顺序）。
+// 三个都空时返回空列表、不报错（见下面 default 分支的说明）。
 //
 // 两种来源走完全相同的校验：
 //   - 空元素：直接拒绝。空密码等于「谁都能连」，不能靠用户自觉。
@@ -245,7 +271,14 @@ func NormalizePasswords(single string, multi []string, legacy []string) ([]strin
 	case len(legacy) > 0:
 		list = legacy
 	default:
-		return nil, errors.New("flowtls: 服务端必须配置 password 或 passwords")
+		// 三个来源都空：返回空列表而不是报错。
+		//
+		// **是否允许空由调用方决定**：静态配置（ServerConfig.Validate /
+		// option 层的 check）必须拒绝，否则用户忘了写 password 会得到一个
+		// “谁都连不上”的服务端而毫无提示；而面板模式
+		// （DynamicUsers=true）必须允许，因为凭据是随后 AddPasswords 进来的。
+		// 把这个判断留在本函数会让两种调用方永远只有一种正确行为。
+		return nil, nil
 	}
 	seen := make(map[string]int, len(list))
 	out := make([]string, 0, len(list))

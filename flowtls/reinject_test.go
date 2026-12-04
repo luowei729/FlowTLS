@@ -17,14 +17,15 @@ import (
 // reinjectTestListener 构造一个「Windows 服务端」形态的 Listener：
 // reinjectUnmatched=true，其他字段够用即可。
 func reinjectTestListener(mark uint16) *Listener {
-	return &Listener{
-		raw:      &rawSocket{reinjectUnmatched: true},
-		port:     8443,
-		isnMarks: []uint16{mark},
-		byAddr:   make(map[netip.AddrPort]*Session),
-		pending:  make(map[netip.AddrPort]*synState),
-		logger:   nopLogger{},
+	l := &Listener{
+		raw:     &rawSocket{reinjectUnmatched: true},
+		port:    8443,
+		byAddr:  make(map[netip.AddrPort]*Session),
+		pending: make(map[netip.AddrPort]*synState),
+		logger:  nopLogger{},
 	}
+	l.storeMarks([]uint16{mark})
+	return l
 }
 
 // TestShouldReinjectISONMarkedSYN 钉住核心分流决策。
@@ -121,9 +122,9 @@ func TestShouldReinjectDisabledOnLinux(t *testing.T) {
 // TestProtocolOwnedMultiCredential 钉住多凭据：任一标记命中即认。
 func TestProtocolOwnedMultiCredential(t *testing.T) {
 	l := reinjectTestListener(0)
-	l.isnMarks = []uint16{0x1111, 0x2222, 0x3333}
+	l.storeMarks([]uint16{0x1111, 0x2222, 0x3333})
 
-	for _, m := range l.isnMarks {
+	for _, m := range l.marks() {
 		p := ParsedPacket{Flags: TCPSYN, Seq: 0xABCD0000 | uint32(m)}
 		if !l.protocolOwned(p) {
 			t.Errorf("标记 %#x 应被认出", m)

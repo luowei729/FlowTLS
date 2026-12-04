@@ -65,6 +65,11 @@ type Server struct {
 
 	mu    sync.Mutex
 	conns map[*quicgo.Conn]struct{}
+	// credOf 记录连接 → 凭据明文，供上层做用户身份映射（计费/限速）。
+	//
+	// **绝不写日志**（见 flowtls.Session.CredentialPassword 的警告）。
+	// 连接关闭时删掉，避免长期运行累积；键是 *quicgo.Conn（每连接唯一）。
+	credOf map[*quicgo.Conn]string
 
 	winCtl *brutalController
 }
@@ -98,6 +103,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 		conns:    make(map[*quicgo.Conn]struct{}),
+		credOf:   make(map[*quicgo.Conn]string),
 		winCtl:   newBrutalController(opts.SendBPS, opts.OnStats),
 	}
 	s.wg.Add(1)
@@ -117,6 +123,18 @@ func (s *Server) Accept(ctx context.Context) (*quicgo.Conn, error) {
 	}
 }
 
+// CredentialOf 返回这条连接使用的凭据明文；未知连接返回空串。
+//
+// 用途：上层把它当作「用户标识」去记账（V2bX 把用户 uuid 当密码下发）。
+//
+// **不要打印返回值。** 日志里需要标识凭据时用本包自己输出的 uXXXXXXXX；
+// 明文密码进日志等于把部署凭据写在磁盘上。
+func (s *Server) CredentialOf(conn *quicgo.Conn) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.credOf[conn]
+}
+
 // Addr 返回监听地址。
 func (s *Server) Addr() string { return s.listener.Addr().String() }
 
@@ -130,6 +148,18 @@ func (s *Server) LocalIP() netip.Addr { return s.listener.LocalIP() }
 //
 // 它是密码条数，不是在线客户端数：多条客户端共用一条密码时仍然是 1。
 func (s *Server) Credentials() int { return s.listener.Credentials() }
+
+// AddPasswords 运行期追加凭据（面板新增用户）。
+//
+// 幂等；同时会重算并重写防火墙规则（否则新凭据的 SYN 在内核层就被 RST）。
+func (s *Server) AddPasswords(passwords []string) error {
+	return s.listener.AddPasswords(passwords)
+}
+
+// RemovePasswords 运行期删除凭据，并关闭使用它们的会话。
+func (s *Server) RemovePasswords(passwords []string) error {
+	return s.listener.RemovePasswords(passwords)
+}
 
 // Close 停止服务并关闭所有连接。
 func (s *Server) Close() error {
@@ -216,6 +246,11 @@ func (s *Server) serveSession(sess *flowtls.Session, quicConf *quicgo.Config, tl
 
 	s.mu.Lock()
 	s.conns[conn] = struct{}{}
+	// 记录凭据：必须在交给上层之前写入，否则 Accept 返回后的第一条流
+	// 可能读不到（上层会在 handleStream 里同步查询）。
+	if cp := sess.CredentialPassword(); cp != "" {
+		s.credOf[conn] = cp
+	}
 	s.mu.Unlock()
 
 	// 交给上层使用
@@ -238,6 +273,7 @@ func (s *Server) serveSession(sess *flowtls.Session, quicConf *quicgo.Config, tl
 
 	s.mu.Lock()
 	delete(s.conns, conn)
+	delete(s.credOf, conn)
 	s.mu.Unlock()
 
 	_ = listener.Close()

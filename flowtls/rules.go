@@ -55,11 +55,26 @@ import (
 type rule struct {
 	// table 为空表示 filter 表（iptables 默认），raw 表必须显式指定。
 	table string
+	// isV6 表示这条规则属于 IPv6（执行时用 ip6tables）。
+	//
+	// 为什么把地址族放在规则上而不是执行时统一传：
+	// 两种族的规则字符串只差在 u32 偏移和命令名，
+	// 分开放到两处传递必然会出现「规则是 v4 的、命令是 ip6tables」这种组合，
+	// 而它的现象是规则写成功但永不命中（极难排查）。
+	isV6 bool
 	// spec 是「链名 + 匹配条件 + 动作」，**不含 -t / -A / -C / -D**。
 	//
 	// 动作词（-A/-C/-D）由 command 统一插入到链名之前，这样增删查三
 	// 种命令除动作外完全一致——卸载时不会因为少一个字段而失败。
 	spec []string
+}
+
+// bin 返回这条规则应当使用的命令名。
+func (r rule) bin() string {
+	if r.isV6 {
+		return "ip6tables"
+	}
+	return "iptables"
 }
 
 // command 返回带指定动作（-A / -C / -D）的完整参数列表。
@@ -77,19 +92,27 @@ func (r rule) command(op string) []string {
 
 // String 返回可直接粘到 shell 里的命令（用于日志）。
 func (r rule) String() string {
-	return "iptables " + strings.Join(r.command("-A"), " ")
+	return r.bin() + " " + strings.Join(r.command("-A"), " ")
 }
 
 // iptablesISNExpr 是 TCP 序列号低 16 位的 `-m u32` 匹配表达式。
 //
-// iptables 的 u32 用**字节偏移**（不是 nft 的位偏移）：无 IP 选项时
-// TCP 头从偏移 20 开始，序列号在 TCP 头内偏移 4，所以序列号是偏移
-// 24..27。取低 16 位 → `24&0x0000FFFF`。
+// iptables 的 u32 用**字节偏移**（不是 nft 的位偏移）：
+//   - IPv4：无 IP 选项时 TCP 头从偏移 20 开始，序列号在 TCP 头内偏移 4，
+//     所以序列号是偏移 24..27，取低 16 位 → `24&0x0000FFFF`。
+//   - IPv6：固定头 40 字节，序列号在 44..47 → `44&0x0000FFFF`。
+//
+// **两个偏移相差 20 字节，不能混用**：写错时规则永不命中，
+// 而 `ip6tables -C` 依然报告规则存在（与 DEVTIPS 74 同一类故障）。
 //
 // 只用于 **iptables 回落路径**（老固件没有 nft）。主路径用 nft 的
-// `@th,48,16`，语义相同。
-func iptablesISNExpr(mark uint16) string {
-	return fmt.Sprintf("24&0x0000FFFF=0x%04x", mark)
+// `@th,48,16`，那是传输层相对偏移，与 IP 版本无关。
+func iptablesISNExpr(mark uint16, isV6 bool) string {
+	offset := 24
+	if isV6 {
+		offset = 44
+	}
+	return fmt.Sprintf("%d&0x0000FFFF=0x%04x", offset, mark)
 }
 
 // serverRules 构造服务端 iptables 回落规则。
@@ -108,9 +131,9 @@ func iptablesISNExpr(mark uint16) string {
 //
 // marks 是一组值：服务端在内核层写规则时还不知道对端是哪个用户
 // （解密发生在之后），所以每个用户的派生标记都要各自写一条。
-func serverRules(port uint16, marks []uint16) []rule {
+func serverRules(port uint16, marks []uint16, isV6 bool) []rule {
 	portStr := strconv.Itoa(int(port))
-	list := recentListName(port)
+	list := recentListName(port, isV6)
 	out := make([]rule, 0, 2*len(marks))
 	for _, m := range marks {
 		if m == 0 {
@@ -120,14 +143,15 @@ func serverRules(port uint16, marks []uint16) []rule {
 		}
 		out = append(out,
 			rule{
-				table: "raw",
+				table:   "raw",
+				isV6:    isV6,
 				spec: []string{
 					"PREROUTING",
 					"-p", "tcp",
 					"--dport", portStr,
 					"--syn",
 					"-m", "u32",
-					"--u32", iptablesISNExpr(m),
+					"--u32", iptablesISNExpr(m, isV6),
 					"-m", "recent",
 					"--name", list,
 					"--set",
@@ -136,6 +160,7 @@ func serverRules(port uint16, marks []uint16) []rule {
 			},
 			rule{
 				table: "raw",
+				isV6:  isV6,
 				spec: []string{
 					"PREROUTING",
 					"-p", "tcp",
@@ -174,28 +199,31 @@ func serverRules(port uint16, marks []uint16) []rule {
 // **规则按服务端地址匹配，不按源端口**：源端口允许动态分配，按它命名会
 // 让规则越积越多且永远清不干净。
 func clientRules(server netip.AddrPort, magic uint16) []rule {
+	isV6 := server.Addr().Unmap().Is6()
 	dst := []string{"-p", "tcp", "-d", server.Addr().String(),
 		"--dport", strconv.Itoa(int(server.Port()))}
 	src := []string{"-p", "tcp", "-s", server.Addr().String(),
 		"--sport", strconv.Itoa(int(server.Port()))}
-	list := recentListName(server.Port())
+	list := recentListName(server.Port(), isV6)
 
 	setRule := append(append([]string{"OUTPUT"}, dst...),
 		"--syn",
-		"-m", "u32", "--u32", iptablesISNExpr(magic),
+		"-m", "u32", "--u32", iptablesISNExpr(magic, isV6),
 		"-m", "recent", "--name", list, "--rdest", "--set")
 
 	return []rule{
 		// 记录来源（不丢弃：SYN 必须真的发出去）。
-		{table: "raw", spec: setRule},
+		{table: "raw", isV6: isV6, spec: setRule},
 		// 挡内核对伪连接回的 RST。
 		{
 			table: "raw",
+			isV6:  isV6,
 			spec: append(append([]string{"OUTPUT"}, dst...),
 				"--tcp-flags", "RST", "RST", "-j", "DROP"),
 		},
 		// 挡内核处理回程包。
 		{
+			isV6: isV6,
 			spec: append(append([]string{"INPUT"}, src...),
 				"-m", "recent", "--name", list, "--rsource", "--rcheck",
 				"-j", "DROP"),
@@ -205,14 +233,18 @@ func clientRules(server netip.AddrPort, magic uint16) []rule {
 
 // recentListName 返回 iptables recent 模块的列表名。
 //
-// 名字带端口，多个 FlowTLS 实例各自维护自己的列表，互不干扰。
-func recentListName(port uint16) string {
+// 名字带端口与地址族，多个 FlowTLS 实例（v4/v6 同时跑、或多端口）
+// 各自维护自己的列表，互不干扰。
+func recentListName(port uint16, isV6 bool) string {
+	if isV6 {
+		return "flowtls6_" + strconv.Itoa(int(port))
+	}
 	return "flowtls_" + strconv.Itoa(int(port))
 }
 
 // ServerRules 返回服务端规则的文本形式（供日志展示）。
-func ServerRules(port uint16, marks []uint16) []string {
-	rules := serverRules(port, marks)
+func ServerRules(port uint16, marks []uint16, isV6 bool) []string {
+	rules := serverRules(port, marks, isV6)
 	out := make([]string, 0, len(rules))
 	for _, r := range rules {
 		out = append(out, r.String())
@@ -241,13 +273,17 @@ func ClientRules(server netip.AddrPort, magic uint16) []string {
 // 这样调用点不必按平台分叉，避免移植走样。
 var rulesBackendEnabled = true
 
-// runIPTables 执行一条 iptables 命令，返回是否成功（对应 Rust `iptables`）。
+// runIPTables 执行一条 iptables/ip6tables 命令，返回是否成功
+// （对应 Rust `iptables`）。
 //
 // 规则已存在时 `-A` 会报错，这里视为成功，保证幂等。
 // 返回的 error 只表示「iptables 本身跑不起来」（可执行文件缺失、无权限
 // 创建进程），规则不存在的退出码 1 不算错误——调用方要回落到下一层。
-func runIPTables(args []string) (bool, error) {
-	out, err := exec.Command("iptables", args...).CombinedOutput()
+//
+// 命令名由调用方给（“iptables” / “ip6tables”）：v6 不能把
+// v4 规则喂给 ip6tables，两边是两套独立的表和链。
+func runIPTables(bin string, args []string) (bool, error) {
+	out, err := exec.Command(bin, args...).CombinedOutput()
 	if err == nil {
 		return true, nil
 	}
@@ -275,14 +311,14 @@ func runIPTables(args []string) (bool, error) {
 // 为什么这个顺序很重要：OpenWrt 22.03+ 默认只装 `iptables-nft`，
 // 而 nftables 没有 u32 扩展 —— 走 iptables 分支会直接失败，隧道起不来，
 // 用户被迫去装三个包。改用 nft 之后这条路不再需要（DEVTIPS 165）。
-func EnsureServer(port uint16, marks []uint16) error {
+func EnsureServer(port uint16, marks []uint16, isV6 bool) error {
 	if !rulesBackendEnabled {
 		return nil // Windows：WinDivert 已扣留伪包，内核看不到（见 rules_windows.go）
 	}
 	if ensureNftServer(port, marks) {
 		return nil
 	}
-	return ensureIPTables(serverRules(port, marks), "服务端")
+	return ensureIPTables(serverRules(port, marks, isV6), "服务端")
 }
 
 // EnsureClient 幂等写入客户端规则（对应 Rust `ensure_client`）。
@@ -307,19 +343,19 @@ func EnsureClient(server netip.AddrPort, sourcePort uint16, magic uint16) error 
 // why 只用于报错文案（"服务端"/"客户端"），让用户一眼知道是哪一端失败。
 func ensureIPTables(rules []rule, why string) error {
 	for _, r := range rules {
-		ok, err := runIPTables(r.command("-C"))
+		ok, err := runIPTables(r.bin(), r.command("-C"))
 		if err != nil {
 			return iptablesUnavailable(why, err)
 		}
 		if ok {
 			continue
 		}
-		ok, err = runIPTables(r.command("-A"))
+		ok, err = runIPTables(r.bin(), r.command("-A"))
 		if err != nil {
 			return iptablesUnavailable(why, err)
 		}
 		if !ok {
-			return fmt.Errorf("flowtls: %s写入 iptables 规则失败: %s", why, r.String())
+			return fmt.Errorf("flowtls: %s写入规则失败: %s", why, r.String())
 		}
 	}
 	return nil
@@ -344,13 +380,21 @@ func iptablesUnavailable(why string, err error) error {
 // 插进去的规则会消失；独立表不受它管理，重启服务时我们自己重建。
 const notrackTable = "flowtls"
 
-// notrackChains 返回本端口对应的两条链名 + 动态集合名。
+// notrackChains 返回本端口对应的两条链名 + 动态集合名（IPv4）。
 //
 // 名字都带端口，多个 FlowTLS 实例（客户端 + 服务端在同一台机器上）
 // 各自维护自己的链与集合，谁都不会清掉别人的规则。
+//
+// 集合名按**端口 + 地址族**区分：同一个 inet 表里 v4/v6 是两个不同
+// 类型的集合（`ipv4_addr` vs `ipv6_addr`），不能共用一个。
 func notrackChains(port uint16) (outChain, inChain, set string) {
 	p := strconv.Itoa(int(port))
 	return "out_" + p, "in_" + p, "ft_" + p
+}
+
+// notrackChains6 返回 IPv6 的动态集合名（链与 v4 共用）。
+func notrackChains6(port uint16) string {
+	return "ft6_" + strconv.Itoa(int(port))
 }
 
 // clientChains 返回客户端两条链名 + 动态集合名，按**服务端地址**命名。
@@ -359,11 +403,19 @@ func notrackChains(port uint16) (outChain, inChain, set string) {
 // 按它命名会让链越积越多、也永远清不干净。
 // 服务端地址在一台机器上是稳定的，不同服务端天然得到不同链名，互不干扰。
 //
-// 名字里用 IP 的四字节十六进制 + 端口，保证是合法的 nft 标识符
+// 名字里用 IP 的字节十六进制 + 端口，保证是合法的 nft 标识符
 // （不能直接塞点号，虽然 nft 允许但引号/转义容易出错）。
+// IPv6 用 16 字节 → 32 个十六进制字符，仍在 NFT_NAME_MAXLEN（255）以内。
 func clientChains(server netip.AddrPort) (outChain, inChain, set string) {
-	a := server.Addr().As4()
-	base := fmt.Sprintf("%x_%d", a, server.Port())
+	addr := server.Addr().Unmap()
+	var base string
+	if addr.Is6() {
+		a := addr.As16()
+		base = fmt.Sprintf("6%x_%d", a, server.Port())
+	} else {
+		a := addr.As4()
+		base = fmt.Sprintf("%x_%d", a, server.Port())
+	}
 	return "cout_" + base, "cin_" + base, "cft_" + base
 }
 
@@ -409,6 +461,7 @@ func nftISNMatch(mark uint16) string {
 // 先 flush 再 add rule 保证重复执行不叠加重复规则。
 func nftServerScript(port uint16, marks []uint16) string {
 	outChain, inChain, set := notrackChains(port)
+	set6 := notrackChains6(port)
 	portStr := strconv.Itoa(int(port))
 	inLocal := " fib daddr type local tcp dport " + portStr
 
@@ -429,10 +482,16 @@ func nftServerScript(port uint16, marks []uint16) string {
 		"add set inet " + notrackTable + " " + set +
 			" { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
 		"flush set inet " + notrackTable + " " + set,
+		// IPv6 集合同端口共存，类型必须是 ipv6_addr。
+		"add set inet " + notrackTable + " " + set6 +
+			" { type ipv6_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
+		"flush set inet " + notrackTable + " " + set6,
 
 		"add chain inet " + notrackTable + " " + outChain +
 			" { type filter hook output priority raw; policy accept; }",
 		"flush chain inet " + notrackTable + " " + outChain,
+		// `tcp sport <port>` 在两族上都命中（不是 `ip` 限定），
+		// 所以服务端的回包在 v4/v6 下都能被 notrack。
 		"add rule inet " + notrackTable + " " + outChain +
 			" tcp sport " + portStr + " notrack",
 
@@ -446,9 +505,19 @@ func nftServerScript(port uint16, marks []uint16) string {
 			// ISN 低 16 位为 0 的流量。Validate 已挡住，这里再兜一层。
 			continue
 		}
-		lines = append(lines, "add rule inet "+notrackTable+" "+inChain+inLocal+
-			" tcp flags syn"+nftISNMatch(m)+
-			" update @"+set+" { ip saddr . tcp sport } drop")
+		// 两条记账规则：v4 与 v6 各一条。
+		//
+		// `meta nfproto` 不是多余的：`update @set { ip saddr ... }`
+		// 在 v6 包上取不到 `ip saddr`，nft 会整条规则不命中，
+		// 而显式声明 nfproto 能让内核把不相关的规则直接跳过（性能也更好）。
+		lines = append(lines,
+			"add rule inet "+notrackTable+" "+inChain+inLocal+
+				" meta nfproto ipv4 tcp flags syn"+nftISNMatch(m)+
+				" update @"+set+" { ip saddr . tcp sport } drop",
+			"add rule inet "+notrackTable+" "+inChain+inLocal+
+				" meta nfproto ipv6 tcp flags syn"+nftISNMatch(m)+
+				" update @"+set6+" { ip6 saddr . tcp sport } drop",
+		)
 	}
 	lines = append(lines,
 		// 查表规则同时**刷新**条目：每次命中都把过期时间推到 10 分钟后。
@@ -457,6 +526,9 @@ func nftServerScript(port uint16, marks []uint16) string {
 		"add rule inet "+notrackTable+" "+inChain+inLocal+
 			" ip saddr . tcp sport @"+set+
 			" update @"+set+" { ip saddr . tcp sport } drop",
+		"add rule inet "+notrackTable+" "+inChain+inLocal+
+			" ip6 saddr . tcp sport @"+set6+
+			" update @"+set6+" { ip6 saddr . tcp sport } drop",
 		"add rule inet "+notrackTable+" "+inChain+inLocal+" notrack",
 	)
 	return strings.Join(append(lines, ""), "\n")
@@ -491,10 +563,23 @@ func nftServerScript(port uint16, marks []uint16) string {
 // `tcp sport`，所以源端口由内核动态分配时规则同样正确。
 func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 	outChain, inChain, set := clientChains(server)
-	ip := server.Addr().String()
+	// 地址族决定匹配表达式与集合类型：
+	// `ip daddr` 在 v6 包上永不命中，反之亦然。
+	addr := server.Addr().Unmap()
+	isV6 := addr.Is6()
+	ip := addr.String()
 	portStr := strconv.Itoa(int(server.Port()))
-	dst := " ip daddr " + ip + " tcp dport " + portStr
-	inSrc := " ip saddr " + ip + " tcp sport " + portStr
+	// addrKey 是集合键里的地址字段（`ip daddr` / `ip6 daddr`）。
+	addrKey := "ip daddr"
+	inAddrKey := "ip saddr"
+	setType := "ipv4_addr"
+	if isV6 {
+		addrKey = "ip6 daddr"
+		inAddrKey = "ip6 saddr"
+		setType = "ipv6_addr"
+	}
+	dst := " " + addrKey + " " + ip + " tcp dport " + portStr
+	inSrc := " " + inAddrKey + " " + ip + " tcp sport " + portStr
 	_ = sourcePort
 
 	lines := []string{
@@ -508,7 +593,7 @@ func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 		// 不清也不会累积：集合条目带 10 分钟无流量超时（flags dynamic,timeout），
 		// 死四元组会自动消失。
 		"add set inet " + notrackTable + " " + set +
-			" { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
+			" { type " + setType + " . inet_service; flags dynamic,timeout; timeout 10m; }",
 
 		"add chain inet " + notrackTable + " " + outChain +
 			" { type filter hook output priority raw; policy accept; }",
@@ -518,7 +603,7 @@ func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 	if magic != 0 {
 		lines = append(lines, "add rule inet "+notrackTable+" "+outChain+dst+
 			" tcp flags syn"+nftISNMatch(magic)+
-			" update @"+set+" { ip daddr . tcp sport }")
+			" update @"+set+" { "+addrKey+" . tcp sport }")
 	}
 	lines = append(lines,
 		"add rule inet "+notrackTable+" "+outChain+dst+
@@ -540,8 +625,8 @@ func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 		// （服务端 → 客户端方向），只靠出向 SYN 记账的话，客户端这边
 		// 同样会在「建连 + 10 分钟」丢掉保护，内核回 RST 打断隧道。
 		"add rule inet "+notrackTable+" "+inChain+inSrc+
-			" ip saddr . tcp dport @"+set+
-			" update @"+set+" { ip saddr . tcp dport } drop",
+			" "+inAddrKey+" . tcp dport @"+set+
+			" update @"+set+" { "+inAddrKey+" . tcp dport } drop",
 	)
 	return strings.Join(append(lines, ""), "\n")
 }

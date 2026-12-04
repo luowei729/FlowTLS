@@ -17,6 +17,11 @@ type Manager struct {
 	access       sync.Mutex
 	inbounds     []adapter.Inbound
 	inboundByTag map[string]adapter.Inbound
+	// scope / started 由 dynamic_start.go（FlowTLS 新增）使用：
+	// 面板模式（V2bX）在 box 已经启动后才 Create 节点，
+	// 那批 inbound 必须当场启动。
+	scope   *adapter.Scope
+	started bool
 }
 
 func NewManager(registry adapter.InboundRegistry, endpoint adapter.EndpointManager) *Manager {
@@ -29,6 +34,11 @@ func NewManager(registry adapter.InboundRegistry, endpoint adapter.EndpointManag
 
 func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	m.access.Lock()
+	// Modified by FlowTLS (2026-12-04): 记下 scope，供 Create 动态启动节点用。
+	if stage >= adapter.StartStateStart {
+		m.scope = scope
+		m.started = true
+	}
 	inbounds := m.inbounds
 	m.access.Unlock()
 	for _, inbound := range inbounds {
@@ -70,5 +80,7 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
 	}
 	m.inbounds = append(m.inbounds, inbound)
 	m.inboundByTag[tag] = inbound
-	return nil
+	// Modified by FlowTLS (2026-12-04): 已启动后再创建的 inbound 当场启动。
+	// 不改这里的话，面板（V2bX）动态添加的节点永远不监听。
+	return m.startDynamicLocked(inbound)
 }
