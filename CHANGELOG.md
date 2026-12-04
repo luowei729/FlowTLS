@@ -2,6 +2,59 @@
 
 ## 2026-12-04 (北京时间)
 
+### 修复：GUI for sing-box 订阅不到 FlowTLS 节点（插件，无版本变更）
+
+**wire format 与二进制均未改动**，只改 `plugin-node-convert.js`。
+
+#### 症状
+
+GFS 里订阅更新成功、其它节点都在，唯独没有 FlowTLS。
+
+#### 根因（与解析无关）
+
+GFS 新建订阅时**默认请求头就是 `User-Agent: clash.meta/mihomo`**
+（源码 `stores/subscribes.ts` 的 `getSubscribeTemplate` 里写死），
+面板对 clash 只能输出 mihomo 认识的协议 —— flowtls 不在其中。
+于是 `onSubscribe` 收到的 `proxies` 里**从来没有过 flowtls**，
+原实现「从内容里挑出 flowtls 链接」再完美也挑不到。
+
+实测证据：把面板返回的 26 行原始链接喂给 proxy-utils，日志明确打出
+`ERROR: Failed to parse line: flowtls://...`，结果只剩 25 个节点 ——
+与用户截图完全一致（AnyTLS 6 + Hy2 9 + Hy 10）。
+
+#### 修复
+
+`onSubscribe` 在「本次订阅内容不含 flowtls」时，用 `User-Agent: v2rayN`
+**再抓一次同一份订阅**（面板对这种 UA 返回 base64 分享链接列表，
+里面有 `flowtls://`），只取其中的 flowtls 行：
+
+- 请求头**沿用订阅自己的配置**再覆盖 UA（面板常用自定义 token 头鉴权）；
+- 不传 `Proxy`，交给 GFS 补全局默认值，避免写死直连；
+- 抓取失败只影响 flowtls：打 Warn、其它节点照常导入、**不清老缓存**；
+- 只有确实「抓到了但没有 flowtls」才清缓存（面板删节点要能体现）；
+- base64 输入（用户改过 UA）走 in-band，**不产生额外请求**。
+
+顺带修的两处：
+
+- `ProxyUtils.parse` 在单条链接时可能返回**单个对象**而不是数组，
+  后面所有 `.some/.forEach/.push` 都假设数组 → 统一归一化；
+- 「导出为 URI」把 proxy-utils 的整段 base64 与明文 flowtls 链接拼在一起，
+  客户端只可能认其中一种 → 先解 base64 再追加，输出真正的「链接列表」。
+
+#### 验证
+
+用真实订阅 + 真实 `proxy-utils.esm.mjs` 在 Node 里复现 GFS 的调用方式
+（模拟 `window.Plugins`），6 组用例全部通过：clash 输入 / base64 输入 /
+链接数组输入 / 面板无 flowtls / 抓取失败 / 导出三个钩子。
+
+#### 附带确认
+
+服务端 sing-box 格式（`UA: sing-box <版本>`）以外的请求走 `SingboxOld`，
+它没有 anytls / flowtls 分支——这是**对的**：旧核心（<1.12.0）本来就不支持
+这两个协议，下发只会让核心拒绝启动。所以插件必须自己兜底，不能指望服务端。
+
+## 2026-12-04 (北京时间)
+
 ### 伪装站下沉到库 + V2bX 启用同端口网页伪装（rev.23）
 
 **wire format 未改动**：记录布局、AAD、HKDF 参数、nonce 布局、ISN 标记

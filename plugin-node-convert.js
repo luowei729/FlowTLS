@@ -23,6 +23,17 @@
  *   都没有该协议，硬塞进去只会让客户端报错。sing-box 导出与「导出为 URI」
  *   是完整的：前者可直接被 GUI for sing-box 使用，后者保留原始分享链接。
  *
+ * 关键：默认配置下订阅内容里**根本没有 flowtls**，必须二次抓取
+ *   GUI for sing-box 新建订阅时默认请求头是 `User-Agent: clash.meta/mihomo`
+ *   （源码 subscribes.ts 的 getSubscribeTemplate 里写死），面板对 clash 只能
+ *   输出 mihomo 认识的协议，而 flowtls 不在其中 —— 于是 GFS 交给插件的
+ *   proxies 里从来没有过 flowtls，靠"从订阅里挑出来"永远挑不到。
+ *   第一次遇到时曾误以为是解析写错，实际是**输入里就没有**：
+ *   把面板返回的 26 行喂给 proxy-utils，日志明确打出
+ *   `ERROR: Failed to parse line: flowtls://...`，结果只剩 25 个节点。
+ *   所以本文件在"源数据没有 flowtls"时会用 v2ray 的 UA 再抓一次同一份订阅
+ *   （见 FLOWTLS_FETCH_UA / fetchFlowtlsNodes），只取其中的 flowtls 行。
+ *
  * 前提：GUI for sing-box 内置的 sing-box 核心必须带 flowtls
  *   （用 -tags with_flowtls 构建）。官方版会报
  *   `unknown outbound type: flowtls`，那不是本插件的问题。
@@ -36,6 +47,22 @@ const FLOWTLS_SCHEME = 'flowtls://'
 
 /** 缓存 flowtls 原始链接的文件前缀（与上游 tmp_subscription_ 区分开） */
 const FLOWTLS_CACHE_PREFIX = 'data/.cache/tmp_flowtls_'
+
+/**
+ * 二次抓取订阅时使用的 User-Agent。
+ *
+ * 为什么必须二次抓取：GUI for sing-box 新建订阅时**默认请求头就是
+ * `User-Agent: clash.meta/mihomo`**（GFS 源码 subscribes.ts 的
+ * getSubscribeTemplate 里写死），面板对 clash 只能输出 mihomo 认识的协议 ——
+ * flowtls 不在其中，于是「源数据里根本没有 flowtls 这一行」。
+ * 这不是解析问题：onSubscribe 收到的已经是 parse 好的 clash 代理对象，
+ * 光靠 in-band 提取永远等不到它。
+ *
+ * 换成 v2ray 的 UA 再要一次同一份订阅，面板会返回 base64 的分享链接列表，
+ * 里面就有 `flowtls://`。只挑这一种协议行，其余一概不用。
+ * 用 v2rayN 是因为面板与各家机场都把它当默认的分享链接客户端。
+ */
+const FLOWTLS_FETCH_UA = 'v2rayN'
 
 /** @type {EsmPlugin} */
 export default async () => {
@@ -249,6 +276,47 @@ export default async () => {
   const flowtlsToURI = (node) => node.link
 
   /**
+   * 二次抓取订阅，只为拿到 flowtls 链接。
+   *
+   * 只在 onSubscribe 里「本次订阅内容不含 flowtls」时调用，
+   * 且只对远程订阅（Http）有效：手动管理的订阅没有 URL 可抓。
+   *
+   * 请求头**沿用订阅自己的配置**再覆盖 UA：面板常用自定义 token 头做鉴权，
+   * 丢掉它会让这次抓取直接 401，而用户完全看不出原因。
+   *
+   * 失败交给调用方处理 —— 订阅本身不能因为这个挂掉。
+   *
+   * @param {object} subscription GFS 传进来的订阅对象
+   * @returns {Promise<object[]>}
+   */
+  const fetchFlowtlsNodes = async (subscription) => {
+    const url = subscription && subscription.url
+    if (!url || !/^https?:\/\//i.test(String(url))) return []
+
+    const requestHeader = (subscription.header && subscription.header.request) || {}
+    const headers = { ...requestHeader, 'User-Agent': FLOWTLS_FETCH_UA }
+
+    // 不传 Proxy：GFS 的 Requests 会用全局默认值补上，
+    // 免得这里写死直连导致「代理环境能更新订阅、插件却抓不到」。
+    const { status, body } = await Plugins.HttpGet(url, headers, {
+      Insecure: !!subscription.inSecure,
+      Timeout: subscription.requestTimeout || 15
+    })
+    if (status && status !== 200) {
+      throw new Error(`订阅返回 HTTP ${status}`)
+    }
+
+    const text = typeof body === 'string' ? body : String(body || '')
+    if (!text) return []
+
+    // 面板对 v2ray UA 返回 base64；个别面板直接返回明文链接。
+    // 判据：已经出现 `<scheme>://` 就当明文，否则按 base64 解。
+    const decoded = /[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : decodeBase64(text)
+    const { flowtls } = splitFlowtlsLinks(decoded)
+    return flowtls.map(parseFlowtlsLink).filter(Boolean)
+  }
+
+  /**
    * 读取某次订阅缓存的 flowtls 原始链接。
    *
    * 为什么要单独缓存：FlowTLS 无法表示成 clash 代理对象，
@@ -274,6 +342,11 @@ export default async () => {
     let result = ''
     if (proxies && proxies.length) {
       result += ProxyUtils.produce(proxies, 'v2ray', 'internal')
+      // proxy-utils 的 v2ray 输出是**整段 base64**，而 flowtls 只能以明文
+      // 链接追加。两种形态混在一份文本里，客户端只可能认其中一种 ——
+      // 所以这里统一成「明文链接列表」：是这个菜单名字承诺的形态。
+      // 判据用 `://`：base64 里不会出现，明文链接每行都有。
+      if (!/:\/\//.test(result)) result = decodeBase64(result)
     }
     // FlowTLS 用原始链接原样导出：v2ray 链接体系里没有 flowtls，
     // 但 flowtls:// 本身就是「给客户端看的分享链接」，原样保留最准确。
@@ -434,8 +507,31 @@ export default async () => {
       if (flowtlsNodes.length) proxies = kept
     }
 
+    // ---- 第二步：源数据里没有 flowtls 就自己再取一次 ----
+    //
+    // GFS 默认用 `User-Agent: clash.meta/mihomo` 取订阅，面板对 clash 只能
+    // 吐出 mihomo 认识的协议（flowtls 不在其中），所以默认配置下
+    // 「源数据里根本没有 flowtls 这一行」—— 上面的 in-band 提取再完美也
+    // 等不到它。这才是「GFS 订阅不到 flowtls」的真正原因。
+    //
+    // 抓取失败只影响 flowtls：其它节点照常导入，老缓存继续有效。
+    let flowtlsFetchOK = true
+    if (isGFS && !flowtlsNodes.length) {
+      try {
+        flowtlsNodes = await fetchFlowtlsNodes(subscription)
+      } catch (e) {
+        flowtlsFetchOK = false
+        Plugins.message.warn(
+          `FlowTLS 节点获取失败（其它节点不受影响）：${(e && e.message) || e}`
+        )
+      }
+    }
+
     if (isBase64) {
       proxies = ProxyUtils.parse(proxies[0].base64)
+      // proxy-utils 在只有一条链接时可能返回单个对象而不是数组，
+      // 而后面所有 .some / .forEach / .push 都假设数组 —— 统一一次。
+      if (!Array.isArray(proxies)) proxies = proxies ? [proxies] : []
     }
 
     const isClashProxies = proxies.some((proxy) => proxy.name && !proxy.tag)
@@ -443,7 +539,7 @@ export default async () => {
     // 缓存clash格式，导出URI时需要此格式
     if (isClashProxies && isGFS) {
       const tmp = 'data/.cache/tmp_subscription_' + subscription.id
-      Plugins.WriteFile(tmp, Plugins.YAML.stringify({ proxies }))
+      await Plugins.WriteFile(tmp, Plugins.YAML.stringify({ proxies }))
     }
 
     // 缓存 flowtls 原始链接：它无法表示成 clash 代理，
@@ -451,10 +547,13 @@ export default async () => {
     if (isGFS) {
       const cacheFile = FLOWTLS_CACHE_PREFIX + subscription.id + '.json'
       if (flowtlsNodes.length) {
-        Plugins.WriteFile(cacheFile, JSON.stringify(flowtlsNodes))
-      } else if (await Plugins.FileExists(cacheFile)) {
-        // 本次订阅没有 flowtls 节点就清掉上次的残留：
+        await Plugins.WriteFile(cacheFile, JSON.stringify(flowtlsNodes))
+      } else if (flowtlsFetchOK && (await Plugins.FileExists(cacheFile))) {
+        // 本次订阅确实没有 flowtls 节点就清掉上次的残留：
         // 否则面板删了节点、客户端还能导出（用户会以为删除没生效）。
+        //
+        // 抓取失败（flowtlsFetchOK=false）时**不清**：那不是「面板没有节点」，
+        // 只是这次没问到，清掉等于让客户端把还能用的节点弄丢。
         try {
           await Plugins.RemoveFile(cacheFile)
         } catch (e) {

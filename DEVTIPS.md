@@ -6,6 +6,68 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 178. 「订阅里没有这个协议」先查请求时用的 UA，别急着改解析（2026-12-04 北京时间）
+
+### 症状
+
+GUI for sing-box（GFS）里订阅更新成功，其它节点齐全，就是没有 FlowTLS。
+
+### 先做的错事
+
+第一反应是「插件解析写错了」，反复检查 `splitFlowtlsLinks` /
+`parseFlowtlsLink`。其实那段代码一直是对的。
+
+### 正确的排查顺序
+
+**先看输入里有没有。** 两条命令就能定性：
+
+```bash
+# 1. 面板对 GFS 默认 UA 返回什么（有没有 flowtls 这一行）
+curl -s -H 'User-Agent: clash.meta/mihomo' "$SUB" | grep -c flowtls   # → 0
+# 2. 换成 v2ray 的 UA 再看
+curl -s -H 'User-Agent: v2rayN' "$SUB" | base64 -d | grep -c flowtls  # → 1
+```
+
+再把第 2 步的 26 行喂给 proxy-utils，它会自己打出
+`ERROR: Failed to parse line: flowtls://...` —— 说明**面板侧就没给**，
+不是解析丢的。
+
+### 根因
+
+GFS **新建订阅时默认请求头写死 `User-Agent: clash.meta/mihomo`**
+（源码 `frontend/src/stores/subscribes.ts` 的 `getSubscribeTemplate`）。
+面板对 clash 只能输出 mihomo 认识的协议，而 mihomo 没有 flowtls。
+于是 `onSubscribe(proxies, subscription)` 收到的 `proxies` 里
+**从来没有过 flowtls**。
+
+注意这跟「Mihomo 不支持所以不下发」是同一件事的两面：
+**服务端按 UA 决定格式，插件只能看到其中一种。**
+
+### 修法
+
+在插件里用另一个 UA 再抓一次订阅（面板对 v2ray 的 UA 返回 base64
+分享链接列表），只取 flowtls 行：
+
+- 请求头**沿用订阅自己的配置**再覆盖 UA，否则面板的自定义 token 头会 401；
+- 不传 `Proxy`，让宿主补全局默认值 —— 写死直连会变成
+  「浏览器能更新订阅、插件抓不到」；
+- 抓取失败**不清老缓存**（那只是这次没问到，不是面板删了节点）。
+
+### 附带发现：UA 不带版本号会走旧实现
+
+`ClientController::subscribe` 里：
+
+```php
+preg_match('/sing-box\s+([0-9.]+)/i', $flag, $matches);
+if (!is_null($version) && $version >= '1.12.0') Singbox::class;
+else SingboxOld::class;
+```
+
+所以 `User-Agent: sing-box`（无版本号）拿到的是 `SingboxOld`，
+它**没有** anytls / flowtls 分支。这是**正确行为**：
+SingboxOld 就是给 <1.12.0 的旧核心用的，那些核心不支持这两个协议，
+塞进去只会让核心拒绝启动。别"顺手补齐"。
+
 ## 177. 伪装站必须住在协议库里，不能住在宿主适配层（2026-12-04 北京时间）
 
 ### 症状
