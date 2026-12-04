@@ -24,9 +24,13 @@ UI_DIR=/usr/lib/lua/luci/model/cbi/passwall/client/type
 COM="$LUA_DIR/com.lua"
 OUTBOUND="$LUA_DIR/util_sing-box.lua"
 SINGBOX_UI="$UI_DIR/1_sing-box.lua"
+# 订阅解析脚本。**可能不存在**：老版本 PassWall 没有订阅功能，
+# 或者用户自己精简掉了。不存在时本期注入自动跳过，其它三处不受影响。
+SUBSCRIBE="/usr/share/passwall/subscribe.lua"
 MOD_COM="$LUA_DIR/flowtls_com.lua"
 MOD_OUT="$LUA_DIR/flowtls_outbound.lua"
 MOD_FIELDS="$LUA_DIR/flowtls_fields.lua"
+MOD_SUB="$LUA_DIR/flowtls_subscribe.lua"
 
 MARK_B='-- >>> FLOWTLS-PATCH'
 MARK_E='-- <<< FLOWTLS-PATCH <<<'
@@ -131,10 +135,46 @@ end)
 -- <<< FLOWTLS-PATCH <<<
 EOF
 
+cat > "$TMPD/blk_sub.lua" <<'EOF'
+-- >>> FLOWTLS-PATCH (由 passwall-flowtls 生成，请勿手改) >>>
+-- 订阅解析委托给本包自己的文件。锚点是 processData() 里那条
+-- `--ssr://base64(` 注释 —— 它顶格、只出现一次、且在 local result 之后，
+-- 是整段代码里最稳定的插入位置。
+--
+-- 返回约定：非 flowtls 时 _r 为 nil，什么都不做（PassWall 继续走它自己的
+-- 15 个协议分支）；是 flowtls 时直接 return，跳过后面所有分支。
+-- `return` 写在 do...end 里仍然是返回外层函数，这是 Lua 的块作用域语义。
+--
+-- helpers 显式传入而不是让子文件自己 require：
+-- parse_host_port / split / UrlDecode 都是 subscribe.lua 的**局部**函数，
+-- 外部拿不到；传进去才能保证 IPv6 字面量（[::1]:443）的解析与上游一致。
+do
+        local _ok, _f = pcall(dofile, "/usr/lib/lua/luci/passwall/flowtls_subscribe.lua")
+        if _ok and type(_f) == "function" then
+                local _r = _f(szType, content, result, {
+                        split = split,
+                        url_decode = UrlDecode,
+                        parse_host_port = parse_host_port,
+                        has_singbox = has_singbox,
+                        log = log,
+                })
+                if _r then return _r end
+        end
+end
+-- <<< FLOWTLS-PATCH <<<
+EOF
+
 # ---------------------------------------------------------------- 核心：改一个文件
 #
 # 做法：awk 一遍完成「剥掉旧块 + 在锚点前插入新块」。
-# 锚点用 index($0, needle) == 1 做**纯前缀匹配**，不用正则：
+# 锚点用 index(ltrim($0), needle) == 1 做**去缩进的前缀匹配**，不用正则：
+#
+# 为什么容忍行首缩进：subscribe.lua 里唯一稳定的插入点在 processData()
+# 内部，而那段代码整体缩进一个 tab（PassWall 用 tab 不用空格）。
+# 要求顶格就没有任何可用锚点；把 tab 硬编码进锚点又会在上游换缩进风格时
+# 静默失效（awk 不匹配不报错）—— 那是这类补丁最难查的故障。
+# 对既有三个锚点无影响：它们本来就在第 1 列，ltrim 后完全相同；
+# 四个锚点均已验证「去缩进后全文唯一」，取第一个匹配不会插错位置。
 # 锚点是 api.type_cbi_section(s1, s) 这种带括号的行，当正则还要转义，
 # 而转义写错时 awk 不会报错，只会静默不匹配 —— 那是最难查的故障。
 #
@@ -155,9 +195,13 @@ patch_file() {
 			if (index($0, me) == 1) { skip = 0 }
 			next
 		}
-		!ins && index($0, anchor) == 1 {
-			for (i = 1; i <= n; i++) print block[i]
-			ins = 1
+		!ins {
+			_l = $0
+			sub(/^[ \t]+/, "", _l)
+			if (index(_l, anchor) == 1) {
+				for (i = 1; i <= n; i++) print block[i]
+				ins = 1
+			}
 		}
 		{ print }
 		END {
@@ -312,6 +356,11 @@ do_apply() {
 	patch_file "$COM"        'return _M'                    "$TMPD/blk_com.lua" || _fail=1
 	patch_file "$OUTBOUND"   '_G.gen_config = gen_config'   "$TMPD/blk_out.lua" || _fail=1
 	patch_file "$SINGBOX_UI" 'api.type_cbi_section(s1, s)'  "$TMPD/blk_ui.lua"  || _fail=1
+        # 订阅：只有装了这个版本的 PassWall 才打（老版本没有 subscribe.lua）。
+        # 单独一行、单独失败计数：订阅补丁失败不该让界面/出站补丁也回退。
+        if [ -f "$SUBSCRIBE" ] && [ -f "$MOD_SUB" ]; then
+                patch_file "$SUBSCRIBE" "--ssr://base64(" "$TMPD/blk_sub.lua" || _fail=1
+        fi
 
 	# 节点的 section 名必须固定下来，否则一排序 haproxy 就指向死名字。
 	# 放在注入之后：这一步动的是 uci 数据，与文件补丁无关，失败也不该
@@ -347,7 +396,8 @@ do_apply() {
 # ---------------------------------------------------------------- uninstall
 do_uninstall() {
 	_fail=0
-	for _f in "$COM" "$OUTBOUND" "$SINGBOX_UI"; do
+        for _f in "$COM" "$OUTBOUND" "$SINGBOX_UI" "$SUBSCRIBE"; do
+		[ -f "$_f" ] || continue
 		has_marker "$_f" || continue
 		_out="$TMPD/clean"
 		awk -v mb="$MARK_B" -v me="$MARK_E" '
@@ -377,7 +427,16 @@ do_verify() {
 	[ "$CMD" = status ] && {
 		printf 'PassWall 客户端核心: %s\n' "$OUTBOUND"
 	}
-	for _f in "$COM" "$OUTBOUND" "$SINGBOX_UI"; do
+		# 订阅只在 PassWall 提供 subscribe.lua 时才要求补丁：
+	# 老版本没有该文件，硬要求会让 verify 在那类设备上永远返回 1，
+	# 而 apply 又没东西可打 —— 那种「永远不健康」的状态最误导人。
+	_files="$COM $OUTBOUND $SINGBOX_UI"
+	_mods="$MOD_COM $MOD_OUT $MOD_FIELDS"
+	if [ -f "$SUBSCRIBE" ]; then
+		_files="$_files $SUBSCRIBE"
+		_mods="$_mods $MOD_SUB"
+	fi
+	for _f in $_files; do
 		if has_marker "$_f"; then
 			[ "$CMD" = status ] && printf '  [补丁] %s\n' "$(basename "$_f")"
 		else
@@ -385,7 +444,7 @@ do_verify() {
 			_bad=1
 		fi
 	done
-	for _m in "$MOD_COM" "$MOD_OUT" "$MOD_FIELDS"; do
+	for _m in $_mods; do
 		if [ -f "$_m" ]; then
 			[ "$CMD" = status ] && printf '  [模块] %s\n' "$(basename "$_m")"
 		else

@@ -1,0 +1,545 @@
+/**
+ * 本插件使用开源项目：https://github.com/sub-store-org/Sub-Store
+ *
+ * ============================================================================
+ * FlowTLS 适配说明（相对上游插件只有「新增」，没有「删改」）
+ * ============================================================================
+ *
+ * 上游插件靠 Sub-Store 的 proxy-utils 做「分享链接 ⇄ clash ⇄ sing-box」转换。
+ * 但 proxy-utils 是一张**协议白名单**：它不认识 `flowtls://`，会整条丢弃
+ * （或者更糟 —— 让 ProxyUtils.parse 抛异常，导致整份订阅解析失败）。
+ *
+ * 所以这里把 FlowTLS 单独走一条通路，**完全不经过 proxy-utils**：
+ *
+ *     订阅内容 ──┬─ flowtls://  ──→ 本文件的 parseFlowtlsLink / flowtlsToSingBox
+ *                └─ 其它协议    ──→ proxy-utils（原逻辑，未改）
+ *
+ * 为什么不给 proxy-utils 打补丁：
+ *   它每次「更新依赖」都会被整体覆盖，改它等于改一个随时会被冲掉的文件。
+ *   而本插件自己的文件不会被覆盖，逻辑放在这里才留得住。
+ *
+ * 已知且刻意的限制：
+ *   FlowTLS 节点**不会**出现在 clash / v2ray 导出里 —— clash.meta 与 v2ray
+ *   都没有该协议，硬塞进去只会让客户端报错。sing-box 导出与「导出为 URI」
+ *   是完整的：前者可直接被 GUI for sing-box 使用，后者保留原始分享链接。
+ *
+ * 前提：GUI for sing-box 内置的 sing-box 核心必须带 flowtls
+ *   （用 -tags with_flowtls 构建）。官方版会报
+ *   `unknown outbound type: flowtls`，那不是本插件的问题。
+ */
+
+const PATH = 'data/third/node-convert'
+const ProxyUtilsFile = PATH + '/proxy-utils.esm.mjs'
+
+/** FlowTLS 分享链接协议头 */
+const FLOWTLS_SCHEME = 'flowtls://'
+
+/** 缓存 flowtls 原始链接的文件前缀（与上游 tmp_subscription_ 区分开） */
+const FLOWTLS_CACHE_PREFIX = 'data/.cache/tmp_flowtls_'
+
+/** @type {EsmPlugin} */
+export default async () => {
+  let proxyUtilsModule = {}
+
+  // TODO: 等待GUI支持import本地文件
+  const loadModule = async () => {
+    const source = await Plugins.ReadFile(ProxyUtilsFile)
+    const blob = new Blob([source], { type: 'text/javascript' })
+    const url = URL.createObjectURL(blob)
+    try {
+      proxyUtilsModule = await import(url)
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+
+  await loadModule().catch(() => {})
+
+  const ProxyUtils = new Proxy(
+    { parse: (..._) => ({}), produce: (..._) => '' },
+    {
+      get(_, prop) {
+        const fn = proxyUtilsModule[prop]
+        if (typeof fn !== 'function') {
+          throw `模块工具「${String(prop)}」不可用，请先右键插件卡片「更新依赖」`
+        }
+        return fn
+      }
+    }
+  )
+
+  /**
+   * 插件右键菜单 - 更新依赖
+   */
+  const Update = async () => {
+    const { body } = await Plugins.HttpGet('https://api.github.com/repos/sub-store-org/Sub-Store/releases/latest')
+    if (body.message) {
+      throw body.message
+    }
+    const asset = body.assets.find((v) => v.uploader.login === 'github-actions[bot]' && v.name === 'proxy-utils.esm.mjs')
+    if (!asset) {
+      Plugins.message.error('未找到依赖: proxy-utils.esm.mjs')
+      return
+    }
+    await Plugins.Download(asset.browser_download_url, ProxyUtilsFile, {}, undefined, {
+      Sha256: asset.digest?.startsWith('sha256:') ? asset.digest.slice(7) : undefined
+    })
+    await loadModule()
+    Plugins.message.success('更新成功')
+  }
+
+  const onInstall = async () => {
+    await Update()
+  }
+
+  const onUninstall = async () => {
+    await Plugins.RemoveFile(PATH)
+  }
+
+  // ==========================================================================
+  // FlowTLS：分享链接解析与 sing-box 出站生成
+  // ==========================================================================
+
+  /** 判断一行内容是不是 FlowTLS 分享链接 */
+  const isFlowtlsLink = (line) => typeof line === 'string' && line.trim().startsWith(FLOWTLS_SCHEME)
+
+  /**
+   * 从一段文本里挑出所有 FlowTLS 链接，并把它们从原文中剥离。
+   * @param {string} text
+   * @returns {{ flowtls: string[], rest: string }}
+   */
+  const splitFlowtlsLinks = (text) => {
+    const flowtls = []
+    const rest = []
+    for (const line of String(text || '').split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      if (isFlowtlsLink(trimmed)) {
+        flowtls.push(trimmed)
+      } else {
+        rest.push(line)
+      }
+    }
+    return { flowtls, rest: rest.join('\n') }
+  }
+
+  /**
+   * 拆 `host:port` / `[v6]:port`。
+   *
+   * 不能简单按 `:` 切：IPv6 字面量里有多个冒号，只有方括号形式能正确区分。
+   * @param {string} hostPort
+   * @returns {{host: string, port: number}|null}
+   */
+  const parseHostPort = (hostPort) => {
+    let m = /^\[([^\]]+)\]:(\d+)$/.exec(hostPort)
+    if (m) return { host: m[1], port: Number(m[2]) }
+    m = /^\[([^\]]+)\]$/.exec(hostPort)
+    if (m) return { host: m[1], port: 443 }
+    m = /^([^:]+):(\d+)$/.exec(hostPort)
+    if (m) return { host: m[1], port: Number(m[2]) }
+    return null
+  }
+
+  /**
+   * 解析 `flowtls://<password>@<host>:<port>?sni=..&up_mbps=..#<名称>`
+   *
+   * 这个格式在三处必须逐字一致，改一处就要同步另外两处：
+   *   1. 本文件                       （GUI for sing-box / Sub-Store 插件）
+   *   2. v2board Helper::buildFlowtlsUri （面板生成分享链接）
+   *   3. PassWall 补丁包的 flowtls_subscribe.lua （路由器解析订阅）
+   *
+   * @param {string} link
+   * @returns {object|null} null 表示这条链接不可用
+   */
+  const parseFlowtlsLink = (link) => {
+    if (!isFlowtlsLink(link)) return null
+    let rest = link.trim().slice(FLOWTLS_SCHEME.length)
+
+    // 1) 先摘 #名称：名称里允许出现 @ 和 ?，不先切会把 password 切歪
+    let tag = ''
+    const hash = rest.indexOf('#')
+    if (hash >= 0) {
+      tag = rest.slice(hash + 1)
+      rest = rest.slice(0, hash)
+    }
+
+    // 2) 再摘 ?query
+    let query = ''
+    const q = rest.indexOf('?')
+    if (q >= 0) {
+      query = rest.slice(q + 1)
+      rest = rest.slice(0, q)
+    }
+    // 去掉可能存在的尾部路径分隔符
+    rest = rest.replace(/\/+$/, '')
+
+    // 3) 最后切 password@host:port。
+    //    用**最后一个** @ 作分隔：password 理论上可以含 @
+    //    （生成端会百分号编码，但别家生成器不一定），而 host 不可能含 @。
+    const at = rest.lastIndexOf('@')
+    if (at < 0) return null
+    const password = safeDecodeURIComponent(rest.slice(0, at))
+    if (!password) return null
+
+    const hp = parseHostPort(rest.slice(at + 1))
+    if (!hp) return null
+
+    const params = {}
+    for (const kv of query.split('&')) {
+      if (!kv) continue
+      const eq = kv.indexOf('=')
+      if (eq <= 0) continue
+      const k = kv.slice(0, eq).toLowerCase()
+      // 与 PHP 的 http_build_query 对齐：`+` 表示空格
+      params[k] = safeDecodeURIComponent(kv.slice(eq + 1).replace(/\+/g, ' '))
+    }
+
+    const node = {
+      __flowtls: true,
+      link,
+      tag: safeDecodeURIComponent(tag) || `${hp.host}:${hp.port}`,
+      server: hp.host,
+      server_port: hp.port,
+      password
+    }
+    // 只写有值的字段：客户端对缺失字段用默认值，写空串可能让内核拒绝启动
+    const sni = params.sni || params.peer
+    if (sni) node.sni = sni
+    if (params.handshake === 'symbolic' || params.handshake === 'none') node.handshake = params.handshake
+    for (const key of ['up_mbps', 'down_mbps']) {
+      const v = Number(params[key])
+      if (Number.isFinite(v) && v > 0) node[key] = Math.floor(v)
+    }
+    const udp = params.udp ?? params.udp_enabled
+    if (udp === '1' || udp === '0') node.udp_enabled = udp === '1'
+    const mark = Number(params.isn_mark)
+    if (Number.isFinite(mark) && mark > 0 && mark <= 65535) node.isn_mark = Math.floor(mark)
+    return node
+  }
+
+  /**
+   * 把内部节点转成 sing-box 出站对象。
+   *
+   * 字段名以 sing-box 的 option.FlowTLSOutboundOptions 为准
+   * （见 FlowTLS 仓库 sing-box/option/flowtls.go）。
+   *
+   * **不写 tls 块**：外层是伪 TLS（自签，安全由 AEAD 保证），
+   * 写 tls.enabled 会让 sing-box 去走真证书握手，直接连不上。
+   *
+   * @param {object} node parseFlowtlsLink 的返回值
+   */
+  const flowtlsToSingBox = (node) => {
+    const out = {
+      type: 'flowtls',
+      tag: node.tag,
+      server: node.server,
+      server_port: node.server_port,
+      password: node.password
+    }
+    if (node.sni) out.sni = node.sni
+    if (node.handshake) out.handshake = node.handshake
+    if (node.up_mbps) out.up_mbps = node.up_mbps
+    if (node.down_mbps) out.down_mbps = node.down_mbps
+    if (node.isn_mark) out.isn_mark = node.isn_mark
+    if (typeof node.udp_enabled === 'boolean') out.udp_enabled = node.udp_enabled
+    return out
+  }
+
+  /** 还原成原始分享链接（「导出为 URI」用） */
+  const flowtlsToURI = (node) => node.link
+
+  /**
+   * 读取某次订阅缓存的 flowtls 原始链接。
+   *
+   * 为什么要单独缓存：FlowTLS 无法表示成 clash 代理对象，
+   * 上游那套「缓存 clash → 导出时再转换」的机制覆盖不到它。
+   * @param {object} subscription
+   * @returns {Promise<object[]>}
+   */
+  const readFlowtlsCache = async (subscription) => {
+    const file = FLOWTLS_CACHE_PREFIX + subscription.id + '.json'
+    try {
+      if (!(await Plugins.FileExists(file))) return []
+      return JSON.parse(await Plugins.ReadFile(file)) || []
+    } catch (e) {
+      return []
+    }
+  }
+
+  /**
+   * 订阅上下文菜单 - 导出为URI
+   */
+  const ExportAsURI = async (subscription) => {
+    const proxies = await getClashProxies(subscription)
+    let result = ''
+    if (proxies && proxies.length) {
+      result += ProxyUtils.produce(proxies, 'v2ray', 'internal')
+    }
+    // FlowTLS 用原始链接原样导出：v2ray 链接体系里没有 flowtls，
+    // 但 flowtls:// 本身就是「给客户端看的分享链接」，原样保留最准确。
+    //
+    // 补一个换行再追加：proxy-utils 的 produce 末尾**不保证**有换行
+    // （不同版本行为不同），拼上去会变成
+    // `...#HY2节点flowtls://...`，把第一条 flowtls 链接污染成废链接。
+    const flowtlsNodes = await readFlowtlsCache(subscription)
+    if (flowtlsNodes.length) {
+      if (result && !result.endsWith('\n')) result += '\r\n'
+      for (const node of flowtlsNodes) {
+        result += flowtlsToURI(node) + '\r\n'
+      }
+    }
+    await Plugins.ClipboardSetText(result)
+    Plugins.message.success('已复制')
+  }
+
+  /**
+   * 订阅上下文菜单 - 导出为clash
+   *
+   * FlowTLS 不在导出范围内（clash.meta 没有该协议），有节点时明确提示，
+   * 免得用户以为节点丢了。
+   */
+  const ExportAsClash = async (subscription) => {
+    const proxies = await getClashProxies(subscription)
+    await Plugins.ClipboardSetText(JSON.stringify(proxies))
+    const flowtlsNodes = await readFlowtlsCache(subscription)
+    if (flowtlsNodes.length) {
+      Plugins.message.info(`已复制 ${flowtlsNodes.length} 个 clash 节点（FlowTLS 不支持 clash 格式，未包含）`)
+    } else {
+      Plugins.message.success('已复制')
+    }
+  }
+
+  /**
+   * 订阅上下文菜单 - 导出为sing-box
+   */
+  const ExportAsSingBox = async (subscription) => {
+    const proxies = await getClashProxies(subscription)
+    const produced = proxies && proxies.length
+      ? ProxyUtils.produce(proxies, 'singbox', 'internal')
+      : []
+    const list = Array.isArray(produced) ? produced : [produced]
+    const flowtlsNodes = await readFlowtlsCache(subscription)
+    for (const node of flowtlsNodes) {
+      list.push(flowtlsToSingBox(node))
+    }
+    await Plugins.ClipboardSetText(JSON.stringify(list))
+    Plugins.message.success('已复制')
+  }
+
+  /**
+   * 获取clash格式的节点
+   */
+  const getClashProxies = async (subscription) => {
+    let sub_path = subscription.path
+    if (Plugins.APP_TITLE.includes('SingBox')) {
+      const tmp = 'data/.cache/tmp_subscription_' + subscription.id
+      if (!(await Plugins.FileExists(tmp))) {
+        await Plugins.alert(
+          '提示',
+          '你需要先更新此订阅，才能继续使用本功能！\n\n\n一直看见本提示？请`编辑`订阅在请求头中添加`User-Agent`=`clash.meta`后再更新订阅。\n\n注：手动管理的订阅不支持导出',
+          {
+            type: 'markdown'
+          }
+        )
+        return
+      }
+      sub_path = tmp
+    }
+    const { proxies } = Plugins.YAML.parse(await Plugins.ReadFile(sub_path))
+    return proxies
+  }
+
+  /**
+   * 插件钩子：点击运行按钮时
+   */
+  const onRun = async () => {
+    const input = await Plugins.prompt('请输入分享链接：', '', {
+      placeholder: '(ss|ssr|vmess|vless|hysteria2|hysteria|tuic|wireguard|trojan|flowtls)://',
+      type: 'code'
+    })
+
+    // ---- FlowTLS 优先：proxy-utils 不认识它，必须先自己处理 ----
+    //
+    // 整段输入含 flowtls 链接时直接走本文件的转换，不碰 proxy-utils：
+    // 那条路对 flowtls 只会丢掉节点（或整份报错）。
+    const { flowtls: flowtlsLinks, rest } = splitFlowtlsLinks(input)
+    if (flowtlsLinks.length) {
+      const nodes = flowtlsLinks.map(parseFlowtlsLink).filter(Boolean)
+      if (!nodes.length) {
+        Plugins.message.error('FlowTLS 链接解析失败，请检查格式')
+        return
+      }
+      const platform = await Plugins.picker.single('请选择格式', [
+        { label: 'SingBox格式', value: 'singbox' },
+        { label: 'FlowTLS 分享链接', value: 'uri' }
+      ])
+      const result = platform === 'uri'
+        ? nodes.map(flowtlsToURI).join('\r\n')
+        : JSON.stringify(nodes.map(flowtlsToSingBox), null, 2)
+      await Plugins.confirm(`转换结果（FlowTLS ${nodes.length} 个）`, result)
+      return
+    }
+
+    const mihomo_proxies = ProxyUtils.parse(rest)
+    const singbox_proxies = ProxyUtils.produce(mihomo_proxies, 'singbox', 'internal')
+    const v2ray_proxies = ProxyUtils.produce(mihomo_proxies, 'v2ray', 'internal')
+
+    const platform = await Plugins.picker.single('请选择格式', [
+      { label: 'Mihomo格式', value: 'mihomo' },
+      { label: 'SingBox格式', value: 'singbox' },
+      { label: 'v2Ray格式', value: 'v2ray' }
+    ])
+
+    // prettier-ignore
+    const result = platform == 'singbox' ? JSON.stringify(singbox_proxies, null, 2) : platform == 'mihomo' ? Plugins.YAML.stringify(mihomo_proxies) : v2ray_proxies
+
+    await Plugins.confirm('转换结果如下', result)
+  }
+
+  /**
+   * 插件钩子：更新订阅时
+   */
+  const onSubscribe = async (proxies, subscription) => {
+    const isBase64 = proxies.length === 1 && proxies[0].base64
+    const isGFS = Plugins.APP_TITLE.includes('SingBox')
+
+    /** @type {object[]} FlowTLS 节点（内部表示，不参与 proxy-utils 转换） */
+    let flowtlsNodes = []
+
+    // ---- 第一步：把 flowtls 链接从原始内容里剥出来 ----
+    //
+    // 必须在 ProxyUtils.parse **之前**做：它遇到不认识的协议头有两种反应，
+    // 视版本而定 —— 丢掉该行，或者整份抛异常。前者会静默少节点，
+    // 后者会让整份订阅导入失败，两种都不可接受。
+    if (isBase64) {
+      // GFS 给到的是 base64 原文，要先解开才能按行筛选
+      const raw = decodeBase64(proxies[0].base64)
+      const { flowtls: links, rest } = splitFlowtlsLinks(raw)
+      if (links.length) {
+        flowtlsNodes = links.map(parseFlowtlsLink).filter(Boolean)
+        // 把剩下的内容编码回 base64，保持上游期待的输入形态
+        proxies = [{ base64: encodeBase64(rest) }]
+      }
+    } else if (Array.isArray(proxies)) {
+      // 已经是数组时（手动管理的订阅），可能夹杂 flowtls 链接字符串
+      const kept = []
+      for (const p of proxies) {
+        if (typeof p === 'string' && isFlowtlsLink(p)) {
+          const node = parseFlowtlsLink(p)
+          if (node) flowtlsNodes.push(node)
+        } else {
+          kept.push(p)
+        }
+      }
+      if (flowtlsNodes.length) proxies = kept
+    }
+
+    if (isBase64) {
+      proxies = ProxyUtils.parse(proxies[0].base64)
+    }
+
+    const isClashProxies = proxies.some((proxy) => proxy.name && !proxy.tag)
+
+    // 缓存clash格式，导出URI时需要此格式
+    if (isClashProxies && isGFS) {
+      const tmp = 'data/.cache/tmp_subscription_' + subscription.id
+      Plugins.WriteFile(tmp, Plugins.YAML.stringify({ proxies }))
+    }
+
+    // 缓存 flowtls 原始链接：它无法表示成 clash 代理，
+    // 导出（URI / sing-box）时靠这份缓存补回来。
+    if (isGFS) {
+      const cacheFile = FLOWTLS_CACHE_PREFIX + subscription.id + '.json'
+      if (flowtlsNodes.length) {
+        Plugins.WriteFile(cacheFile, JSON.stringify(flowtlsNodes))
+      } else if (await Plugins.FileExists(cacheFile)) {
+        // 本次订阅没有 flowtls 节点就清掉上次的残留：
+        // 否则面板删了节点、客户端还能导出（用户会以为删除没生效）。
+        try {
+          await Plugins.RemoveFile(cacheFile)
+        } catch (e) {
+          // 删不掉不影响本次订阅，下一次更新会再试
+        }
+      }
+    }
+
+    // 如果是clash格式，并且是GFS，则转为sing-box格式
+    if (isClashProxies && isGFS) {
+      proxies = ProxyUtils.produce(proxies, 'singbox', 'internal')
+    }
+
+    if (isGFS) {
+      // 移除暂未适配的字段
+      proxies.forEach((proxy) => {
+        delete proxy.domain_resolver
+      })
+
+      // ---- 最后：把 flowtls 出站并进结果 ----
+      //
+      // 放在 domain_resolver 清理之后：flowtls 本来就不该有那个字段，
+      // 顺序反过来会让它被一次无意义的 delete 扫过。
+      if (flowtlsNodes.length) {
+        for (const node of flowtlsNodes) {
+          proxies.push(flowtlsToSingBox(node))
+        }
+        Plugins.message.info(`已导入 ${flowtlsNodes.length} 个 FlowTLS 节点`)
+      }
+    }
+
+    return proxies
+  }
+
+  return { onInstall, onUninstall, onRun, Update, onSubscribe, ExportAsURI, ExportAsSingBox, ExportAsClash }
+}
+
+/**
+ * base64 解码（UTF-8 安全）。
+ *
+ * atob 返回的是 latin1 字符串，直接当文本用会把中文节点名变成乱码 ——
+ * 而订阅里的节点名几乎都是中文，所以必须经 TextDecoder 还原 UTF-8。
+ * @param {string} b64
+ * @returns {string}
+ */
+function decodeBase64(b64) {
+  try {
+    const binary = atob(String(b64).replace(/\s+/g, ''))
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+    return new TextDecoder('utf-8').decode(bytes)
+  } catch (e) {
+    // 不是合法 base64：当作纯文本原样返回，交给后面的逻辑判断
+    return String(b64 || '')
+  }
+}
+
+/**
+ * base64 编码（UTF-8 安全）。
+ * @param {string} text
+ * @returns {string}
+ */
+function encodeBase64(text) {
+  try {
+    const bytes = new TextEncoder().encode(String(text || ''))
+    let binary = ''
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+    return btoa(binary)
+  } catch (e) {
+    return String(text || '')
+  }
+}
+
+/**
+ * decodeURIComponent 的容错包装。
+ *
+ * 上游生成器可能漏做百分号编码（节点名里的 `%` 尤其常见），
+ * 直接调 decodeURIComponent 会抛 URIError 让整份订阅失败。
+ * @param {string} v
+ * @returns {string}
+ */
+function safeDecodeURIComponent(v) {
+  try {
+    return decodeURIComponent(v)
+  } catch (e) {
+    return String(v || '')
+  }
+}
