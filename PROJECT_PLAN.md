@@ -199,6 +199,38 @@ git show legacy-rust:src/client.rs | grep -oE '^(pub )?(async )?fn [a-z_0-9]+' |
 | P4 | server | **完成**（4 格矩阵含 UDP 全通） |
 | P5 | sing-box 接线 | **完成**（双端 `check` 零 root 通过） |
 | P6 | 横向验证 | **完成**（rev.20 真链路双向验证，见 §9.1） |
+| P7 | IPv6 / 动态用户 / 面板对接 | **完成**（V2bX + v2board，rev.21~22） |
+| P8 | 伪装站下沉到库 | **完成**（rev.23，见 §9.2） |
+
+### 9.2 rev.23 伪装站下沉（2026-12-04）
+
+**问题**：伪装站（同端口真证书网站）原实现在
+`sing-box/protocol/flowtls/masquerade.go`（329 行）。V2bX 有自己的
+`core/flowtls`（独立 core，不走 sing-box 协议树），拿不到这份能力 ——
+面板下发到 vb 的 flowtls 节点端口上「TCP 能连、TLS 不应答」，
+主动探测一眼即可识别。
+
+**决策：下沉到库，而不是复制**。伪装站的全部价值在外观一致性
+（响应头 / 状态码 / 默认页），两份实现必然漂移，而漂移本身
+比「没有伪装站」更可疑。
+
+| 项 | 落地 |
+|---|---|
+| 库层实现 | `flowtls/masquerade.go`：`MasqueradeConfig` / `Masquerade` / `NewMasquerade` / `Serve` / `Close` / `BuiltinIndexHTML` |
+| 内置页 | `flowtls/web/index.html`（`//go:embed`）= **nginx 默认欢迎页**（自建页会成为跨部署公开指纹） |
+| sing-box 适配 | `masquerade.go` 缩为 20 行薄封装；`inbound.go` 用 `*ft.Masquerade` |
+| V2bX | `core/flowtls/node.go` 新增 `startMasquerade`，证书取自节点 `CertConfig` |
+| 单测 | `flowtls/masquerade_test.go` 4 例（内置页、特殊路径、site_dir + 目录穿越、头结束位置） |
+| wire format | **未改动**，rev.22 ↔ rev.23 可互通 |
+
+**两条接线约束**（已写进 `DEVTIPS.md` 第 177 条）：
+
+1. 伪装站失败**不能**让节点起不来（证书错/端口被占只记日志）；
+2. `Close()` 必须先关站点再关隧道，否则残留监听占端口，重建节点 bind 失败。
+
+**遗留改进项**：当前 vb 用的是站点自带的自签证书（`CN=outlook.live.com`，
+10 年有效期），浏览器/探测方做常规校验会失败。换成公开可信证书
+（ACME）后伪装效果才完整 —— 这属于部署侧动作，不影响代码。
 
 ### 9.1 rev.20 真链路验证（2026-11-30，sg1 ↔ 本机）
 
