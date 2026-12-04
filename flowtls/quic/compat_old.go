@@ -21,9 +21,9 @@ package quic
 import (
 	"time"
 
-	hycongestion "github.com/sagernet/sing-quic/hysteria/congestion"
-	"github.com/sagernet/quic-go/congestion"
 	quicgo "github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/congestion"
+	hycongestion "github.com/sagernet/sing-quic/hysteria/congestion"
 )
 
 // oldInitialPacketSize 是旧版 quic-go 拿不到真实初始包长时的替代值。

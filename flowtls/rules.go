@@ -143,8 +143,8 @@ func serverRules(port uint16, marks []uint16, isV6 bool) []rule {
 		}
 		out = append(out,
 			rule{
-				table:   "raw",
-				isV6:    isV6,
+				table: "raw",
+				isV6:  isV6,
 				spec: []string{
 					"PREROUTING",
 					"-p", "tcp",

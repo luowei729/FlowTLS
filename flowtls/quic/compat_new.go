@@ -14,10 +14,10 @@ package quic
 import (
 	"time"
 
-	hycongestion "github.com/sagernet/sing-quic/hysteria/congestion"
-	"github.com/sagernet/quic-go/congestion"
 	quicgo "github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/congestion"
 	"github.com/sagernet/quic-go/monotime"
+	hycongestion "github.com/sagernet/sing-quic/hysteria/congestion"
 )
 
 // newBrutalSenderCompat 构造 Brutal 发送控制器（新版签名带 ByteCount 与 bool）。

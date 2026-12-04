@@ -552,10 +552,10 @@ func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint1
 		// 抄 IPv4 的写法会写出损坏的包。
 		src16 := srcIP.As16()
 		dst16 := dstIP.As16()
-		out[0] = 0x60 // 版本 6，无流量类别（TOS 等价位全 0，与普通站点流量一致）
+		out[0] = 0x60                                        // 版本 6，无流量类别（TOS 等价位全 0，与普通站点流量一致）
 		binary.BigEndian.PutUint16(out[4:6], uint16(tcpLen)) // payload length
-		out[6] = 6                                          // next header = TCP
-		out[7] = 64                                         // hop limit，与 IPv4 的 TTL 64 对齐
+		out[6] = 6                                           // next header = TCP
+		out[7] = 64                                          // hop limit，与 IPv4 的 TTL 64 对齐
 		copy(out[8:24], src16[:])
 		copy(out[24:40], dst16[:])
 

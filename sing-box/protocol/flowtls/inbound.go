@@ -594,8 +594,8 @@ func (h *Inbound) serveDatagrams(ctx context.Context, conn *quicgo.Conn) {
 			metadata.InboundType = h.Type()
 			metadata.Source = M.SocksaddrFromNet(conn.RemoteAddr())
 			metadata.Destination = target
-					// UDP 同样按凭据归集（理由见 handleStream 里的说明）。
-					metadata.User = h.server.CredentialOf(conn)
+			// UDP 同样按凭据归集（理由见 handleStream 里的说明）。
+			metadata.User = h.server.CredentialOf(conn)
 			h.logger.DebugContext(ctx, "inbound UDP to ", target, " session=", id)
 
 			sessCtx, sessConn := canceler.NewPacketConn(pc.ctx, pc, h.udpIdleTimeout)

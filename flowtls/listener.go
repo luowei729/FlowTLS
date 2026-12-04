@@ -209,9 +209,9 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	}
 
 	l := &Listener{
-		raw:   raw,
-		port:  cfg.Listen.Port(),
-		creds: creds,
+		raw:    raw,
+		port:   cfg.Listen.Port(),
+		creds:  creds,
 		logger: logger,
 		// 这两个必须从 opts 抄过来。漏掉时字段是 0，
 		// maintainLoop 里 `idleFor() > 0` 对任何刚收到包的会话都成立，

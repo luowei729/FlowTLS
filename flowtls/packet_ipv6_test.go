@@ -171,7 +171,7 @@ func TestParseIPv6Rejects(t *testing.T) {
 	})
 
 	cases := []struct {
-		name  string
+		name   string
 		mutate func([]byte)
 	}{
 		{"非 TCP next header", func(b []byte) { b[6] = 17 }},

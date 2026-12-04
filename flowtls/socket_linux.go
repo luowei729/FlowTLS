@@ -181,17 +181,17 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 	// 这不是微优化：`resolveNeighborMAC` 在查不到时会 triggerARP + 25×20ms
 	// 轮询，是**每次建连**的固定开销（DEVTIPS 108 量到 514ms）。
 	// IPPROTO_RAW 根本不需要 MAC，就不该付这笔钱。
-        //
-        // **IPv6 恒不走 AF_PACKET 发送**：v6 的下一跳 MAC 要靠邻居发现
-        // （NDP/ndisc_cache），而 /proc/net/arp 只有 v4 条目。
-        // IPv6 发送统一用 AF_INET6 + IPPROTO_RAW（内核自己走 NDP），
-        // 因此这里对 v6 直接短路，不读路由表也不查邻居。
-        isV6 := dst.Is6()
-        ifindex := 0
-        var nextHop [6]byte
-        // ifname 只用于 qdisc bypass 的驱动白名单判断与 TX_RING 的源 MAC。
-        var ifname string
-        if !isV6 && afPacketWanted(wantAFPacket) {
+	//
+	// **IPv6 恒不走 AF_PACKET 发送**：v6 的下一跳 MAC 要靠邻居发现
+	// （NDP/ndisc_cache），而 /proc/net/arp 只有 v4 条目。
+	// IPv6 发送统一用 AF_INET6 + IPPROTO_RAW（内核自己走 NDP），
+	// 因此这里对 v6 直接短路，不读路由表也不查邻居。
+	isV6 := dst.Is6()
+	ifindex := 0
+	var nextHop [6]byte
+	// ifname 只用于 qdisc bypass 的驱动白名单判断与 TX_RING 的源 MAC。
+	var ifname string
+	if !isV6 && afPacketWanted(wantAFPacket) {
 		if route, err := defaultRoute(); err == nil {
 			ifindex = route.ifindex
 			ifname = route.ifname
@@ -211,106 +211,106 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 	// 默认路由算出来的（网关 MAC + 物理网卡），把发往 127.0.0.1 或本机网卡
 	// 地址的包按这个下一跳送出去，包会跑到网关而不是 lo——本机联调直接断。
 	// 这条判断只在「本机既是客户端又是服务端」时生效，生产（跨境）不受影响。
-        //
-        // isV6 已经让 ifindex 保持 0，所以这里自然为 false（见上面的短路注释）。
-        afPacketUsable := !isV6 && ifindex > 0 && nextHop != ([6]byte{}) && !isLocalDst(dst)
-        if afPacketUsable {
-                fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM,
-                        int(htons(syscall.ETH_P_IP)))
-                if err == nil {
-                        sll := &syscall.SockaddrLinklayer{
-                                Protocol: htons(syscall.ETH_P_IP),
-                                Ifindex:  ifindex,
-                        }
-                        if err = syscall.Bind(fd, sll); err == nil {
-                                // 绕过 qdisc：少一次入队/出队和软中断唤醒。
-                                // **不是无条件开**：它在 e1000/QEMU 上会静默丢包（DEVTIPS 84），
-                                // 所以走驱动白名单（见 qdiscBypassEnabled 的注释）。
-                                if qdiscBypassEnabled(ifname) {
-                                        if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetQdiscBypass, 1); err == nil {
-                                                qdiscBypass = true
-                                        }
-                                }
-                                // 发送缓冲调大，减少突发时的 ENOBUFS
-                                _ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 8*1024*1024)
-                                sendFD = fd
-                                sendIsPacket = true
-                        } else {
-                                _ = syscall.Close(fd)
-                        }
-                }
-        }
+	//
+	// isV6 已经让 ifindex 保持 0，所以这里自然为 false（见上面的短路注释）。
+	afPacketUsable := !isV6 && ifindex > 0 && nextHop != ([6]byte{}) && !isLocalDst(dst)
+	if afPacketUsable {
+		fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM,
+			int(htons(syscall.ETH_P_IP)))
+		if err == nil {
+			sll := &syscall.SockaddrLinklayer{
+				Protocol: htons(syscall.ETH_P_IP),
+				Ifindex:  ifindex,
+			}
+			if err = syscall.Bind(fd, sll); err == nil {
+				// 绕过 qdisc：少一次入队/出队和软中断唤醒。
+				// **不是无条件开**：它在 e1000/QEMU 上会静默丢包（DEVTIPS 84），
+				// 所以走驱动白名单（见 qdiscBypassEnabled 的注释）。
+				if qdiscBypassEnabled(ifname) {
+					if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetQdiscBypass, 1); err == nil {
+						qdiscBypass = true
+					}
+				}
+				// 发送缓冲调大，减少突发时的 ENOBUFS
+				_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 8*1024*1024)
+				sendFD = fd
+				sendIsPacket = true
+			} else {
+				_ = syscall.Close(fd)
+			}
+		}
+	}
 
-        // ---- 回退：AF_INET(SOCK_RAW, IPPROTO_RAW) 或 AF_INET6(SOCK_RAW, IPV6_HDRINCL) ----
-        //
-        // IPv6 走这条路径是**必然**而不是回退（见上面 isV6 的短路理由）。
-        // 两条都靠内核补以太网头：它替我们做 ARP/NDP，源地址也由路由决定，
-        // 代价是每个包多走一遍 IP 层与 netfilter（吞吐低于 AF_PACKET）。
-        if sendFD < 0 {
-                if isV6 {
-                        fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_RAW)
-                        if err != nil {
-                                return nil, os.NewSyscallError("socket AF_INET6", err)
-                        }
-                        // IPV6_HDRINCL：告诉内核「IPv6 头我自己写」。
-                        //
-                        // syscall 包在部分架构上没有导出 IPV6_HDRINCL，
-                        // 按内核 uapi 的固定值 36 写（Linux 自 2.6.14 起未变）。
-                        if err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, ipv6HdrIncl, 1); err != nil {
-                                _ = syscall.Close(fd)
-                                return nil, os.NewSyscallError("setsockopt IPV6_HDRINCL", err)
-                        }
-                        _ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)
-                        sendFD = fd
-                } else {
-                        fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_RAW)
-                        if err != nil {
-                                return nil, os.NewSyscallError("socket", err)
-                        }
-                        // 开启 IP_HDRINCL，告诉内核「IP 头我自己写」
-                        if err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_HDRINCL, 1); err != nil {
-                                _ = syscall.Close(fd)
-                                return nil, os.NewSyscallError("setsockopt IP_HDRINCL", err)
-                        }
-                        _ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)
-                        // **不加 O_NONBLOCK**：与 Rust 一致。
-                        // 非阻塞 + EAGAIN 静默丢弃会让握手包随机丢失（实测握手 851ms，
-                        // 而链路 RTT 只有 73ms），因为伪 TCP 层没有任何重传。
-                        sendFD = fd
-                }
-        }
+	// ---- 回退：AF_INET(SOCK_RAW, IPPROTO_RAW) 或 AF_INET6(SOCK_RAW, IPV6_HDRINCL) ----
+	//
+	// IPv6 走这条路径是**必然**而不是回退（见上面 isV6 的短路理由）。
+	// 两条都靠内核补以太网头：它替我们做 ARP/NDP，源地址也由路由决定，
+	// 代价是每个包多走一遍 IP 层与 netfilter（吞吐低于 AF_PACKET）。
+	if sendFD < 0 {
+		if isV6 {
+			fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_RAW)
+			if err != nil {
+				return nil, os.NewSyscallError("socket AF_INET6", err)
+			}
+			// IPV6_HDRINCL：告诉内核「IPv6 头我自己写」。
+			//
+			// syscall 包在部分架构上没有导出 IPV6_HDRINCL，
+			// 按内核 uapi 的固定值 36 写（Linux 自 2.6.14 起未变）。
+			if err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, ipv6HdrIncl, 1); err != nil {
+				_ = syscall.Close(fd)
+				return nil, os.NewSyscallError("setsockopt IPV6_HDRINCL", err)
+			}
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)
+			sendFD = fd
+		} else {
+			fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_RAW)
+			if err != nil {
+				return nil, os.NewSyscallError("socket", err)
+			}
+			// 开启 IP_HDRINCL，告诉内核「IP 头我自己写」
+			if err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_HDRINCL, 1); err != nil {
+				_ = syscall.Close(fd)
+				return nil, os.NewSyscallError("setsockopt IP_HDRINCL", err)
+			}
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)
+			// **不加 O_NONBLOCK**：与 Rust 一致。
+			// 非阻塞 + EAGAIN 静默丢弃会让握手包随机丢失（实测握手 851ms，
+			// 而链路 RTT 只有 73ms），因为伪 TCP 层没有任何重传。
+			sendFD = fd
+		}
+	}
 
-        // ---- 接收 fd：AF_PACKET / SOCK_RAW / ETH_P_IP(6) ----
-        //
-        // 地址族必须与发送侧一致：绑 ETH_P_IP 的 socket 收不到 IPv6 帧，
-        // 现象是「客户端 SYN-ACK 收不到、服务端首包收不到」而两边日志全静。
-        proto := uint16(syscall.ETH_P_IP)
-        if isV6 {
-                proto = syscall.ETH_P_IPV6
-        }
-        recvFD, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW,
-                int(htons(proto)))
-        if err != nil {
-                _ = syscall.Close(sendFD)
-                return nil, os.NewSyscallError("socket AF_PACKET", err)
-        }
-        // 不绑定特定网卡：服务端可能收多个网卡/回环，绑定 ifindex 会漏包。
-        // 端口过滤交给上层逻辑，性能损失可忽略。
-        // 接收缓冲调大，减少高速流量下的丢包。
-        _ = syscall.SetsockoptInt(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 8*1024*1024)
+	// ---- 接收 fd：AF_PACKET / SOCK_RAW / ETH_P_IP(6) ----
+	//
+	// 地址族必须与发送侧一致：绑 ETH_P_IP 的 socket 收不到 IPv6 帧，
+	// 现象是「客户端 SYN-ACK 收不到、服务端首包收不到」而两边日志全静。
+	proto := uint16(syscall.ETH_P_IP)
+	if isV6 {
+		proto = syscall.ETH_P_IPV6
+	}
+	recvFD, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW,
+		int(htons(proto)))
+	if err != nil {
+		_ = syscall.Close(sendFD)
+		return nil, os.NewSyscallError("socket AF_PACKET", err)
+	}
+	// 不绑定特定网卡：服务端可能收多个网卡/回环，绑定 ifindex 会漏包。
+	// 端口过滤交给上层逻辑，性能损失可忽略。
+	// 接收缓冲调大，减少高速流量下的丢包。
+	_ = syscall.SetsockoptInt(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 8*1024*1024)
 
-        return &rawSocket{
-                sendFD:       sendFD,
-                sendIsPacket: sendIsPacket,
-                isV6:         isV6,
-                ifindex:      ifindex,
-                nextHopMAC:   nextHop,
-                recvFD:       recvFD,
-                localIP:      localIP,
-                // logger 已在函数开头归一，这里直接复用。
-                logger:      logger,
-                qdiscBypass: qdiscBypass,
-        }, nil
+	return &rawSocket{
+		sendFD:       sendFD,
+		sendIsPacket: sendIsPacket,
+		isV6:         isV6,
+		ifindex:      ifindex,
+		nextHopMAC:   nextHop,
+		recvFD:       recvFD,
+		localIP:      localIP,
+		// logger 已在函数开头归一，这里直接复用。
+		logger:      logger,
+		qdiscBypass: qdiscBypass,
+	}, nil
 }
 
 // ipv6HdrIncl 是 IPV6_HDRINCL 的选项号。
