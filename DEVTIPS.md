@@ -6,6 +6,143 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 183. 面板改一次带宽，flowtls 节点就从机器上彻底消失（2026-12-10 北京时间）
+
+### 症状
+
+在 v2board 把 sg1 的带宽从 200 改成 150，全站断线 14 分钟。
+V2bX 日志只有一行，之后**彻底安静**：
+
+```
+INFO  Node changed, reload
+INFO  flowtls: 连接结束 elapsed=74h3m54s peer=112.0.132.18:3855   ← 老连接被关
+（之后没有「Add node failed」，也没有「flowtls 节点已启动」）
+```
+
+- `44441` 不再监听，客户端全部连不上；
+- 容器 `Up`，进程状态 `S`，11 个线程，`/proc/1/status` 一切正常；
+- 连每 60 秒一次的 `Total 1 online users` 也停了 —— 说明**主循环协程也被卡住**。
+
+最迷惑的地方：没有任何 error、没有 panic、没有 OOM。
+
+### 根因：`close()` 里的 `wg.Wait()` 永久阻塞
+
+重载是「先删旧再建新」（`node/task.go`）：
+
+```
+Node changed, reload → DelNode → node.close() → n.wg.Wait()
+                     → 永不返回 → 走不到 AddNode → 节点消失
+```
+
+阻塞点在 `pipeStream` 的**下行**协程：
+
+```go
+go func() { io.Copy(stream, dst) ... }()   // 阻塞在 dst.Read()
+```
+
+节点关闭时只做了两件事：关 QUIC 流、关监听。于是：
+
+1. 「上行」`io.Copy(dst, stream)` 因流关闭而返回，
+   但它随后调的是 `dst.CloseWrite()` —— **只关写方向**；
+2. 「下行」`io.Copy(stream, dst)` 阻塞在 `dst.Read()`，
+   而 `CloseWrite` 不影响读。
+
+目标是 Google / Cloudflare 的 `:443`（keep-alive 长连接）时，
+它既不再发数据、也不会自己关，这次读就永远不返回。
+`handleStream` 不返回 → `n.wg.Wait()` 不返回 → 整个链条卡死。
+
+### 为什么「以前没有」
+
+这个 bug 从 `core/flowtls` 第一天（`25cec17`，2026-12-04 12:10）就在。
+触发条件是**面板改节点配置**——改带宽、改 SNI、改端口都会。
+
+之前没暴露，是因为那几天没人在面板上动过这个节点：
+配置只在容器重启时才生效（重启会重建整个进程，`wg` 是新的）。
+
+### 修法（两道防线）
+
+**1. 把目标连接的生命周期挂到节点 ctx 上**（治本）
+
+```go
+func watchDstOnNodeClose(ctx context.Context, dst io.Closer) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = dst.Close()      // 打断 dst.Read()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
+}
+```
+
+节点关闭 → `ctx.Done()` → `dst.Close()` → `dst.Read()` 立刻返回。
+
+**2. `close()` 的等待加上限**（兜底）
+
+```go
+select {
+case <-done:
+case <-time.After(nodeCloseTimeout):   // 10s
+	log.Warn("节点关闭超时，仍有协程未退出；继续重建节点以免节点消失")
+}
+```
+
+将来若再出现新的阻塞点，最坏结果是泄漏几个协程，
+而不是「节点永久消失 + 全站断线」。
+
+### 为了让这条路径能被测试，流参数抽成了接口
+
+`pipeStream` 原来收 `*quicgo.Stream`（具体类型，单测无法构造），
+这条关键路径**永远测不到**。抽成最小接口后可以构造假流：
+
+```go
+type flowStream interface {
+	io.Reader
+	io.Writer
+	Close() error
+	CancelRead(quicgo.StreamErrorCode)
+}
+```
+
+`core/flowtls/node_test.go` 三条用例（`-race` 通过）：
+
+| 用例 | 钉住什么 |
+|---|---|
+| `TestProxyStreamUnblocksOnNodeClose` | 直接调真实实现，**删掉 watcher 就失败** |
+| `TestCloseReturnsEvenIfGoroutineStuck` | 卡死协程下 `close()` 必须按时返回 |
+| `TestCloseReturnsImmediatelyWhenClean` | 正常关闭不被上限拖慢（<1s） |
+
+已实测：临时移除两处修复后，前两条用例立刻失败；恢复后通过。
+
+### 真机验证
+
+用修复后的二进制，在面板连改两次带宽（150 → 140 → 150）：
+
+```
+16:05:35  Node changed, reload
+16:05:35  flowtls 节点已启动 down_mbps=140 up_mbps=140   ← 同一秒重建成功
+16:06:33  QUIC 路径统计 ... win_cap=17500000              ← 140Mbps 生效，连接恢复
+16:07:35  Node changed, reload
+16:07:35  flowtls 节点已启动 down_mbps=150 up_mbps=150
+16:09:39  QUIC 路径统计 ... win_cap=18750000              ← 150Mbps 生效
+```
+
+修复前同样的操作会让节点消失且永不恢复。
+
+### 教训
+
+**`wg.Wait()` 前面必须问一句「所有被等待的协程都保证能退出吗」。**
+只要有一个协程阻塞在没有超时的 `Read` 上，整个关闭流程就是不可终止的。
+而「关闭流程不可终止」在 V2bX 里等于「节点被删除且不再重建」——
+比 panic 更隐蔽：panic 至少还有堆栈。
+
+排查提示：**看到「节点消失但进程正常、日志无 error」，
+先怀疑某个 `Wait()` 卡住，而不是配置写错或端口冲突。**
+判据是「日志是否彻底停止」——本例里连 60 秒一次的
+`Total N online users` 都停了，说明不是单个节点的问题，是整个主循环卡住。
+
 ## 182. `OnCongestionEventEx` 的 eventTime 类型写错，`lost=` 会永远为 0 且毫无提示（2026-12-04 北京时间）
 
 ### 症状
