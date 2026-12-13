@@ -106,11 +106,11 @@ func (c *Client) ListenPacket(ctx context.Context, target string, port uint16) (
 		client:       c,
 		defaultFrame: frame,
 		// 域名目标同样保留非 nil 的 net.Addr，避免 ReadFrom 返回 nil 源地址。
-		defaultFrom:  addrForLog(target, port),
-		sessions:     make(map[string]*udpSession),
-		rx:           make(chan udpPacket, udpRxQueueDepth),
-		ctx:          parentCtx,
-		cancel:       parentCancel,
+		defaultFrom: addrForLog(target, port),
+		sessions:    make(map[string]*udpSession),
+		rx:          make(chan udpPacket, udpRxQueueDepth),
+		ctx:         parentCtx,
+		cancel:      parentCancel,
 		// 必须调用 pipe.MakeDeadline() 初始化内部 cancel 通道：
 		// 零值 Deadline 的 cancel 为 nil，SetReadDeadline 触发超时时会 close(nil) panic。
 		readDeadline: pipe.MakeDeadline(),
