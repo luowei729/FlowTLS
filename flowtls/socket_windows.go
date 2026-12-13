@@ -61,11 +61,14 @@ type rawSocket struct {
 
 	// rx 是收包队列（由内部读取协程填充）。
 	rx chan wdivPacket
-	// txBuf 是 SendBatch 的拼接缓冲（驱动要求包首尾相接）。
-	//
-	// 单协程使用：`txLoop` 是唯一的发送者，所以不需要加锁。
+	// sendMu 串行化所有 WinDivert 发送与回注（Send / SendBatch / Reinject）：
+	// 服务端多条会话各有独立的 txLoop 协程，且 Listener.recvLoop 还会并发发
+	// SYN-ACK/ServerHello 及回注伪装站流量；共享的 txBuf / sendAddrs / sendOv /
+	// sendEvent 不能无锁并发使用，否则会造成报文损坏或重叠 I/O 串状态。
+	sendMu sync.Mutex
+	// txBuf 是 SendBatch 的拼接缓冲（驱动要求包首尾相接），受 sendMu 保护。
 	txBuf []byte
-	// txLens 与 txBuf 配套（仅供诊断，不参与发送）。
+	// txLens 与 txBuf 配套（仅供诊断，不参与发送），受 sendMu 保护。
 	txLens []int
 
 	// pool 复用收包缓冲：每包一次分配在高速率下会被 GC 拖垮。
@@ -322,9 +325,19 @@ func (s *rawSocket) Send(pkt []byte, dst netip.Addr) error {
 	if s.closed.Load() {
 		return errSocketClosed
 	}
-	if !dst.Is4() {
+	if !dst.Unmap().Is4() {
 		return ErrPlatformUnsupported
 	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.closed.Load() {
+		return errSocketClosed
+	}
+	return s.sendLocked(pkt)
+}
+
+// sendLocked 持有 sendMu 发送单个出向包。
+func (s *rawSocket) sendLocked(pkt []byte) error {
 	addr := wdivAddr{}
 	addr.Bits = wdivBitSet(addr.Bits, wdivBitOutbound, true)
 	// 校验和位保持 0。WinDivert 2.2 的发送路径里，
@@ -349,15 +362,20 @@ func (s *rawSocket) SendBatch(pkts [][]byte, dst netip.Addr) (int, error) {
 	if s.closed.Load() {
 		return 0, errSocketClosed
 	}
-	if !dst.Is4() {
+	if !dst.Unmap().Is4() {
 		return 0, ErrPlatformUnsupported
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.closed.Load() {
+		return 0, errSocketClosed
 	}
 	buf, lens, ok := wdivPackBatch(s.txBuf, pkts)
 	if !ok {
 		// 缓冲不足（单批超大）：退化为逐包，正确性优先。
 		sent := 0
 		for _, p := range pkts {
-			if err := s.Send(p, dst); err != nil {
+			if err := s.sendLocked(p); err != nil {
 				if sent > 0 {
 					return sent, nil
 				}
@@ -402,6 +420,11 @@ func (s *rawSocket) Reinject(pkt []byte, h frameHandle) error {
 	addr.Bits = wdivBitSet(addr.Bits, wdivBitOutbound, false)
 	// Recv 给上层的是补了以太网头的帧（见 copyAsFrame），驱动注入要裸 IP 包。
 	ip := stripFramePrefix(pkt)
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.closed.Load() {
+		return errSocketClosed
+	}
 	// 校验和沿用驱动给出的判定（原包未修改，直接放行）。
 	if _, err := s.handle.Send(ip, &addr); err != nil {
 		return err

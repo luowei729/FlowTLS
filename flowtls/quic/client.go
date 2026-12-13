@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	mrand "math/rand/v2"
 	"net"
 	"net/netip"
@@ -289,6 +290,9 @@ type StreamConn struct {
 	// local / remote 只用于日志与 metadata，不参与任何寻址逻辑
 	local, remote net.Addr
 	closeOnce     sync.Once
+	// writeClosed 标记写方向是否已被 Close/CloseWrite 关闭，
+	// 防止 unblockStuckWrite 唤醒正在循环的 Write 后再次重试。
+	writeClosed atomic.Bool
 }
 
 var (
@@ -320,19 +324,34 @@ func (c *StreamConn) Read(p []byte) (int, error) { return c.stream.Read(p) }
 // n > 0 仍当成功返回。把有进展的超时当错误会掐断正常下载
 // （2026-11-17 23:45：每条都正好死在第 8 秒）。
 func (c *StreamConn) Write(p []byte) (int, error) {
-	_ = c.stream.SetWriteDeadline(time.Now().Add(openStreamTimeout))
-	n, err := c.stream.Write(p)
-	_ = c.stream.SetWriteDeadline(time.Time{})
-	if err == nil || n > 0 {
-		return n, nil
+	// 循环写满整段 p：遵循 Go io.Writer 契约（返回 err == nil 时必须写完 len(p)）。
+	// sing-box 的 ExtendedWriterWrapper.WriteBuffer 忽略返回值 n 且立刻 Release buffer，
+	// 若单次部分写超时直接返回 (n, nil)，剩余 p[n:] 会被静默丢弃导致 TCP 字节流损坏。
+	written := 0
+	for written < len(p) {
+		_ = c.stream.SetWriteDeadline(time.Now().Add(openStreamTimeout))
+		n, err := c.stream.Write(p[written:])
+		_ = c.stream.SetWriteDeadline(time.Time{})
+		written += n
+		if err == nil {
+			if n == 0 {
+				return written, io.ErrShortWrite
+			}
+			continue
+		}
+		// 只要本次写有进展且仅是窗口等待超时（未主动关闭），重置超时继续写剩余字节。
+		if n > 0 && errors.Is(err, os.ErrDeadlineExceeded) && !c.writeClosed.Load() {
+			continue
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			// 放弃写方向。读方向不动：这条流可能还有没读完的响应，
+			// 交给 relay 的另一个协程读完再收尾。
+			c.stream.CancelWrite(0)
+			return written, fmt.Errorf("flowtls: 写方向连续 %v 零进展，放弃该流: %w", openStreamTimeout, err)
+		}
+		return written, err
 	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		// 放弃写方向。读方向不动：这条流可能还有没读完的响应，
-		// 交给 relay 的另一个协程读完再收尾。
-		c.stream.CancelWrite(0)
-		return 0, fmt.Errorf("flowtls: 写方向连续 %v 零进展，放弃该流: %w", openStreamTimeout, err)
-	}
-	return 0, err
+	return written, nil
 }
 
 // unblockStuckWrite 唤醒卡在流控窗口上的 Write。
@@ -366,6 +385,7 @@ func (c *StreamConn) unblockStuckWrite() {
 // 没有 CloseWrite 时走 Close()：上传一结束整条流就被关掉，
 // 下载方向还没读完的数据没人收，连接停在半关闭状态。
 func (c *StreamConn) CloseWrite() error {
+	c.writeClosed.Store(true)
 	err := c.stream.Close()
 	// 必须在 Close 之后：被唤醒的 Write 看到 finishedWriting 才会返回，
 	// 而不是继续阻塞。
@@ -387,6 +407,7 @@ func (c *StreamConn) CloseRead() error {
 func (c *StreamConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		c.writeClosed.Store(true)
 		c.stream.CancelRead(0)
 		err = c.stream.Close()
 		c.unblockStuckWrite()
@@ -425,19 +446,30 @@ type stalledLocalConn struct {
 }
 
 func (c *stalledLocalConn) Write(p []byte) (int, error) {
-	// 每次写入重新计时。上一次写出去了多少，不累加到这一次上，
-	// 所以慢但一直在收的连接不会被关。
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(localWriteStallTimeout))
-	n, err := c.Conn.Write(p)
-	_ = c.Conn.SetWriteDeadline(time.Time{})
-	if err == nil || n > 0 {
-		return n, nil
+	// 循环写满整段 p：每次写入有进展就重置超时继续写剩余字节，
+	// 绝不返回 (n < len(p), nil) 导致 sing-box WriteBuffer 丢弃尾字节。
+	written := 0
+	for written < len(p) {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(localWriteStallTimeout))
+		n, err := c.Conn.Write(p[written:])
+		_ = c.Conn.SetWriteDeadline(time.Time{})
+		written += n
+		if err == nil {
+			if n == 0 {
+				return written, io.ErrShortWrite
+			}
+			continue
+		}
+		if n > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			_ = c.stream.Close()
+			return written, fmt.Errorf("flowtls: 写本地连接连续 %v 零进展，放弃该流: %w", localWriteStallTimeout, err)
+		}
+		return written, err
 	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		_ = c.stream.Close()
-		return 0, fmt.Errorf("flowtls: 写本地连接连续 %v 零进展，放弃该流: %w", localWriteStallTimeout, err)
-	}
-	return 0, err
+	return written, nil
 }
 
 // CloseWrite 转给内层。

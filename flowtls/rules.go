@@ -117,62 +117,68 @@ func iptablesISNExpr(mark uint16, isV6 bool) string {
 
 // serverRules 构造服务端 iptables 回落规则。
 //
-// 每个标记两条：
-//
-//	raw PREROUTING -p tcp --dport <port> --syn -m u32 --u32 <ISN 低16位> \
-//	               -m recent --name flowtls_<port> --set -j DROP
-//	raw PREROUTING -p tcp --dport <port> -m recent --name flowtls_<port> \
-//	               --rcheck -j DROP
-//
-// 第一条负责「认出我们的 SYN 并记住来源」，第二条负责「同来源的后续包
-// 一并丢弃」。recent 列表只按 **源 IP** 索引（模块不支持端口），
-// 所以粒度比 nft 的动态集合粗 —— 同一台客户端访问该端口的其它流量也会
-// 被短时丢弃。这是回落路径的已知代价，nft 可用时不会走到这里。
-//
-// marks 是一组值：服务端在内核层写规则时还不知道对端是哪个用户
-// （解密发生在之后），所以每个用户的派生标记都要各自写一条。
+// 结构：
+//   - 每个非零标记 1 条：`raw PREROUTING ... --syn -m u32 ... --set -j DROP`
+//     负责认出我们的 SYN 并把来源记入 recent 列表；
+//   - 公共 1 条：`raw PREROUTING ... -m recent --rcheck -j DROP`
+//     负责把同来源后续数据包一并丢弃（不在循环里按标记重复追加）；
+//   - 公共 1 条：`raw OUTPUT -p tcp --sport <port> -j NOTRACK`
+//     避免服务端发出的伪包被老防火墙的 ct state invalid 规则丢弃（EPERM）。
 func serverRules(port uint16, marks []uint16, isV6 bool) []rule {
 	portStr := strconv.Itoa(int(port))
 	list := recentListName(port, isV6)
-	out := make([]rule, 0, 2*len(marks))
+	out := make([]rule, 0, len(marks)+2)
 	for _, m := range marks {
 		if m == 0 {
 			// 防御：标记为 0 时 u32 表达式会匹配大量无关流量，等于无差别丢包。
 			// Validate 已挡住，这里再兜一层。
 			continue
 		}
-		out = append(out,
-			rule{
-				table: "raw",
-				isV6:  isV6,
-				spec: []string{
-					"PREROUTING",
-					"-p", "tcp",
-					"--dport", portStr,
-					"--syn",
-					"-m", "u32",
-					"--u32", iptablesISNExpr(m, isV6),
-					"-m", "recent",
-					"--name", list,
-					"--set",
-					"-j", "DROP",
-				},
+		out = append(out, rule{
+			table: "raw",
+			isV6:  isV6,
+			spec: []string{
+				"PREROUTING",
+				"-p", "tcp",
+				"--dport", portStr,
+				"--syn",
+				"-m", "u32",
+				"--u32", iptablesISNExpr(m, isV6),
+				"-m", "recent",
+				"--name", list,
+				"--set",
+				"-j", "DROP",
 			},
-			rule{
-				table: "raw",
-				isV6:  isV6,
-				spec: []string{
-					"PREROUTING",
-					"-p", "tcp",
-					"--dport", portStr,
-					"-m", "recent",
-					"--name", list,
-					"--rcheck",
-					"-j", "DROP",
-				},
-			},
-		)
+		})
 	}
+	if len(out) == 0 {
+		return out
+	}
+	out = append(out,
+		rule{
+			table: "raw",
+			isV6:  isV6,
+			spec: []string{
+				"PREROUTING",
+				"-p", "tcp",
+				"--dport", portStr,
+				"-m", "recent",
+				"--name", list,
+				"--rcheck",
+				"-j", "DROP",
+			},
+		},
+		rule{
+			table: "raw",
+			isV6:  isV6,
+			spec: []string{
+				"OUTPUT",
+				"-p", "tcp",
+				"--sport", portStr,
+				"-j", "NOTRACK",
+			},
+		},
+	)
 	return out
 }
 
@@ -220,6 +226,13 @@ func clientRules(server netip.AddrPort, magic uint16) []rule {
 			isV6:  isV6,
 			spec: append(append([]string{"OUTPUT"}, dst...),
 				"--tcp-flags", "RST", "RST", "-j", "DROP"),
+		},
+		// 伪包不进 conntrack，防止老防火墙（fw3 等）按 ct state invalid 丢弃报 EPERM。
+		{
+			table: "raw",
+			isV6:  isV6,
+			spec: append(append([]string{"OUTPUT"}, dst...),
+				"-j", "NOTRACK"),
 		},
 		// 挡内核处理回程包。
 		{
@@ -479,13 +492,15 @@ func nftServerScript(port uint16, marks []uint16) string {
 		// 只在 SYN 上 update 是不够的 —— QUIC 长连接不会再有 SYN，条目必然在
 		// 「建连 + 10 分钟」过期，然后伪包落到内核 TCP 栈、内核开始逐包回 RST，
 		// 表现为隧道每 10 分钟断一次、重连后恢复正常（DEVTIPS 第 205 条）。
+		// **绝不能 flush set**：运行期 AddPasswords/RemovePasswords（面板增删用户）
+		// 与双栈同端口启动第二个 inbound 都会重跑 EnsureServer。一旦 flush set，
+		// 当前所有在线客户端的四元组瞬间失去 DROP 保护，内核逐包回 RST，导致全服
+		// 在线用户同时断线。条目自带 10 分钟无流量超时，死会话会自动回收。
 		"add set inet " + notrackTable + " " + set +
 			" { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
-		"flush set inet " + notrackTable + " " + set,
 		// IPv6 集合同端口共存，类型必须是 ipv6_addr。
 		"add set inet " + notrackTable + " " + set6 +
 			" { type ipv6_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
-		"flush set inet " + notrackTable + " " + set6,
 
 		"add chain inet " + notrackTable + " " + outChain +
 			" { type filter hook output priority raw; policy accept; }",
@@ -599,11 +614,20 @@ func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 			" { type filter hook output priority raw; policy accept; }",
 		"flush chain inet " + notrackTable + " " + outChain,
 	}
-	// 记账规则只在我们自己的 SYN 上命中（ISN 带标记）。
+	// 记账规则单独挂在按 (server, magic) 命名的出向链上：
+	// 同机若配置了多条不同密码的 outbound 连同一台服务端，共用 outChain 会在
+	// flush chain 时把其他密码的 SYN 记账规则清掉；按 magic 拆链后彼此互不覆盖，
+	// 而与密码无关的 rst drop / notrack / input drop 仍共享 outChain / inChain / set。
 	if magic != 0 {
-		lines = append(lines, "add rule inet "+notrackTable+" "+outChain+dst+
-			" tcp flags syn"+nftISNMatch(magic)+
-			" update @"+set+" { "+addrKey+" . tcp sport }")
+		synChain := "csyn_" + strings.TrimPrefix(outChain, "cout_") + "_" + strconv.FormatUint(uint64(magic), 16)
+		lines = append(lines,
+			"add chain inet "+notrackTable+" "+synChain+
+				" { type filter hook output priority raw; policy accept; }",
+			"flush chain inet "+notrackTable+" "+synChain,
+			"add rule inet "+notrackTable+" "+synChain+dst+
+				" tcp flags syn"+nftISNMatch(magic)+
+				" update @"+set+" { "+addrKey+" . tcp sport }",
+		)
 	}
 	lines = append(lines,
 		"add rule inet "+notrackTable+" "+outChain+dst+
@@ -637,6 +661,25 @@ func ClientNftRules(server netip.AddrPort, sourcePort, magic uint16) []string {
 		return nil
 	}
 	return nftRuleLines(nftClientScript(server, sourcePort, magic))
+}
+
+// nftClientAddElementScript 生成把单个 (serverIP . sourcePort) 预插入动态集合的 nft 脚本。
+//
+// 用于 HandshakeNone 模式：客户端跳过三次握手不发 SYN，出向 SYN 记账规则
+// 不会触发，提前把本条流的集合键写进去，入向回程包才能被 input 链 DROP。
+func nftClientAddElementScript(server netip.AddrPort, sourcePort uint16) string {
+	_, _, set := clientChains(server)
+	addr := server.Addr().Unmap()
+	return fmt.Sprintf("add element inet %s %s { %s . %d }\n",
+		notrackTable, set, addr.String(), sourcePort)
+}
+
+// registerClientFlow 在 HandshakeNone 模式下把本条流的源端口预写入客户端 nft 动态集合。
+func registerClientFlow(server netip.AddrPort, sourcePort uint16) bool {
+	if !rulesBackendEnabled || sourcePort == 0 {
+		return false
+	}
+	return runNftScript(nftClientAddElementScript(server, sourcePort))
 }
 
 // ensureNftClient 写入客户端 nft 规则，返回是否真的成功。

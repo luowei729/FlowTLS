@@ -70,9 +70,12 @@ type Outbound struct {
 	logger log.ContextLogger
 	opts   option.FlowTLSOutboundOptions
 
-	// mu 保护 client 的懒加载与断线重建。
-	mu     sync.Mutex
-	client *ftquic.Client
+	// mu 保护 client 的懒加载、断线重建、关闭状态与在途拨号取消。
+	mu         sync.Mutex
+	client     *ftquic.Client
+	closed     bool
+	gen        uint64
+	dialCancel context.CancelFunc
 	// dialing 在建连期间非 nil：并发请求等待同一次握手，
 	// 而不是各自触发一遍（Rust 侧由单线程事件循环天然串行化）。
 	dialing chan struct{}
@@ -208,12 +211,18 @@ func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	return nil
 }
 
-// Close 释放通道。
+// Close 释放通道，并取消任何正在进行的拨号。
 func (o *Outbound) Close() error {
 	o.mu.Lock()
+	o.closed = true
+	o.gen++
 	c := o.client
 	o.client = nil
+	cancel := o.dialCancel
 	o.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if c != nil {
 		return c.Close()
 	}
@@ -231,7 +240,7 @@ func (o *Outbound) Close() error {
 // 域名解析优先取地址族的 **A/AAAA 都查**（LookupNetIP "ip"）：
 // 只查 ip4 会让「只有 AAAA 记录」的服务端域名完全不可用，
 // 而用户看到的只是「解析失败」。
-func (o *Outbound) resolveServer() (netip.AddrPort, error) {
+func (o *Outbound) resolveServer(ctx context.Context) (netip.AddrPort, error) {
 	if a, err := netip.ParseAddr(o.opts.Server); err == nil {
 		a = a.Unmap()
 		if !a.Is4() && !a.Is6() {
@@ -240,7 +249,7 @@ func (o *Outbound) resolveServer() (netip.AddrPort, error) {
 		return netip.AddrPortFrom(a, o.opts.ServerPort), nil
 	}
 	// 域名必须在这里解析成真实 IP：伪 TCP 层需要具体地址才能构造报文头。
-	addrs, err := net.DefaultResolver.LookupNetIP(o.ctx, "ip", o.opts.Server)
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", o.opts.Server)
 	if err != nil {
 		return netip.AddrPort{}, E.Cause(err, "解析服务端域名 ", o.opts.Server)
 	}
@@ -252,8 +261,8 @@ func (o *Outbound) resolveServer() (netip.AddrPort, error) {
 }
 
 // connect 建立一条新通道。调用方必须保证同一时刻只有一处在建连。
-func (o *Outbound) connect() (*ftquic.Client, error) {
-	server, err := o.resolveServer()
+func (o *Outbound) connect(ctx context.Context) (*ftquic.Client, error) {
+	server, err := o.resolveServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +284,7 @@ func (o *Outbound) connect() (*ftquic.Client, error) {
 			" loss_pct=", s.LossPct, " win_cap=", s.WinCap)
 	}
 
-	c, err := ftquic.NewClient(o.ctx, ftquic.ClientOptions{
+	c, err := ftquic.NewClient(ctx, ftquic.ClientOptions{
 		FlowTLS: ft.ClientConfig{
 			Server:     server,
 			Password:   o.opts.Password,
@@ -312,6 +321,10 @@ func (o *Outbound) connect() (*ftquic.Client, error) {
 func (o *Outbound) channel(ctx context.Context) (*ftquic.Client, error) {
 	for {
 		o.mu.Lock()
+		if o.closed {
+			o.mu.Unlock()
+			return nil, net.ErrClosed
+		}
 		c := o.client
 		if c != nil {
 			o.mu.Unlock()
@@ -336,19 +349,42 @@ func (o *Outbound) channel(ctx context.Context) (*ftquic.Client, error) {
 			}
 		}
 		done := make(chan struct{})
+		dialCtx, dialCancel := context.WithCancel(o.ctx)
+		startGen := o.gen
 		o.dialing = done
+		o.dialCancel = dialCancel
 		o.mu.Unlock()
 
-		newClient, err := o.connect()
+		newClient, err := o.connect(dialCtx)
+		dialCancel()
 
+		var stale *ftquic.Client
 		o.mu.Lock()
 		o.dialing = nil
+		o.dialCancel = nil
 		if err == nil {
-			o.client = newClient
+			// 若在途拨号期间触发了 Close 或 InterfaceUpdated（gen 已变化），
+			// 不能把旧网卡/关闭后才连上的通道挂回 o.client，必须立刻关掉释放 fd。
+			if o.closed || o.gen != startGen {
+				stale = newClient
+				if o.closed {
+					err = net.ErrClosed
+				}
+			} else {
+				o.client = newClient
+			}
 		}
 		o.mu.Unlock()
 		close(done)
 
+		if stale != nil {
+			_ = stale.Close()
+			if err != nil {
+				return nil, err
+			}
+			// 期间发生了网卡切换，重新基于新接口建连。
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -431,9 +467,14 @@ func (o *Outbound) MultiplexEnabled() bool { return true }
 func (o *Outbound) InterfaceUpdated(ctx context.Context) {
 	_ = ctx
 	o.mu.Lock()
+	o.gen++
 	c := o.client
 	o.client = nil
+	cancel := o.dialCancel
 	o.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if c != nil {
 		o.logger.Info("网络接口变化，重置 flowtls 通道")
 		_ = c.Close()

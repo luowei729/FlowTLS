@@ -7,7 +7,29 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
+
+// TestLinuxMmsgStructMatchesSyscallABI 钉住手写 mmsgHdr / msgHdr / iovec 与当前架构
+// 内核 ABI 的大小一致。
+//
+// 曾因 32 位架构（linux/arm、linux/386）共用 64 位布局（带对齐填充与 uint64），
+// 导致 sendmmsg/recvmmsg 直接失效。通过与 Go 标准库按架构生成的 syscall.Msghdr /
+// syscall.Iovec 比对，任何架构下布局偏离都会在单测期暴露。
+func TestLinuxMmsgStructMatchesSyscallABI(t *testing.T) {
+	if got, want := unsafe.Sizeof(msgHdr{}), unsafe.Sizeof(syscall.Msghdr{}); got != want {
+		t.Fatalf("msgHdr 大小 %d != syscall.Msghdr %d", got, want)
+	}
+	if got, want := unsafe.Sizeof(iovec{}), unsafe.Sizeof(syscall.Iovec{}); got != want {
+		t.Fatalf("iovec 大小 %d != syscall.Iovec %d", got, want)
+	}
+	// struct mmsghdr = struct msghdr + unsigned int msg_len (+ 对齐到指针大小)
+	ptrSize := unsafe.Sizeof(uintptr(0))
+	wantMmsg := unsafe.Sizeof(msgHdr{}) + ptrSize
+	if got := unsafe.Sizeof(mmsgHdr{}); got != wantMmsg {
+		t.Fatalf("mmsgHdr 大小 %d != 预期 %d", got, wantMmsg)
+	}
+}
 
 // TestSendmmsgAcceptsKernelLayout 直接校验 sendmmsg 的返回值。
 //

@@ -59,6 +59,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -79,6 +80,10 @@ const packetQdiscBypass = 20
 // 不可用时回退 IPPROTO_RAW。两条路径的取舍与服务端/客户端的默认值
 // 见文件头「发送路径」那一节。
 type rawSocket struct {
+	// sendMu / recvMu 分别保护 sendFD / recvFD 的关闭与并发访问：
+	// 收发互不阻塞；Close() 拿写锁安全关 fd 并置 -1，避免并发读 fd 的
+	// Data Race 以及 fd 关闭被复用后误读/误发到其它 socket。
+	sendMu sync.RWMutex
 	sendFD int
 	// sendIsPacket 表示 sendFD 是否为 AF_PACKET 模式
 	// （决定 sendto 用 sockaddr_ll 还是 sockaddr_in）
@@ -102,6 +107,7 @@ type rawSocket struct {
 	// AF_PACKET/SOCK_DGRAM 只让内核帮我们加以太网头，**但内核不会替我们做 ARP**：
 	// 不给目的 MAC 就会发成全零地址，包在网关直接被丢。
 	nextHopMAC [6]byte
+	recvMu     sync.RWMutex
 	recvFD     int
 	// localIP 是本机出口 IP，构造 IP 头时作为源地址
 	localIP netip.Addr
@@ -280,6 +286,11 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 		}
 	}
 
+	// 发送 fd 配 2 秒 SO_SNDTIMEO 兜底：保持阻塞语义（不丢握手包），
+	// 同时避免网卡队列异常堵死时 Close() 永久卡在 sendMu 上（AGENTS 约束 16）。
+	sndTimeout := syscall.Timeval{Sec: 2}
+	_ = syscall.SetsockoptTimeval(sendFD, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &sndTimeout)
+
 	// ---- 接收 fd：AF_PACKET / SOCK_RAW / ETH_P_IP(6) ----
 	//
 	// 地址族必须与发送侧一致：绑 ETH_P_IP 的 socket 收不到 IPv6 帧，
@@ -298,6 +309,11 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 	// 端口过滤交给上层逻辑，性能损失可忽略。
 	// 接收缓冲调大，减少高速流量下的丢包。
 	_ = syscall.SetsockoptInt(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 8*1024*1024)
+	// 接收 fd 配 100ms SO_RCVTIMEO：Linux 上 close(fd) 不保证唤醒另一线程
+	// 阻塞中的 recvfrom，配短超时可让 Close() 在最多 100ms 内安全唤醒并退出
+	// 读协程，消除重连时的协程泄漏与 fd 关闭竞态；空闲时仅每秒 10 次极轻量检查。
+	rcvTimeout := syscall.Timeval{Usec: 100 * 1000}
+	_ = syscall.SetsockoptTimeval(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &rcvTimeout)
 
 	return &rawSocket{
 		sendFD:       sendFD,
@@ -353,46 +369,70 @@ func (s *rawSocket) SendMode() string {
 // Close 关闭收发 fd（对应 Rust 的 `impl Drop for RawSocket`）。
 //
 // 幂等：Go 没有析构函数，客户端会话关闭与连接重建都可能调用到这里。
+// 分别对 sendMu / recvMu 加写锁再关 fd：保证此时没有任何在途 syscall 持有该 fd，
+// 既消除 Data Race，也杜绝 fd 被操作系统立刻复用后误操作的隐患。
 func (s *rawSocket) Close() error {
 	if s.closed.Swap(true) {
 		return nil
 	}
 	var firstErr error
+	s.sendMu.Lock()
 	if s.sendFD >= 0 {
 		if err := syscall.Close(s.sendFD); err != nil {
 			firstErr = err
 		}
 		s.sendFD = -1
 	}
+	s.sendMu.Unlock()
+
+	s.recvMu.Lock()
 	if s.recvFD >= 0 {
 		if err := syscall.Close(s.recvFD); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		s.recvFD = -1
 	}
+	s.recvMu.Unlock()
 	return firstErr
 }
 
 // htons 把主机序的 16 位常量转成网络序（AF_PACKET 的 protocol 字段要求）。
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
 
-// Send 发送一个完整的 IPv4 报文（不含以太网头）。
+// Send 发送一个完整的 IPv4/IPv6 报文（不含以太网头）。
 //
 // 对应 Rust `RawSocket::send`：flags 恒为 0（阻塞语义），与 Rust 完全一致。
 // 失败原样上报，绝不静默丢弃——伪 TCP 层没有重传，丢一个 SYN-ACK 就要等
 // 对端重传定时器。
 func (s *rawSocket) Send(pkt []byte, dst netip.Addr) error {
-	if s.closed.Load() || s.sendFD < 0 {
-		return errSocketClosed
-	}
 	if !addrFamilyMatches(s.isV6, dst) {
 		return ErrPlatformUnsupported
 	}
-	err := syscall.Sendto(s.sendFD, pkt, 0, s.destSockaddr(dst))
-	if err != nil {
+	// 统一 Unmap：addrFamilyMatches 允许 ::ffff:a.b.c.d 通过，
+	// 必须先 Unmap 再调用 As4()，否则 netip.Addr.As4() 会 panic。
+	dst = dst.Unmap()
+
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	if s.closed.Load() || s.sendFD < 0 {
+		return errSocketClosed
+	}
+	sa := s.destSockaddr(dst)
+	for {
+		err := syscall.Sendto(s.sendFD, pkt, 0, sa)
+		if err == nil {
+			return nil
+		}
+		// Go 异步抢占（SIGURG）可能打断阻塞 sendto 返回 EINTR / ERESTARTSYS(512)；
+		// 内核尚未消费数据，重试安全，否则会随机丢握手包（SYN / SYN-ACK / ClientHello）。
+		if errors.Is(err, syscall.EINTR) || errors.Is(err, erestartSys) {
+			if s.closed.Load() {
+				return errSocketClosed
+			}
+			continue
+		}
 		return os.NewSyscallError("sendto", err)
 	}
-	return nil
 }
 
 // addrFamilyMatches 判断目的地址与 socket 地址族是否一致。
@@ -423,12 +463,12 @@ func (s *rawSocket) destSockaddr(dst netip.Addr) syscall.Sockaddr {
 		return sa
 	}
 	if s.isV6 {
-		return &syscall.SockaddrInet6{Addr: dst.As16()}
+		return &syscall.SockaddrInet6{Addr: dst.Unmap().As16()}
 	}
-	return &syscall.SockaddrInet4{Addr: dst.As4()}
+	return &syscall.SockaddrInet4{Addr: dst.Unmap().As4()}
 }
 
-// SendBatch 批量发送多个完整 IPv4 报文（同目的 IP），一次系统调用。
+// SendBatch 批量发送多个完整 IP 报文（同目的 IP），一次系统调用。
 //
 // 对应 Rust `send_batch`。返回成功递交的报文数；内核发送队列满（ENOBUFS）时
 // 可能小于 len(pkts)——**与原实现一致，不在这里重试**，余下的由 QUIC 下一轮
@@ -437,17 +477,22 @@ func (s *rawSocket) SendBatch(pkts [][]byte, dst netip.Addr) (int, error) {
 	if len(pkts) == 0 {
 		return 0, nil
 	}
-	if s.closed.Load() || s.sendFD < 0 {
-		return 0, errSocketClosed
-	}
 	if !addrFamilyMatches(s.isV6, dst) {
 		return 0, ErrPlatformUnsupported
+	}
+	// 统一 Unmap，避免 4-in-6 地址触发 As4() panic。
+	dst = dst.Unmap()
+
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	if s.closed.Load() || s.sendFD < 0 {
+		return 0, errSocketClosed
 	}
 
 	trap := sysSendmmsg()
 	if trap == 0 {
 		// 未知架构：退化为逐包 sendto
-		return s.sendLoop(pkts, dst)
+		return s.sendLoopLocked(pkts, dst)
 	}
 
 	// 目的地址必须按内核布局重建，见 rawSockaddrIn 的注释。
@@ -493,7 +538,7 @@ func (s *rawSocket) SendBatch(pkts [][]byte, dst netip.Addr) (int, error) {
 			if len(pkts[i]) > 0 {
 				iovs[i].Base = uintptr(unsafe.Pointer(&pkts[i][0]))
 			}
-			iovs[i].Len = uint64(len(pkts[i]))
+			iovs[i].Len = uintptr(len(pkts[i]))
 			msgs[i].Hdr.Name = namePtr
 			msgs[i].Hdr.Namelen = nameLen
 			msgs[i].Hdr.Iov = uintptr(unsafe.Pointer(&iovs[i]))
@@ -537,13 +582,25 @@ func (s *rawSocket) SendBatch(pkts [][]byte, dst netip.Addr) (int, error) {
 	return total, nil
 }
 
-// sendLoop 是 sendmmsg 不可用时的退化路径：逐包 sendto（对应 Rust 在
-// sendmmsg 不可用时的行为，Go 侧仅用于未知架构）。
-func (s *rawSocket) sendLoop(pkts [][]byte, dst netip.Addr) (int, error) {
+// sendLoopLocked 是 sendmmsg 不可用时的退化路径：逐包 sendto（调用方须持有 sendMu.RLock）。
+func (s *rawSocket) sendLoopLocked(pkts [][]byte, dst netip.Addr) (int, error) {
 	sa := s.destSockaddr(dst)
 	sent := 0
 	for _, pkt := range pkts {
-		if err := syscall.Sendto(s.sendFD, pkt, 0, sa); err != nil {
+		for {
+			err := syscall.Sendto(s.sendFD, pkt, 0, sa)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, syscall.EINTR) || errors.Is(err, erestartSys) {
+				if s.closed.Load() {
+					if sent > 0 {
+						return sent, nil
+					}
+					return 0, errSocketClosed
+				}
+				continue
+			}
 			if sent > 0 {
 				return sent, nil
 			}
@@ -564,9 +621,15 @@ func (s *rawSocket) sendLoop(pkts [][]byte, dst netip.Addr) (int, error) {
 //   - 报文超过缓冲被截断，已计数并丢弃。
 func (s *rawSocket) recvOnce(buf []byte, flags int) (int, bool, error) {
 	for {
+		s.recvMu.RLock()
+		if s.closed.Load() || s.recvFD < 0 {
+			s.recvMu.RUnlock()
+			return 0, false, errSocketClosed
+		}
 		// MSG_TRUNC 让 recvfrom 返回**真实**报文长度（脏数据仍然只有 len(buf)）
 		// 这是唯一能发现静默截断的办法：默认行为下返回值会封顶到 len(buf)。
 		n, _, err := syscall.Recvfrom(s.recvFD, buf, flags)
+		s.recvMu.RUnlock()
 		if err == nil {
 			if n > len(buf) {
 				// 报文比缓冲还大：数据已被截断，解析必然失败。
@@ -582,12 +645,24 @@ func (s *rawSocket) recvOnce(buf []byte, flags int) (int, bool, error) {
 		}
 		// 被信号打断：内核没有消费数据，直接重试。
 		if errors.Is(err, syscall.EINTR) || errors.Is(err, erestartSys) {
+			if s.closed.Load() {
+				return 0, false, errSocketClosed
+			}
 			continue
 		}
-		// 只在调用方明确要求非阻塞时才把 EAGAIN 当「队列空」。
-		// 阻塞 fd 上出现 EAGAIN 属于异常（fd 被改成非阻塞了），不能吞掉。
-		if flags&syscall.MSG_DONTWAIT != 0 && (err == syscall.EAGAIN || err == syscall.EWOULDBLOCK) {
-			return 0, false, nil
+		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+			// 非阻塞调用：队列为空，立刻返回。
+			if flags&syscall.MSG_DONTWAIT != 0 {
+				return 0, false, nil
+			}
+			// 阻塞调用：SO_RCVTIMEO 到期，检查关闭标记；已关则立刻退出，未关继续等。
+			if s.closed.Load() {
+				return 0, false, errSocketClosed
+			}
+			continue
+		}
+		if s.closed.Load() {
+			return 0, false, errSocketClosed
 		}
 		return 0, false, err
 	}
@@ -648,7 +723,7 @@ func (s *rawSocket) recvBatch(r *recvSlots) (int, error) {
 	var msgs [recvSlotCount]mmsgHdr
 	for i := 0; i < recvSlotCount; i++ {
 		iovs[i].Base = uintptr(unsafe.Pointer(&r.bufs[i][0]))
-		iovs[i].Len = uint64(recvSlotCap)
+		iovs[i].Len = uintptr(recvSlotCap)
 		msgs[i].Hdr.Name = 0
 		msgs[i].Hdr.Namelen = 0
 		msgs[i].Hdr.Iov = uintptr(unsafe.Pointer(&iovs[i]))
@@ -664,6 +739,11 @@ func (s *rawSocket) recvBatch(r *recvSlots) (int, error) {
 		r0    uintptr
 		errno syscall.Errno
 	)
+	s.recvMu.RLock()
+	if s.closed.Load() || s.recvFD < 0 {
+		s.recvMu.RUnlock()
+		return 0, errSocketClosed
+	}
 	for {
 		// 签名 recvmmsg(fd, msgvec, vlen, flags, timeout)：
 		// flags 是**第 4 个参数**，不是 msghdr.msg_flags（那是输出字段）。
@@ -675,6 +755,7 @@ func (s *rawSocket) recvBatch(r *recvSlots) (int, error) {
 			break
 		}
 	}
+	s.recvMu.RUnlock()
 	if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK {
 		return 0, nil
 	}
@@ -771,35 +852,8 @@ func sysRecvmmsg() uintptr {
 	}
 }
 
-// msgHdr 是内核 struct msghdr 的精确布局。
-//
-// 不能直接用 syscall.Msghdr：它带 cgo padding 字段，且字段顺序按编译器对齐
-// 规则排列，用它构造 sendmmsg 的数组容易踩到偏移错误。
-// 这里按内核 uapi 定义逐字段复刻（所有 64 位架构一致）。
-type msgHdr struct {
-	Name       uintptr // void *msg_name
-	Namelen    uint32  // socklen_t msg_namelen
-	_          [4]byte // 对齐填充
-	Iov        uintptr // struct iovec *msg_iov
-	Iovlen     uint64  // size_t msg_iovlen
-	Control    uintptr // void *msg_control
-	Controllen uint64  // size_t msg_controllen
-	Flags      int32   // int msg_flags
-	_          [4]byte // 对齐填充
-}
-
-// mmsgHdr 是 struct mmsghdr：msghdr + 内核实际发出的字节数。
-type mmsgHdr struct {
-	Hdr    msgHdr
-	MsgLen uint32
-	_      [4]byte // 对齐到 8 字节（mmsghdr 共 64 字节）
-}
-
-// iovec 是 struct iovec。
-type iovec struct {
-	Base uintptr
-	Len  uint64
-}
+// msgHdr / mmsgHdr / iovec 的结构体定义按 32/64 位架构拆分在
+// socket_linux_32.go 与 socket_linux_64.go 中，确保与各架构内核 ABI 一致。
 
 // rawSockaddrLL 是内核 struct sockaddr_ll 的精确布局（20 字节）。
 //
@@ -869,7 +923,13 @@ func defaultRoute() (defaultRouteInfo, error) {
 	for _, line := range strings.Split(string(content), "\n")[1:] {
 		f := strings.Fields(line)
 		// 格式：Iface Destination Gateway Flags RefCnt Use Metric Mask ...
-		if len(f) < 8 || f[1] != "00000000" {
+		// 必须同时校验 Destination == 00000000、Mask == 00000000 且 Flags 含 RTF_UP(0x1)，
+		// 否则 VPN 常见的 0.0.0.0/1 路由（Mask=00000080）或已停用路由会被误选为默认路由。
+		if len(f) < 8 || f[1] != "00000000" || f[7] != "00000000" {
+			continue
+		}
+		flags, err := parseHexUint32(f[3])
+		if err != nil || flags&0x1 == 0 {
 			continue
 		}
 		metric, _ := parseUint32(f[6])

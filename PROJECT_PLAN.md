@@ -1043,6 +1043,7 @@ curl -k https://<server>:8443/
 | rev.16 | `loss_pct` 按连接统计 + 未配带宽时 Warn | 纯诊断修正，**不改传输语义** |
 | rev.17 | 分流标记 IP ID → TCP ISN，删掉全部 IP ID 路径 | **破坏性变更**（两端须同时升级），载荷层不变 |
 | rev.19 | nft 查表规则也刷新集合条目（`update`） | 正确性修复：隧道不再每 10 分钟断一次 |
+| rev.24 | 核心传输层 15 项 Bug 修复（UDP deadline panic、流短写丢数据、32 位 Linux ABI、服务端 `flush set` 断流、双读乱序、延迟 ACK、握手包序/首包 `peerSeq`、Windows 发送并发等） | 正确性/稳定性修复，**无 wire format 变更**（2026-12-13） |
 
 ### 已确立的诊断判据（下次直接照用）
 

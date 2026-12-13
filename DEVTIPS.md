@@ -6,6 +6,18 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 184. 核心传输层全量审查发现的 15 处隐蔽坑（2026-12-13 北京时间，rev.24）
+
+本次系统审计 `flowtls/` 与 `sing-box/protocol/flowtls/`，挖出多处「单测平时踩不到、真机高并发/特殊架构/弱网下必炸」的经典传输层陷阱，集中记录以防回归：
+
+1. **零值 `pipe.Deadline` 在超时时直接 `close(nil)` panic**：`sing/common/pipe.Deadline` 的内部 `cancel` 通道必须由 `pipe.MakeDeadline()` 创建。服务端 `inboundPacketConn` 调了，但客户端 `flowtls/quic/udp.go` 的 `udpConn` 漏写，导致上层只要触发一次读超时即进程崩溃。凡使用 `pipe.Deadline` 必须显式调 `pipe.MakeDeadline()`。
+2. **返回 `(n < len(p), nil)` 违反 `io.Writer` 契约会造成 sing-box 静默丢数据**：`sing/common/bufio.ExtendedWriterWrapper.WriteBuffer` 直接 `defer buffer.Release(); return common.Error(w.Write(buffer.Bytes()))`，完全忽略返回值 `n`。任何封装 `Write` 若想「部分写超时不断流」，必须在 `Write` 内部循环写完 `p[written:]`，绝不能返回 `(n, nil)`。
+3. **手写内核结构体（`msghdr`/`mmsghdr`/`iovec`）不能把 64 位布局套在 32 位架构上**：`linux/arm`（OpenWrt ARMv7）和 `linux/386` 的 `size_t`/指针均为 4 字节且无对齐填充。必须拆成 `_32.go` / `_64.go`，并用 `unsafe.Sizeof` 对比 `syscall.Msghdr`/`syscall.Iovec` 钉死。
+4. **服务端 nft 脚本绝不能 `flush set`**：运行期 `AddPasswords`/`RemovePasswords` 调 `EnsureServer` 刷新标记，一旦 `flush set`，全服所有活跃客户端四元组瞬间失去 `prerouting` DROP 保护，内核逐包回 RST 导致全服掉线。客户端同理不能在同机多密码连同服务端时共用会被 `flush` 的 SYN 记账链，需按 `magic` 独立建 `csyn_*` 链。
+5. **同一 raw socket 只能由单一协程读**：子协程 `Recv` 入队 `frames` 后，主循环再调用 `raw.recvAvailable` 抢读同一 `recvFD`，不仅会让突发包越过队列严重乱序（触发 QUIC 虚假丢包重传和 SYN/首包倒置），还会在 WinDivert 下并发覆写 `lastAddr`。主循环只能从 `frames` 排空。
+6. **批末清空 `touched` 会让 5ms 延迟 ACK 心跳变成死代码**：单包到达未满 40ms 时不能立刻移除追踪，必须保存在 `pendingAck` 集合里直到 `flushDelayedACK` 真的发出并清零 `ackPend`。
+7. **`netip.Addr.As4()` 对 4-in-6 地址（`::ffff:a.b.c.d`）会直接 panic**：判定 IPv4/IPv6 前必须统一 `Unmap()`；复用缓冲写 IPv6 头时也不要漏清 `out[1:4]`（Traffic Class 低 4 位 + Flow Label）。
+
 ## 183. 面板改一次带宽，flowtls 节点就从机器上彻底消失（2026-12-10 北京时间）
 
 ### 症状
@@ -15,7 +27,7 @@ V2bX 日志只有一行，之后**彻底安静**：
 
 ```
 INFO  Node changed, reload
-INFO  flowtls: 连接结束 elapsed=74h3m54s peer=112.0.132.18:3855   ← 老连接被关
+INFO  flowtls: 连接结束 elapsed=74h3m54s peer=198.51.100.18:3855   ← 老连接被关
 （之后没有「Add node failed」，也没有「flowtls 节点已启动」）
 ```
 

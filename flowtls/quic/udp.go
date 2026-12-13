@@ -41,15 +41,15 @@ const udpRxQueueDepth = 256
 
 // udpPacket 是合并下行队列里的一帧。
 type udpPacket struct {
-	from netip.AddrPort
+	from net.Addr
 	data []byte
 }
 
 // udpSession 是「本地 relay + 目标地址」映射出来的一条会话。
 type udpSession struct {
 	id uint32
-	// from 是该会话的下行源地址（ReadFrom 回报给调用方）。
-	from netip.AddrPort
+	// from 是该会话的下行源地址（ReadFrom 回报给调用方，恒非 nil）。
+	from net.Addr
 	// targetFrame 是目标地址帧（不含长度前缀），每个上行包都要带。
 	targetFrame []byte
 	// sink 是本会话所属 udpConn 的合并下行队列。
@@ -72,7 +72,7 @@ type udpConn struct {
 	// defaultFrame / defaultFrom 来自 ListenPacket 的初始目标，
 	// 供 addr 为 nil 的 WriteTo 使用。
 	defaultFrame []byte
-	defaultFrom  netip.AddrPort
+	defaultFrom  net.Addr
 
 	mu       sync.Mutex
 	sessions map[string]*udpSession // key = 目标地址帧
@@ -105,13 +105,15 @@ func (c *Client) ListenPacket(ctx context.Context, target string, port uint16) (
 	u := &udpConn{
 		client:       c,
 		defaultFrame: frame,
+		// 域名目标同样保留非 nil 的 net.Addr，避免 ReadFrom 返回 nil 源地址。
+		defaultFrom:  addrForLog(target, port),
 		sessions:     make(map[string]*udpSession),
 		rx:           make(chan udpPacket, udpRxQueueDepth),
 		ctx:          parentCtx,
 		cancel:       parentCancel,
-	}
-	if a, err := netip.ParseAddr(target); err == nil {
-		u.defaultFrom = netip.AddrPortFrom(a, port)
+		// 必须调用 pipe.MakeDeadline() 初始化内部 cancel 通道：
+		// 零值 Deadline 的 cancel 为 nil，SetReadDeadline 触发超时时会 close(nil) panic。
+		readDeadline: pipe.MakeDeadline(),
 	}
 
 	// 第一次用到 UDP 时才启动分发协程与回收协程：纯 TCP 用户不付这个成本。
@@ -124,13 +126,13 @@ func (c *Client) ListenPacket(ctx context.Context, target string, port uint16) (
 // encodeTargetFrame 生成不含长度前缀的地址帧（UDP 上行用它）。
 func encodeTargetFrame(target string, port uint16) ([]byte, error) {
 	if a, err := netip.ParseAddr(target); err == nil {
-		return flowtls.EncodeAddressFrame(netip.AddrPortFrom(a, port))
+		return flowtls.EncodeAddressFrame(netip.AddrPortFrom(a.Unmap(), port))
 	}
 	return flowtls.EncodeDomainFrame(target, port)
 }
 
 // sessionFor 取得（必要时创建）某个目标对应的会话。
-func (u *udpConn) sessionFor(frame []byte, from netip.AddrPort) *udpSession {
+func (u *udpConn) sessionFor(frame []byte, from net.Addr) *udpSession {
 	key := string(frame)
 
 	u.mu.Lock()
@@ -249,7 +251,7 @@ func (u *udpConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case pkt := <-u.rx:
 		n := copy(p, pkt.data)
-		return n, net.UDPAddrFromAddrPort(pkt.from), nil
+		return n, pkt.from, nil
 	case <-u.ctx.Done():
 		return 0, nil, net.ErrClosed
 	case <-u.readDeadline.Wait():
@@ -296,12 +298,14 @@ func (u *udpConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			// 这类串流在代理场景下极难排查。
 			return 0, errors.New("flowtls: 不支持的 UDP 地址类型")
 		}
+		// 统一 Unmap，避免 ::ffff:8.8.8.8 被错误编码成 ATYPIPv6。
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 		f, err := flowtls.EncodeAddressFrame(ap)
 		if err != nil {
 			return 0, err
 		}
 		frame = f
-		from = ap
+		from = net.UDPAddrFromAddrPort(ap)
 	}
 	s := u.sessionFor(frame, from)
 	if s == nil {

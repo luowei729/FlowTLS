@@ -104,6 +104,11 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		_ = raw.Close()
 		return nil, err
 	}
+	// HandshakeNone 模式不发 SYN，客户端 nft 无法靠出向 SYN 记账；
+	// 提前把本次四元组键（serverIP . sourcePort）写入动态集合，确保入向回包被 DROP。
+	if cfg.Handshake == HandshakeNone {
+		_ = registerClientFlow(cfg.Server, sourcePort)
+	}
 	// 把实际生效的规则打出来。这一层出问题时现象极隐蔽，
 	// 不写日志就永远查不到。
 	for _, r := range ClientNftRules(cfg.Server, sourcePort, cfg.ISNMark) {
@@ -177,15 +182,23 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 // 必须复用同一个 ISN——真实 TCP 重传 SYN 用同一序号，
 // 换新值会让服务端的 SYN 缓存对不上，也不会回我们的 ACK。
 func (s *Session) exchangeSYN(ctx context.Context) error {
-	opts := SynOptions(s.clock.TSVal(), 0)
+	// 持锁取用并递增 ipid，避免首次 SYN 与第一次重传共用同一 IP ID，
+	// 也避免与并发收包协程的 handleSYNACK 产生 Data Race。
+	s.mu.Lock()
+	tsval := s.clock.TSVal()
+	ipid := s.ipid
+	s.ipid = NextIPID(s.ipid)
+	s.mu.Unlock()
+
+	opts := SynOptions(tsval, 0)
 	syn := BuildPacket(s.raw.localIP, s.peer.Addr(), s.localPort, s.remotePort, TcpSeg{
 		Seq:   s.synISN,
 		Ack:   0,
 		Flags: TCPSYN,
-		IPID:  s.ipid,
+		IPID:  ipid,
 		// SYN 阶段真实 Linux 通告的是 65535，缩放因子要到 ESTABLISHED 才生效
 		Window:  65535,
-		TSVal:   s.clock.TSVal(),
+		TSVal:   tsval,
 		TSecr:   0,
 		Options: opts[:],
 	})
@@ -213,21 +226,24 @@ func (s *Session) exchangeSYN(ctx context.Context) error {
 			return ErrHandshakeTimeout
 		case <-retry.C:
 			// 重传 SYN：序号不变、选项不变，只有 TSval 推进、IP ID 递增。
-			opts := SynOptions(s.clock.TSVal(), 0)
+			s.mu.Lock()
+			tsval := s.clock.TSVal()
+			ipid := s.ipid
+			s.ipid = NextIPID(s.ipid)
+			s.mu.Unlock()
+
+			opts := SynOptions(tsval, 0)
 			syn := BuildPacket(s.raw.localIP, s.peer.Addr(), s.localPort, s.remotePort, TcpSeg{
 				Seq:     s.synISN,
 				Flags:   TCPSYN,
-				IPID:    s.ipid,
+				IPID:    ipid,
 				Window:  65535,
-				TSVal:   s.clock.TSVal(),
+				TSVal:   tsval,
 				Options: opts[:],
 			})
 			if err := s.raw.Send(syn, s.peer.Addr()); err == nil {
 				s.pktsSent.Add(1)
 			}
-			s.mu.Lock()
-			s.ipid = NextIPID(s.ipid)
-			s.mu.Unlock()
 			backoff *= 2
 			if backoff > synMaxBackoff {
 				backoff = synMaxBackoff
@@ -246,26 +262,28 @@ func (s *Session) exchangeSYN(ctx context.Context) error {
 //	发送伪 ClientHello（payload = hello）;
 //	awaiting_syn_ack = false;
 func (s *Session) handleSYNACK(p ParsedPacket) {
+	// 三次握手第 3 包（纯 ACK）与伪 ClientHello 必须严格按先后顺序同步发出：
+	// 若纯 ACK 进异步 txLoop 而 ClientHello 直接调 raw.Send，新协程调度延迟会让
+	// ClientHello（PSH+ACK）在线路上抢跑于握手 ACK，易被严格状态防火墙拦截或被 DPI 识别。
+	hello := BuildClientHello(s.sni)
 	s.mu.Lock()
 	s.peerSeq = p.Seq + 1
 	s.clock.Observe(p.TSVal, p.HasTS)
+	s.ackPend = 0
+	s.lastAck = time.Now()
+	ackPkt := s.appendSegmentLocked(s.wPkt[:0], nil, TCPACK)
+	ackErr := s.raw.Send(ackPkt, s.peer.Addr())
+	helloPkt := s.appendSegmentLocked(s.wPkt[:0], hello, TCPPSH|TCPACK)
+	helloErr := s.raw.Send(helloPkt, s.peer.Addr())
 	s.mu.Unlock()
 
-	// 先回 ACK 完成三次握手（window = advertised_window(0) = 32768）
-	s.sendPureACK()
-
-	// 再发伪 ClientHello。
-	//
-	// 没有这一步，线上字节流就是「TCP 握手完立刻 17 03 03」——
-	// 真实 TLS 永远先有 16 03 01/03 的 ClientHello，
-	// 按「第一个应用层字节」分类的 DPI 一眼就能判定这不是 HTTPS。
-	hello := BuildClientHello(s.sni)
-	s.mu.Lock()
-	pkt := s.appendSegmentLocked(s.wPkt[:0], hello, TCPPSH|TCPACK)
-	err := s.raw.Send(pkt, s.peer.Addr())
-	s.mu.Unlock()
-	if err != nil {
-		s.noteSendError(err)
+	if ackErr != nil {
+		s.noteSendError(ackErr)
+	} else {
+		s.pktsSent.Add(1)
+	}
+	if helloErr != nil {
+		s.noteSendError(helloErr)
 	} else {
 		s.pktsSent.Add(1)
 	}

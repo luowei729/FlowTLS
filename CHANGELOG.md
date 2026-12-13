@@ -1,5 +1,39 @@
 # CHANGELOG
 
+## 2026-12-13 (北京时间) — 1.14.4-rev.24
+
+### 修复：FlowTLS 核心传输层与适配层全量深度审查（15 项 Bug 修复）
+
+**wire format 未改动**（冻结向量门禁 `docs/interop_check.sh` 100% 通过），两端无需破坏性切换，可平滑升级。
+
+#### P0（致命：崩溃 / 静默丢数据 / 全服断连 / 32 位瘫痪）
+
+1. **客户端 UDP `udpConn.readDeadline` 未初始化导致 `close(nil)` panic**（`flowtls/quic/udp.go`）
+   - `ListenPacket` 构造 `udpConn` 漏写 `readDeadline: pipe.MakeDeadline()`，触发任意读超时时对 nil channel 调用 `close` 直接崩溃客户端进程；现已补齐初始化，并修复域名默认目标回包返回 `nil` 地址、4-in-6 目标未 `Unmap()` 误编成 `ATYPIPv6` 的问题。
+2. **4 处流写包装部分写超时返回 `(n, nil)` 导致 sing-box 静默丢弃尾字节**（`flowtls/quic/client.go`、`sing-box/protocol/flowtls/inbound.go`）
+   - `StreamConn.Write`、`stalledLocalConn.Write`、`streamConn.Write`、`stalledPeerConn.Write` 原实现在部分写后超时直接返回 `(n, nil)`，违反 `io.Writer` 契约；而 sing-box 的 `ExtendedWriterWrapper.WriteBuffer` 忽略 `n` 并立即 `Release()`，造成剩余 `p[n:]` 永久丢失（TCP 字节流损坏）。现改为内部循环写满（有进展即重置超时继续写，关闭后立即退出）。
+3. **32 位 Linux（`linux/arm` / `linux/386`）`sendmmsg`/`recvmmsg` 结构体 ABI 布局错误**（`flowtls/socket_linux_32.go`、`flowtls/socket_linux_64.go`、`flowtls/socket_linux.go`）
+   - 此前所有架构共用 64 位 `msgHdr`/`mmsgHdr`/`iovec`（含 4 字节填充与 `uint64` `size_t`），导致 ARMv7 路由器等 32 位 Linux 上 `sendmmsg` 读到 `msg_iov = NULL` 数据面瘫痪。现按 32/64 位架构拆分精确内核 ABI 定义并新增 `unsafe.Sizeof` 单测校验。
+4. **服务端动态增删凭据时 `nftServerScript` 执行 `flush set` 导致全服掉线**（`flowtls/rules.go`）
+   - 移除 `nftServerScript` 的两条 `flush set`，避免运行期 `AddPasswords`/`RemovePasswords` 或双栈同端口启动清空所有在线客户端四元组（条目自带 `timeout 10m` 会自动回收）。
+
+#### P1（高危：并发竞态 / 乱序重传 / 握手与协议状态机 / Windows 并发安全）
+
+5. **消除双协程并发读同一个 `recvFD`**（`flowtls/session.go`、`flowtls/listener.go`）：主循环不再直接调用 `raw.recvAvailable`/`raw.recvBatch`，仅由唯一读子协程顺序读 socket 并送入 `frames`，主循环从 `frames` 顺序排空，消除突发流量乱序、握手 SYN/首包错杀与 WinDivert `lastAddr` 竞争。
+6. **修复服务端 5ms 延迟 ACK 心跳失效**（`flowtls/listener.go`）：用 `pendingAck` 集合替代批末清空的 `touched` 切片，未满 40ms/2 包的会话保留至心跳触发补发后才移除。
+7. **修复客户端握手第 3 包（ACK）与伪 ClientHello 乱序**（`flowtls/client.go`）：`handleSYNACK` 将纯 ACK 与伪 `ClientHello` 同步顺序经 `raw.Send` 发出，避免 `ClientHello` 抢跑。
+8. **修复服务端首包未推进 `peerSeq`**（`flowtls/listener.go`）：`handleFirstPacket` 以首包末尾推进 `peerSeq`（`peerISN` 仍单独保留供四元组复用判据），消除 `ServerHello` 漏确认及 `HandshakeNone` 下 50% 概率 `Ack` 卡死在 `1`。
+9. **修复 Windows WinDivert 并发发送无锁共享 `sendOv`/`sendEvent`/`txBuf`**（`flowtls/socket_windows.go`、`flowtls/windivert_windows.go`）：发送/回注路径加 `sendMu` 串行化，补 `runtime.KeepAlive(addr)`，修正 `SendBatch` 返回包数而非字节数。
+10. **修复 `exchangeSYN` 读写 `s.ipid` Data Race、`rawSocket.Close` 并发关 fd 竞态及 `Send` 缺少 `EINTR/ERESTARTSYS` 重试**（`flowtls/client.go`、`flowtls/socket_linux.go`）：`rawSocket` 分离 `sendMu`/`recvMu` 并配 `SO_SNDTIMEO(2s)`/`SO_RCVTIMEO(100ms)`，`Listener.recvLoop` 读协程纳入 `wg` 防止泄漏，`txLoop` 按实际 `sent` 记账。
+
+#### P2（中危：边界 Panic / Deadline 语义 / 防火墙与 Outbound 生命周期）
+
+11. **`BuildPacketInto` 与 Linux `Send`/`SendBatch` 4-in-6 地址 `Unmap()` 防 `As4()` panic，IPv6 复用缓冲清零 `out[1:4]`**（`flowtls/packet.go`、`flowtls/socket_linux.go`）。
+12. **`Session.SetReadDeadline` 改为可唤醒信号机制**（`flowtls/session.go`），提前缩短或立即超时时可立刻唤醒阻塞中的 `ReadFrom`。
+13. **服务端 UDP `inboundPacketConn` 的 `onDestroy` 仅在表项仍为自身时删除，避免误删同名新会话；补齐 `SetDeadline`**（`sing-box/protocol/flowtls/inbound.go`）。
+14. **客户端 nft SYN 记账按 `(server, magic)` 独立建链避免同机多密码互相覆盖；`HandshakeNone` 预插集合元素；`iptables` 回落补齐 `OUTPUT NOTRACK` 并去重 `--rcheck`**（`flowtls/rules.go`、`flowtls/client.go`）。
+15. **`defaultRoute()` 校验掩码 `00000000` 与 `RTF_UP`；`Outbound.Close()`/`InterfaceUpdated()` 取消并作废在途拨号；`Listener.acceptCh` 改非阻塞防止拖死全局 `recvLoop`；修正 `socket_stub.go` 支持 `windows/arm64` 编译**。
+
 ## 2026-12-04 (北京时间)
 
 ### 修复：V2bX 构建里 `lost=` / `loss_pct=` 恒为 0（`OnCongestionEventEx` 签名不匹配）
@@ -157,10 +191,10 @@ Debug（量大，排查时开）：
 #### 真机验证（44441）
 
 ```
-INFO  flowtls: 新连接 peer=112.0.132.18:3889 user=...
+INFO  flowtls: 新连接 peer=198.51.100.18:3889 user=...
 INFO  inbound connection to www.cloudflare.com:443
-INFO  inbound connection to 142.251.153.119:443
-DEBUG flowtls: QUIC 路径统计 peer=112.0.132.18:3889 rtt=72ms srtt=72ms
+INFO  inbound connection to 203.0.113.119:443
+DEBUG flowtls: QUIC 路径统计 peer=198.51.100.18:3889 rtt=72ms srtt=72ms
       cwnd=1800550 inflight=0 sent=24623 lost=0 loss_pct=0
       win_cap=12500000 conns=2
 ```

@@ -398,50 +398,93 @@ func (l *Listener) Close() error {
 	return err
 }
 
-// recvLoop 是唯一的收包协程：读帧 → 解析 → 按四元组分发。
+// recvLoop 是唯一的收包分发协程：由单一子协程读原始帧入队，主循环按序解析分发。
 //
-// 对应 Rust 的收包线程 + 事件循环里的批量消化：
-// 阻塞收 1 帧，再把已到达的帧一起取干（每轮最多 maxRecvBatch 帧），
-// **一轮结束才对本轮触达的会话各做一次延迟确认判定**——
-// 与 Rust `server.rs:456` 的「批末统一 `due` 判定」逐条一致。
+// 单一 socket 读取者原则：只有内部读协程访问 l.raw.Recv / recvBatch / TakeFrameHandle，
+// 避免主循环与子协程并发读同一 recvFD 造成帧乱序（握手 SYN 与首包倒置、QUIC 虚假丢包）
+// 以及 WinDivert 下 lastAddr 的并发覆写竞争。
+//
+// 延迟确认追踪：用 pendingAck 集合保留仍有未确认数据段的会话，
+// 只有 flushDelayedACK 确认已清空（或会话已关闭）后才移出，
+// 避免每轮清空 touched 后 5ms 心跳永远遍历空切片导致单包尾包永不发 ACK。
 func (l *Listener) recvLoop() {
 	defer l.wg.Done()
-	buf := make([]byte, recvBufSize)
-	// 批量收包的槽位：仅当 FLOWTLS_RECVMMSG=1 时分配。
+	// 批量收包的槽位：仅当 FLOWTLS_RECVMMSG=1 时分配，由唯一读协程独占使用。
 	var slots *recvSlots
 	if recvBatchEnabled() {
 		slots = newRecvSlots()
 	}
-	// touched 是本轮收包触达的会话。用切片而不是集合：
-	// 同一会话重复出现只是多调一次 flushDelayedACK（第二次 ackPend 已清零，
-	// 天然幂等），换来的是热路径零 map 操作。
-	touched := make([]*Session, 0, 16)
-	// 与 Session.recvLoop 同一原因，方向相反：
-	// 服务端收到客户端的一个请求后要回 TCP ACK。只在下一个包到达时判断的话，
-	// 这个 ACK 会一直攒到保活包。两端对抓（2026-11-14）：
-	// 客户端请求到达服务端后，服务端的 TCP ACK 是 221ms 后才离开本机网卡，
-	// 而服务端自己的网卡上 0.08ms 就发出了。差额是客户端看到的时间，
-	// 因为客户端同样把 ACK 压着；服务端这一侧用同一个 5ms 截断补上。
+	pendingAck := make(map[*Session]struct{}, 16)
 	frames := make(chan recvResult, recvHandoffDepth)
+	// 将读子协程纳入 l.wg，确保 Listener.Close() 返回时无任何残留协程。
+	l.wg.Add(1)
 	go func() {
+		defer l.wg.Done()
 		scratch := make([]byte, recvBufSize)
 		for {
+			if l.ctx.Err() != nil {
+				return
+			}
 			n, err := l.raw.Recv(scratch)
+			if errors.Is(err, errSocketClosed) || l.ctx.Err() != nil {
+				return
+			}
 			var frame []byte
 			if err == nil && n > 0 {
 				frame = make([]byte, n)
 				copy(frame, scratch[:n])
 			}
 			// **必须在这里立刻取句柄**：Recv 一返回，下一次循环就可能把它覆盖。
-			// 句柄要跟着 frame 一起走进 channel（见 frameHandle 的注释）。
+			// 因为只有本协程读 l.raw，TakeFrameHandle 无并发竞争。
 			h := l.raw.TakeFrameHandle()
 			select {
 			case frames <- recvResult{frame: frame, h: h, err: err}:
 			case <-l.ctx.Done():
 				return
 			}
-			if l.ctx.Err() != nil {
-				return
+			if err != nil {
+				select {
+				case <-time.After(10 * time.Millisecond):
+				case <-l.ctx.Done():
+					return
+				}
+				continue
+			}
+			// 开启 recvmmsg 时在同一读协程内顺序排空，保证帧序严格一致。
+			if slots != nil {
+				for done := 1; done < maxRecvBatch; {
+					if l.ctx.Err() != nil {
+						return
+					}
+					cnt, berr := l.raw.recvBatch(slots)
+					if berr != nil {
+						if errors.Is(berr, errSocketClosed) || l.ctx.Err() != nil {
+							return
+						}
+						select {
+						case frames <- recvResult{err: berr}:
+						case <-l.ctx.Done():
+							return
+						}
+						break
+					}
+					if cnt == 0 {
+						break
+					}
+					for i := 0; i < cnt; i++ {
+						if slots.lens[i] <= 0 {
+							continue
+						}
+						f := make([]byte, slots.lens[i])
+						copy(f, slots.bufs[i][:slots.lens[i]])
+						select {
+						case frames <- recvResult{frame: f}:
+						case <-l.ctx.Done():
+							return
+						}
+					}
+					done += cnt
+				}
 			}
 		}
 	}()
@@ -468,98 +511,65 @@ func (l *Listener) recvLoop() {
 		}
 		wake.Reset(5 * time.Millisecond)
 		if !got {
-			for _, sess := range touched {
-				sess.flushDelayedACK()
-			}
-			touched = touched[:0]
+			flushPendingACKs(pendingAck)
 			continue
 		}
-		n, err := len(res.frame), res.err
-		if n > 0 {
-			copy(buf[:n], res.frame)
-		}
-		if err != nil {
-			if l.ctx.Err() != nil {
+		if res.err != nil {
+			if l.ctx.Err() != nil || errors.Is(res.err, errSocketClosed) {
 				return
 			}
-			l.logger.Error("raw recv 失败: ", err)
-			time.Sleep(10 * time.Millisecond)
+			l.logger.Error("raw recv 失败: ", res.err)
 			continue
 		}
-		if sess := l.recvFrame(buf[:n], res.h); sess != nil {
-			touched = append(touched, sess)
+		if len(res.frame) > 0 {
+			if sess := l.recvFrame(res.frame, res.h); sess != nil {
+				pendingAck[sess] = struct{}{}
+			}
 		}
-		touched = l.drainAvailable(buf, slots, touched)
-		// 一轮收包结束：对本轮触达的会话各判定一次延迟确认
-		for _, sess := range touched {
-			sess.flushDelayedACK()
-		}
-		touched = touched[:0]
+		l.drainFrames(frames, pendingAck)
+		// 一轮收包结束：对仍有待确认数据段的会话判定延迟确认；
+		// 本轮未满 40ms/2 包的会话会继续留在 pendingAck，等待 5ms 心跳补发。
+		flushPendingACKs(pendingAck)
 	}
 }
 
-// drainAvailable 非阻塞地把已到达的帧取干并处理（每轮最多 maxRecvBatch 帧）。
-//
-// 与 Session.drainAvailable 同构；服务端是共享 socket，
-// 一轮里可能触达多个会话，所以把 session 收集在外层。
-// 批量路径同样“处理完即返回”，不影响 5ms 心跳。
-func (l *Listener) drainAvailable(buf []byte, slots *recvSlots, touched []*Session) []*Session {
-	if slots != nil {
-		return l.drainBatch(slots, touched)
+// flushPendingACKs 遍历待确认会话集合并触发延迟确认，已清空或已关闭的移出集合。
+func flushPendingACKs(pendingAck map[*Session]struct{}) {
+	for sess := range pendingAck {
+		if sess.closed.Load() {
+			delete(pendingAck, sess)
+			continue
+		}
+		sess.flushDelayedACK()
+		if !sess.hasPendingACK() || sess.closed.Load() {
+			delete(pendingAck, sess)
+		}
 	}
+}
+
+// drainFrames 非阻塞地从 frames 通道顺序排空已到达的帧（每轮最多 maxRecvBatch 帧）。
+func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session]struct{}) {
 	for i := 1; i < maxRecvBatch; i++ {
 		if l.ctx.Err() != nil {
-			return touched
+			return
 		}
-		n, ok, err := l.raw.recvAvailable(buf)
-		if err != nil {
-			if l.ctx.Err() == nil {
-				l.logger.Error("raw recv 失败: ", err)
+		select {
+		case res := <-frames:
+			if res.err != nil {
+				if l.ctx.Err() == nil && !errors.Is(res.err, errSocketClosed) {
+					l.logger.Error("raw recv 失败: ", res.err)
+				}
+				return
 			}
-			return touched
-		}
-		if !ok {
-			// 队列已空（或本帧被截断丢弃）：本轮结束
-			return touched
-		}
-		// 与主循环同理：Recv 一返回就取句柄，否则下一帧会覆盖它。
-		h := l.raw.TakeFrameHandle()
-		if sess := l.recvFrame(buf[:n], h); sess != nil {
-			touched = append(touched, sess)
+			if len(res.frame) > 0 {
+				if sess := l.recvFrame(res.frame, res.h); sess != nil {
+					pendingAck[sess] = struct{}{}
+				}
+			}
+		default:
+			return
 		}
 	}
-	return touched
-}
-
-// drainBatch 是批量版本的 drainAvailable（服务端共享 socket）。
-func (l *Listener) drainBatch(slots *recvSlots, touched []*Session) []*Session {
-	for done := 1; done < maxRecvBatch; {
-		if l.ctx.Err() != nil {
-			return touched
-		}
-		n, err := l.raw.recvBatch(slots)
-		if err != nil {
-			if l.ctx.Err() == nil {
-				l.logger.Error("raw recv 失败: ", err)
-			}
-			return touched
-		}
-		if n == 0 {
-			return touched
-		}
-		for i := 0; i < n; i++ {
-			if slots.lens[i] <= 0 {
-				continue // -1 = 超过槽位被截断（已计数）
-			}
-			// 批量路径只存在于 Linux（recvmmsg），句柄恒为 nil；
-			// Windows 的 recvBatchEnabled() 返回 false，永远走不到这里。
-			if sess := l.recvFrame(slots.bufs[i][:slots.lens[i]], nil); sess != nil {
-				touched = append(touched, sess)
-			}
-		}
-		done += n
-	}
-	return touched
 }
 
 // recvFrame 解析一帧并分发给 handlePacket。
@@ -922,7 +932,14 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	clock := NewTcpClockAt(ts + 2)
 	clock.Observe(p.TSVal, p.HasTS)
 
-	sess := newServerSession(l.raw, entry.codec, client, l.port, ourISN+1, peerISN+1, clock, isnMark, p.Dst, entry.password, l.logger)
+	// peerSeq 必须推进到首包末尾（含此前可能跳过的 ClientHello 字节）：
+	//  1. 正常握手模式下，若只设为 peerISN+1，ServerHello 与首波回包的 Ack
+	//     会漏确认 ClientHello 和首包；
+	//  2. HandshakeNone 模式下 peerISN=0，若 peerSeq 留在 1，客户端随机 ISN
+	//     落入 [0x80000001, 0xFFFFFFFF]（50% 概率）时，后续包的回绕保护判定
+	//     `next - peerSeq < 0x80000000` 恒不成立，Ack 将整条连接卡死在 1。
+	peerSeq := p.Seq + seqLen(p.Flags, len(p.Payload))
+	sess := newServerSession(l.raw, entry.codec, client, l.port, ourISN+1, peerSeq, peerISN, clock, isnMark, p.Dst, entry.password, l.logger)
 
 	// ---- 发伪 ServerHello（与 Rust 一致）----
 	//
@@ -955,9 +972,17 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	sess.pktsRecv.Add(1)
 	sess.deliver(plain)
 
+	// 非阻塞投递到 acceptCh：recvLoop 是全服唯一的收包协程，若上层 Accept 积压，
+	// 在这里阻塞会把全服所有已有连接全部冻结；队列满时放弃该新会话并清理表项。
 	select {
 	case l.acceptCh <- sess:
-	case <-l.ctx.Done():
+	default:
+		l.logger.Warn("flowtls: accept 队列已满，丢弃来自 ", client, " 的新会话")
+		l.mu.Lock()
+		if l.byAddr[client] == sess {
+			delete(l.byAddr, client)
+		}
+		l.mu.Unlock()
 		_ = sess.Close()
 	}
 	return true
@@ -968,9 +993,12 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 // logger 由 Listener 传入而不是从 ServerConfig 重新取：
 // 同一进程里可能有多个 inbound，从配置取会让日志打错 tag。
 //
+// peerSeq 是已确认到的对端序号（推进到首包末尾）；peerISN 是对端 SYN 的原始 ISN
+// （HandshakeNone 时为 0），两者必须分开传，供四元组复用判据准确识别重启。
+//
 // credentialPassword 是本会话所用凭据的明文，只给上层做用户映射（见 Session 字段）。
 func newServerSession(raw *rawSocket, codec *Codec, peer netip.AddrPort,
-	localPort uint16, seq, peerSeq uint32, clock *TcpClock, mark uint16,
+	localPort uint16, seq, peerSeq, peerISN uint32, clock *TcpClock, mark uint16,
 	localIP netip.Addr, credentialPassword string, logger Logger) *Session {
 	s := &Session{
 		raw:   raw,
@@ -990,9 +1018,7 @@ func newServerSession(raw *rawSocket, codec *Codec, peer netip.AddrPort,
 		remotePort: peer.Port(),
 		seq:        seq,
 		peerSeq:    peerSeq,
-		// peerSeq 入参始终是「对端 ISN + 1」（SYN 占一个序号），
-		// 这里反推回 ISN 留给分流层判断四元组复用。
-		peerISN: peerSeq - 1,
+		peerISN:    peerISN,
 		ipid:    uint16(randomUint32()),
 		isnMark: mark,
 		clock:   clock,

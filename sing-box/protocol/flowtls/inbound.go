@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -580,11 +581,17 @@ func (h *Inbound) serveDatagrams(ctx context.Context, conn *quicgo.Conn) {
 					h.udpMaxSessions, "，丢弃新会话 ", id)
 				continue
 			}
-			pc = newInboundPacketConn(h.ctx, conn, id, target, func() {
+			var created *inboundPacketConn
+			created = newInboundPacketConn(h.ctx, conn, id, target, func() {
 				mu.Lock()
-				delete(session, id)
+				// 仅在表项仍是自己时删除：旧会话超时被同名新会话覆盖后，
+				// 旧会话延迟收尾绝不能误删刚建立的新会话（否则新会话泄漏）。
+				if session[id] == created {
+					delete(session, id)
+				}
 				mu.Unlock()
 			})
+			pc = created
 			session[id] = pc
 			mu.Unlock()
 
@@ -709,7 +716,9 @@ func (p *inboundPacketConn) Close() error {
 
 func (p *inboundPacketConn) LocalAddr() net.Addr { return p.conn.LocalAddr() }
 
-func (p *inboundPacketConn) SetDeadline(t time.Time) error      { return nil }
+func (p *inboundPacketConn) SetDeadline(t time.Time) error {
+	return p.SetReadDeadline(t)
+}
 func (p *inboundPacketConn) SetWriteDeadline(t time.Time) error { return nil }
 
 // SetReadDeadline **必须真的生效**，不能空实现。
@@ -730,7 +739,8 @@ var _ N.PacketConn = (*inboundPacketConn)(nil)
 // 缺 LocalAddr/RemoteAddr——router 需要一个完整 net.Conn 来做日志与出站绑定。
 type streamConn struct {
 	*quicgo.Stream
-	conn *quicgo.Conn
+	conn        *quicgo.Conn
+	writeClosed atomic.Bool
 }
 
 func (c *streamConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
@@ -751,17 +761,30 @@ const targetWriteStallTimeout = 8 * time.Second
 // 有进展就当成功返回。服务端没有「整条通道重建」这一层（连接是客户端拨进来的），
 // 所以这里只放弃这一条流：CancelWrite 让对端停掉对应方向并释放窗口。
 func (c *streamConn) Write(p []byte) (int, error) {
-	_ = c.Stream.SetWriteDeadline(time.Now().Add(writeStallTimeout))
-	n, err := c.Stream.Write(p)
-	_ = c.Stream.SetWriteDeadline(time.Time{})
-	if err == nil || n > 0 {
-		return n, nil
+	// 循环写满整段 p：遵循 io.Writer 契约，避免返回 (n < len(p), nil)
+	// 导致 sing-box ExtendedWriterWrapper.WriteBuffer 静默丢弃剩余字节。
+	written := 0
+	for written < len(p) {
+		_ = c.Stream.SetWriteDeadline(time.Now().Add(writeStallTimeout))
+		n, err := c.Stream.Write(p[written:])
+		_ = c.Stream.SetWriteDeadline(time.Time{})
+		written += n
+		if err == nil {
+			if n == 0 {
+				return written, io.ErrShortWrite
+			}
+			continue
+		}
+		if n > 0 && errors.Is(err, os.ErrDeadlineExceeded) && !c.writeClosed.Load() {
+			continue
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			c.Stream.CancelWrite(0)
+			return written, E.Cause(err, "flowtls: 写方向连续 ", writeStallTimeout, " 零进展，放弃该流")
+		}
+		return written, err
 	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		c.Stream.CancelWrite(0)
-		return 0, E.Cause(err, "flowtls: 写方向连续 ", writeStallTimeout, " 零进展，放弃该流")
-	}
-	return 0, err
+	return written, nil
 }
 
 // unblockStuckWrite 唤醒卡在流控窗口上的 Write。
@@ -780,6 +803,7 @@ func (c *streamConn) unblockStuckWrite() {
 // 不实现的话 sing-box relay（route/conn.go）的类型断言失败，
 // 一个方向结束就走 Close() 把整条流关掉。
 func (c *streamConn) CloseWrite() error {
+	c.writeClosed.Store(true)
 	err := c.Stream.Close()
 	c.unblockStuckWrite()
 	return err
@@ -796,6 +820,7 @@ func (c *streamConn) CloseRead() error {
 // 嵌入的 Stream.Close() 只关写方向，所以必须覆盖：先 CancelRead 让对端停发，
 // 再 Close 发 FIN，最后唤醒卡在流控上的写协程。
 func (c *streamConn) Close() error {
+	c.writeClosed.Store(true)
 	c.Stream.CancelRead(0)
 	err := c.Stream.Close()
 	c.unblockStuckWrite()
@@ -821,18 +846,30 @@ type stalledPeerConn struct {
 }
 
 func (c *stalledPeerConn) Write(p []byte) (int, error) {
-	// 每次写入重新计时：有字节出去就当这次成功，慢的目标不会被关。
-	_ = c.Conn.SetWriteDeadline(time.Now().Add(targetWriteStallTimeout))
-	n, err := c.Conn.Write(p)
-	_ = c.Conn.SetWriteDeadline(time.Time{})
-	if err == nil || n > 0 {
-		return n, nil
+	// 循环写满整段 p：每次写入有进展就重置超时继续写剩余字节，
+	// 避免短写返回 (n, nil) 导致 sing-box WriteBuffer 丢弃剩余数据。
+	written := 0
+	for written < len(p) {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(targetWriteStallTimeout))
+		n, err := c.Conn.Write(p[written:])
+		_ = c.Conn.SetWriteDeadline(time.Time{})
+		written += n
+		if err == nil {
+			if n == 0 {
+				return written, io.ErrShortWrite
+			}
+			continue
+		}
+		if n > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			_ = c.stream.Close()
+			return written, E.Cause(err, "flowtls: 写目标连接连续 ", targetWriteStallTimeout, " 零进展，放弃该流")
+		}
+		return written, err
 	}
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		_ = c.stream.Close()
-		return 0, E.Cause(err, "flowtls: 写目标连接连续 ", targetWriteStallTimeout, " 零进展，放弃该流")
-	}
-	return 0, err
+	return written, nil
 }
 
 // CloseWrite 转给内层。包装不能盖住目标连接自己的半关闭，

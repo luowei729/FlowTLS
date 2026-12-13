@@ -474,6 +474,9 @@ func (h *wdivHandle) Send(pkt []byte, addr *wdivAddr) (int, error) {
 	binary.LittleEndian.PutUint64(in[0:8], uint64(uintptr(unsafe.Pointer(addr))))
 	binary.LittleEndian.PutUint64(in[8:16], uint64(wdivAddressSize))
 	n, err := h.ioctl(wdivIoctlSend, in[:], pkt, h.sendEvent)
+	// addr 经 uintptr 传进驱动，必须 KeepAlive 到 ioctl 完成后，
+	// 防止 Go GC 在内核读取前提前回收该结构体。
+	runtime.KeepAlive(addr)
 	runtime.KeepAlive(h)
 	if err != nil {
 		return 0, err
@@ -514,7 +517,12 @@ func (h *wdivHandle) SendBatch(buf []byte, count int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return int(n), nil
+	// WINDIVERT_IOCTL_SEND 的 IoStatus.Information 是已注入字节数，
+	// 而上层 SendBatch 约定返回成功递交的包数（与 Linux sendmmsg 对齐）。
+	if n == 0 {
+		return 0, nil
+	}
+	return count, nil
 }
 
 // Close 关闭句柄（驱动在最后一个句柄关闭后自动卸载）。

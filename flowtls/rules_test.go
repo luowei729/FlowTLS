@@ -15,9 +15,9 @@ import (
 // 后果很隐蔽——`iptables -C` 报告规则存在，但内核照旧回 RST 把连接打断。
 func TestU32ExprHasHexPrefix(t *testing.T) {
 	rules := serverRules(8443, []uint16{0xF107}, false)
-	// 一个标记两条：①认出 SYN 并记入 recent 列表 ②该来源的后续包一并丢弃。
-	if len(rules) != 2 {
-		t.Fatalf("一个标记应生成 2 条规则（记账 + 查表），得到 %d", len(rules))
+	// 一个标记三条：①认出 SYN 并记入 recent 列表 ②同来源后续包丢弃 ③出向 NOTRACK。
+	if len(rules) != 3 {
+		t.Fatalf("一个标记应生成 3 条规则（记账 + 查表 + 出向 NOTRACK），得到 %d", len(rules))
 	}
 	joined := strings.Join(rules[0].spec, " ")
 	if !strings.Contains(joined, "--u32") {
@@ -101,9 +101,9 @@ func TestServerRuleShape(t *testing.T) {
 func TestClientRuleShape(t *testing.T) {
 	server := netip.MustParseAddrPort("198.51.100.7:8443")
 	rules := clientRules(server, 0xF107)
-	// 三条：①SYN 记账（不丢弃）②挡内核 RST ③入向按 recent 丢回程包。
-	if len(rules) != 3 {
-		t.Fatalf("客户端需要 3 条规则（记账 + RST + 入向丢包），得到 %d", len(rules))
+	// 四条：①SYN 记账（不丢弃）②挡内核 RST ③出向 NOTRACK ④入向按 recent 丢回程包。
+	if len(rules) != 4 {
+		t.Fatalf("客户端需要 4 条规则（记账 + RST + NOTRACK + 入向丢包），得到 %d", len(rules))
 	}
 	// 第一条是记账：必须有 --set 且**不能**有 -j DROP（SYN 必须真的发出去）。
 	set := strings.Join(rules[0].spec, " ")
@@ -121,6 +121,10 @@ func TestClientRuleShape(t *testing.T) {
 		!strings.Contains(rst, "--tcp-flags RST RST") {
 		t.Fatalf("第 2 条规则应挡内核回的 RST：%s", rst)
 	}
+	notrack := strings.Join(rules[2].spec, " ")
+	if !strings.Contains(notrack, "OUTPUT") || !strings.Contains(notrack, "-j NOTRACK") {
+		t.Fatalf("第 3 条规则应做 raw OUTPUT NOTRACK：%s", notrack)
+	}
 	// 关键回归：OUTPUT 侧规则里**不能出现本端源端口**。
 	// 出现就说明又退回固定源端口了（两台机器经同一 NAT 会撞车）。
 	for _, r := range rules {
@@ -130,7 +134,7 @@ func TestClientRuleShape(t *testing.T) {
 		}
 	}
 	// 入向规则：按服务端地址 + recent 列表匹配（不再依赖 IP ID）。
-	in := strings.Join(rules[2].spec, " ")
+	in := strings.Join(rules[3].spec, " ")
 	if !strings.Contains(in, "INPUT") ||
 		!strings.Contains(in, "-s 198.51.100.7") ||
 		!strings.Contains(in, "--sport 8443") ||
@@ -340,9 +344,51 @@ func TestNftServerScriptShape(t *testing.T) {
 	if strings.Contains(s, "ip id") {
 		t.Error("规则里不能再出现 ip id（中间设备会改写，判据不可靠）")
 	}
-	// flush set 必须存在，否则重复执行时旧条目会残留。
-	if !strings.Contains(s, "flush set inet flowtls ft_8443") {
-		t.Error("集合必须先 flush，否则重复执行会残留旧条目")
+	// 服务端脚本绝不能 flush 动态集合：运行期 AddPasswords/RemovePasswords
+	// 触发 EnsureServer 时，flush set 会清掉所有在线客户端的四元组，导致全服断线。
+	if strings.Contains(s, "flush set") {
+		t.Errorf("服务端脚本不得 flush 动态集合（会导致运行期增删用户时全服断线）：\n%s", s)
+	}
+}
+
+// TestClientNftMultiPasswordNoOverwrite 钉住同机不同密码连同一服务端互不覆盖 SYN 记账链。
+func TestClientNftMultiPasswordNoOverwrite(t *testing.T) {
+	server := netip.MustParseAddrPort("203.0.113.9:8443")
+	sA := nftClientScript(server, 50001, 0x1111)
+	sB := nftClientScript(server, 50002, 0x2222)
+	if !strings.Contains(sA, "add chain inet flowtls csyn_") || !strings.Contains(sA, "_1111") {
+		t.Fatalf("密码 A 应使用独立的 csyn_*_1111 链：\n%s", sA)
+	}
+	if !strings.Contains(sB, "add chain inet flowtls csyn_") || !strings.Contains(sB, "_2222") {
+		t.Fatalf("密码 B 应使用独立的 csyn_*_2222 链：\n%s", sB)
+	}
+	// 预插元素脚本（HandshakeNone）
+	elem := nftClientAddElementScript(server, 50001)
+	if !strings.Contains(elem, "add element inet flowtls cft_") || !strings.Contains(elem, "{ 203.0.113.9 . 50001 }") {
+		t.Fatalf("HandshakeNone 预插集合元素脚本格式不对：%s", elem)
+	}
+}
+
+// TestServerRulesNoDuplicateRcheck 验证多标记时 --rcheck 与 NOTRACK 各只生成 1 条。
+func TestServerRulesNoDuplicateRcheck(t *testing.T) {
+	rules := serverRules(8443, []uint16{0x1111, 0x2222, 0x3333}, false)
+	// 3 条 SYN 记账 + 1 条 --rcheck + 1 条 OUTPUT NOTRACK = 5 条
+	if len(rules) != 5 {
+		t.Fatalf("3 个标记应生成 5 条规则，得到 %d", len(rules))
+	}
+	rcheckCount := 0
+	notrackCount := 0
+	for _, r := range rules {
+		j := strings.Join(r.spec, " ")
+		if strings.Contains(j, "--rcheck") {
+			rcheckCount++
+		}
+		if strings.Contains(j, "-j NOTRACK") {
+			notrackCount++
+		}
+	}
+	if rcheckCount != 1 || notrackCount != 1 {
+		t.Fatalf("--rcheck 应有 1 条、NOTRACK 应有 1 条，实际 %d / %d", rcheckCount, notrackCount)
 	}
 }
 
@@ -388,9 +434,9 @@ func TestNftSetMatchRulesRefresh(t *testing.T) {
 // 才会走到，但后果极严重，必须挡住。
 func TestServerRulesSkipZeroMark(t *testing.T) {
 	rules := serverRules(8443, []uint16{0, 0x1E00}, false)
-	// 0x1E00 那个标记生成 2 条（记账 + 查表）；mark=0 一条都不生成。
-	if len(rules) != 2 {
-		t.Fatalf("mark=0 必须被跳过，只应剩 2 条规则，得到 %d", len(rules))
+	// 0x1E00 那个标记生成 1 条记账 + 1 条查表 + 1 条出向 NOTRACK = 3 条；mark=0 一条都不生成。
+	if len(rules) != 3 {
+		t.Fatalf("mark=0 必须被跳过，只应剩 3 条规则，得到 %d", len(rules))
 	}
 	if !strings.Contains(strings.Join(rules[0].spec, " "), "24&0x0000FFFF=0x1e00") {
 		t.Fatalf("保留的应是有效标记那条：%v", rules[0].spec)

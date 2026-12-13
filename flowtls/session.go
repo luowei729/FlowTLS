@@ -172,11 +172,12 @@ type Session struct {
 	onceHandshake sync.Once
 	// sni 是伪 ClientHello 携带的 SNI（不参与握手校验）。
 	sni string
-	// readDeadline 是读超时的绝对时刻（UnixNano），0 表示不超时。
+	// readDeadline 是可唤醒的读超时控制器。
 	//
-	// quic-go 靠 SetReadDeadline 驱动握手超时与 idle 超时，
-	// 空实现会让它永远不超时（DEVTIPS 里记录过：密码错误时永久挂起）。
-	readDeadline atomic.Uint64
+	// quic-go 靠 SetReadDeadline 驱动握手超时、idle 超时与关闭唤醒：
+	// 若只存原子时间戳，正在无超时阻塞或等待长 timer 的 ReadFrom 无法被
+	// 提前唤醒（SetReadDeadline(time.Now()) 失效）。
+	readDeadline deadlineSignal
 
 	// 收发缓冲复用（受 mu 保护）
 	wRecord []byte
@@ -225,39 +226,107 @@ func (timeoutError) Temporary() bool { return true }
 
 var _ net.Error = timeoutError{}
 
+// deadlineSignal 是零依赖、零值安全的可唤醒 deadline 控制器。
+//
+// 语义对齐 net.PacketConn.SetReadDeadline：调用 set(t) 设定或缩短截止时间时，
+// 会通过关闭内部 channel 立即唤醒正在阻塞的 ReadFrom；零值未初始化时懒创建
+// channel，避免单测手工构造 Session{} 时触发 close(nil) panic。
+type deadlineSignal struct {
+	mu    sync.Mutex
+	timer *time.Timer
+	ch    chan struct{}
+}
+
+func isClosedChan(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *deadlineSignal) ensureLocked() {
+	if d.ch == nil {
+		d.ch = make(chan struct{})
+	}
+}
+
+func (d *deadlineSignal) wait() <-chan struct{} {
+	d.mu.Lock()
+	d.ensureLocked()
+	ch := d.ch
+	d.mu.Unlock()
+	return ch
+}
+
+func (d *deadlineSignal) set(t time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.ensureLocked()
+	closed := isClosedChan(d.ch)
+	if t.IsZero() {
+		if closed {
+			d.ch = make(chan struct{})
+		}
+		return
+	}
+	if dur := time.Until(t); dur > 0 {
+		if closed {
+			d.ch = make(chan struct{})
+		}
+		cur := d.ch
+		d.timer = time.AfterFunc(dur, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.ch == cur && !isClosedChan(cur) {
+				close(cur)
+			}
+		})
+		return
+	}
+	// 截止时间已在过去：立即关闭通道唤醒正在阻塞的 ReadFrom。
+	if !closed {
+		close(d.ch)
+	}
+}
+
+func (d *deadlineSignal) stop() {
+	d.mu.Lock()
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.mu.Unlock()
+}
+
 // ReadFrom 读取一个 QUIC 数据报。
 //
 // 返回的 addr 恒为对端地址：伪造 TCP 是点对点的。
-// **必须实现 deadline**：quic-go 把握手超时、idle 超时都挂在
-// SetReadDeadline 上。
+// **必须实现可唤醒的 deadline**：quic-go 把握手超时、idle 超时和
+// 关闭取消都挂在 SetReadDeadline 上。
 func (s *Session) ReadFrom(p []byte) (int, net.Addr, error) {
-	// 快路径：已有数据就直接返回，避免每次读都创建 timer
+	dlCh := s.readDeadline.wait()
+	// 若 deadline 已到期，立刻返回超时（与 net.PacketConn 约定一致）。
+	if isClosedChan(dlCh) {
+		return 0, nil, timeoutError{}
+	}
+	// 快路径：已有数据就直接返回。
 	select {
 	case data := <-s.rx:
 		return s.finishRead(p, data), s.peerUDPAddr(), nil
 	default:
 	}
 
-	if dl := s.readDeadline.Load(); dl != 0 {
-		wait := time.Until(time.Unix(0, int64(dl)))
-		if wait <= 0 {
-			return 0, nil, timeoutError{}
-		}
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case data := <-s.rx:
-			return s.finishRead(p, data), s.peerUDPAddr(), nil
-		case <-timer.C:
-			return 0, nil, timeoutError{}
-		case <-s.closeCh:
-			return 0, nil, net.ErrClosed
-		}
-	}
-
 	select {
 	case data := <-s.rx:
 		return s.finishRead(p, data), s.peerUDPAddr(), nil
+	case <-dlCh:
+		return 0, nil, timeoutError{}
 	case <-s.closeCh:
 		return 0, nil, net.ErrClosed
 	}
@@ -376,10 +445,12 @@ func (s *Session) txLoop() {
 				break fill
 			}
 		}
-		if _, err := s.raw.SendBatch(batch, dst); err != nil {
+		sent, err := s.raw.SendBatch(batch, dst)
+		if sent > 0 {
+			s.pktsSent.Add(uint64(sent))
+		}
+		if err != nil {
 			s.noteSendError(err)
-		} else {
-			s.pktsSent.Add(uint64(len(batch)))
 		}
 		for _, p := range batch {
 			s.putTxBuf(p)
@@ -402,10 +473,12 @@ func (s *Session) flushTx(dst netip.Addr) {
 		if len(batch) == 0 {
 			return
 		}
-		if _, err := s.raw.SendBatch(batch, dst); err != nil {
+		sent, err := s.raw.SendBatch(batch, dst)
+		if sent > 0 {
+			s.pktsSent.Add(uint64(sent))
+		}
+		if err != nil {
 			s.noteSendError(err)
-		} else {
-			s.pktsSent.Add(uint64(len(batch)))
 		}
 		for _, p := range batch {
 			s.putTxBuf(p)
@@ -502,6 +575,7 @@ func (s *Session) Close() error {
 		s.startTx()
 		s.sendFIN()
 		s.closed.Store(true)
+		s.readDeadline.stop()
 		close(s.closeCh)
 		// 通知发送协程排空后退出，并等它把 FIN 发完（有上限，不无限等）。
 		close(s.txStop)
@@ -568,13 +642,9 @@ func (s *Session) SetDeadline(t time.Time) error {
 	return s.SetWriteDeadline(t)
 }
 
-// SetReadDeadline 设置读超时。零值表示不超时。
+// SetReadDeadline 设置读超时。零值表示不超时；过去时间立即唤醒阻塞中的 ReadFrom。
 func (s *Session) SetReadDeadline(t time.Time) error {
-	if t.IsZero() {
-		s.readDeadline.Store(0)
-		return nil
-	}
-	s.readDeadline.Store(uint64(t.UnixNano()))
+	s.readDeadline.set(t)
 	return nil
 }
 
@@ -662,31 +732,28 @@ type recvResult struct {
 
 // recvLoop 是收包协程：读原始帧 → 过滤 → 解密 → 投递（对应 Rust 收包线程）。
 //
-// Rust 侧顺序：`raw_recv.recv(&mut buf)` → `parse_frame` → 端口/IP 过滤 →
-// `pkt_tx.blocking_send((seq, flags, tsval, payload))`，
-// 而后由事件循环「一轮最多 256 帧」统一消化并做一次延迟确认。
-// 这里因为要先解密再交给 quic-go，所以把「解密」也放在本协程完成，
-// 但**收包的批量边界与延迟确认判定点严格照搬 Rust**。
+// 单一 socket 读取者原则：只有内部读协程访问 s.raw.Recv / recvBatch 并按序
+// 写入 frames，主循环只从 frames 排空（最多 maxRecvBatch 帧）。
+// 之前主循环在取完 1 帧后又直接调 s.raw.recvAvailable 读同一个 recvFD，
+// 会越过 frames 中已排队的帧造成大跨度乱序（触发 QUIC 虚假丢包重传），
+// 且在 WinDivert 下会并发覆写 lastAddr。
 func (s *Session) recvLoop() {
-	buf := make([]byte, recvBufSize)
-	// 批量收包的槽位：仅当 FLOWTLS_RECVMMSG=1 时分配（否则零内存开销）。
+	// 批量收包的槽位：仅当 FLOWTLS_RECVMMSG=1 时分配，由唯一读协程独占使用。
 	var slots *recvSlots
 	if recvBatchEnabled() {
 		slots = newRecvSlots()
 	}
-	// 纯 ACK 不能只在「下一个包到达」时才判断。
-	//
-	// 下载时服务端一次发来一批数据，客户端要回 TCP ACK，QUIC 才算得到 RTT。
-	// 原来 flushDelayedACK 只在 Recv 返回后调用。单个响应之后没有下一个包，
-	// ACK 就一直攒着，直到保活或下一次请求。抓包量到这段是 221ms，
-	// 而服务端自己从收到请求到发出响应只有 26ms（2026-11-14 两端对抓）。
-	// 这里用 5ms 把阻塞的 Recv 截断一次：没有新包也把已经到期的 ACK 发出去。
-	// fd 仍是阻塞的，超时由单独的计时器负责，不碰 socket 选项。
 	frames := make(chan recvResult, recvHandoffDepth)
 	go func() {
 		scratch := make([]byte, recvBufSize)
 		for {
+			if s.closed.Load() {
+				return
+			}
 			n, err := s.raw.Recv(scratch)
+			if errors.Is(err, errSocketClosed) || s.closed.Load() {
+				return
+			}
 			var frame []byte
 			if err == nil && n > 0 {
 				frame = make([]byte, n)
@@ -697,8 +764,51 @@ func (s *Session) recvLoop() {
 			case <-s.closeCh:
 				return
 			}
-			if s.closed.Load() {
-				return
+			if err != nil {
+				// 读失败短暂退避，避免异常 fd 空转刷 CPU。
+				select {
+				case <-time.After(10 * time.Millisecond):
+				case <-s.closeCh:
+					return
+				}
+				continue
+			}
+			// 若开启 recvmmsg 批量收包，在同一个读协程内顺序排空并送入 frames，
+			// 保证所有帧严格按内核到达顺序进入主循环。
+			if slots != nil {
+				for done := 1; done < maxRecvBatch; {
+					if s.closed.Load() {
+						return
+					}
+					cnt, berr := s.raw.recvBatch(slots)
+					if berr != nil {
+						if errors.Is(berr, errSocketClosed) || s.closed.Load() {
+							return
+						}
+						select {
+						case frames <- recvResult{err: berr}:
+						case <-s.closeCh:
+							return
+						}
+						break
+					}
+					if cnt == 0 {
+						break
+					}
+					for i := 0; i < cnt; i++ {
+						if slots.lens[i] <= 0 {
+							continue
+						}
+						f := make([]byte, slots.lens[i])
+						copy(f, slots.bufs[i][:slots.lens[i]])
+						select {
+						case frames <- recvResult{frame: f}:
+						case <-s.closeCh:
+							return
+						}
+					}
+					done += cnt
+				}
 			}
 		}
 	}()
@@ -728,89 +838,43 @@ func (s *Session) recvLoop() {
 			s.flushDelayedACK()
 			continue
 		}
-		n, err := len(res.frame), res.err
-		if n > 0 {
-			copy(buf[:n], res.frame)
-		}
-		if err != nil {
-			if s.closed.Load() {
+		if res.err != nil {
+			if s.closed.Load() || errors.Is(res.err, errSocketClosed) {
 				return
 			}
-			// 与 Rust 一致：读失败告警后退避 10ms，避免空转刷 CPU。
-			s.logger.Error("raw recv 失败: ", err)
-			time.Sleep(10 * time.Millisecond)
+			s.logger.Error("raw recv 失败: ", res.err)
 			continue
 		}
-		// 第一帧（阻塞取到的那一帧）
-		s.recvFrame(buf[:n])
-		// 把 socket 队列里已经到达的帧一起消化，最多再取 maxRecvBatch-1 帧
-		s.drainAvailable(buf, slots)
+		if len(res.frame) > 0 {
+			s.recvFrame(res.frame)
+		}
+		// 从 frames 顺序排空已到达的帧（绝不直接读 s.raw，避免乱序）。
+		s.drainFrames(frames)
 		// 一轮收包结束才判定一次延迟确认（对应 Rust 批末的 `due` 判定）
 		s.flushDelayedACK()
 	}
 }
 
-// drainAvailable 非阻塞地把已到达的帧取干并处理（每轮最多 maxRecvBatch 帧）。
-//
-// 两条路径，由 FLOWTLS_RECVMMSG 选择（默认逐帧）：
-//
-//	逐帧   i 次 recvfrom
-//	批量   ceil(i/8) 次 recvmmsg
-//
-// **主循环结构不变**：不论走哪条路，本函数都在处理完即返回，
-// 5ms 心跳（延迟确认的唯一发送机会）不受影响。
-// 这一点是上一轮把它误判成 RTT 恶化原因时没做对的地方——
-// 当时的顾虑是「批量会让主循环长时间不回到 select」，
-// 但真正的判据是「本函数有没有提前返回」，而不是「用了几个 syscall」。
-//
-// slots 为 nil（关闭批量）时走逐帧路径。
-func (s *Session) drainAvailable(buf []byte, slots *recvSlots) {
-	if slots != nil {
-		s.drainBatch(slots)
-		return
-	}
+// drainFrames 非阻塞地从 frames 通道顺序消化已到达的帧（每轮最多 maxRecvBatch 帧）。
+func (s *Session) drainFrames(frames <-chan recvResult) {
 	for i := 1; i < maxRecvBatch; i++ {
 		if s.closed.Load() {
 			return
 		}
-		n, ok, err := s.raw.recvAvailable(buf)
-		if err != nil {
-			if !s.closed.Load() {
-				s.logger.Error("raw recv 失败: ", err)
+		select {
+		case res := <-frames:
+			if res.err != nil {
+				if !s.closed.Load() && !errors.Is(res.err, errSocketClosed) {
+					s.logger.Error("raw recv 失败: ", res.err)
+				}
+				return
 			}
-			return
-		}
-		if !ok {
-			// 队列已空（或本帧被截断丢弃）：本轮结束
-			return
-		}
-		s.recvFrame(buf[:n])
-	}
-}
-
-// drainBatch 是批量版本的 drainAvailable。
-func (s *Session) drainBatch(slots *recvSlots) {
-	for done := 1; done < maxRecvBatch; {
-		if s.closed.Load() {
-			return
-		}
-		n, err := s.raw.recvBatch(slots)
-		if err != nil {
-			if !s.closed.Load() {
-				s.logger.Error("raw recv 失败: ", err)
+			if len(res.frame) > 0 {
+				s.recvFrame(res.frame)
 			}
+		default:
 			return
 		}
-		if n == 0 {
-			return // 队列已空：本轮结束
-		}
-		for i := 0; i < n; i++ {
-			if slots.lens[i] <= 0 {
-				continue // -1 = 超过槽位被截断（已计数）
-			}
-			s.recvFrame(slots.bufs[i][:slots.lens[i]])
-		}
-		done += n
 	}
 }
 
@@ -904,6 +968,14 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 		s.codec.MarkEstablished()
 		s.deliver(plain)
 	}
+}
+
+// hasPendingACK 返回本会话是否还有尚未确认的数据段（供 Listener 延迟确认集合判定）。
+func (s *Session) hasPendingACK() bool {
+	s.mu.Lock()
+	pending := s.ackPend > 0
+	s.mu.Unlock()
+	return pending
 }
 
 // flushDelayedACK 在一轮收包结束时判定一次延迟确认（对应 Rust 批末的 `due`）。

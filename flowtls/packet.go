@@ -497,7 +497,11 @@ func BuildPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seg TcpSeg) [
 	if len(seg.Options) != 0 {
 		optsLen = len(seg.Options)
 	}
-	out := make([]byte, 0, IPHdrLen+20+optsLen+len(seg.Payload))
+	ipHdrLen := IPHdrLen
+	if dstIP.Is6() && !dstIP.Is4In6() {
+		ipHdrLen = IPv6HdrLen
+	}
+	out := make([]byte, 0, ipHdrLen+20+optsLen+len(seg.Payload))
 	return BuildPacketInto(out, srcIP, dstIP, srcPort, dstPort, seg)
 }
 
@@ -522,10 +526,11 @@ func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint1
 	}
 	tcpLen := headerLen + len(seg.Payload)
 
-	// IPv6 判定用 Is6() && !Is4In6()：
-	// ::ffff:1.2.3.4 这种映射地址必须按 IPv4 处理，否则会写出
-	// 一个「目的地址其实是 v4」的 v6 包，到网关就被丢。
-	isV6 := dstIP.Is6() && !dstIP.Is4In6()
+	// IPv6 判定先统一 Unmap，避免 ::ffff:1.2.3.4 这种 4-in-6 地址走 IPv4 分支时
+	// 直接调用 As4() 触发 panic（netip.Addr.As4 仅接受纯 IPv4）。
+	srcIP = srcIP.Unmap()
+	dstIP = dstIP.Unmap()
+	isV6 := dstIP.Is6()
 	ipHdrLen := IPHdrLen
 	if isV6 {
 		ipHdrLen = IPv6HdrLen
@@ -552,7 +557,10 @@ func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint1
 		// 抄 IPv4 的写法会写出损坏的包。
 		src16 := srcIP.As16()
 		dst16 := dstIP.As16()
-		out[0] = 0x60                                        // 版本 6，无流量类别（TOS 等价位全 0，与普通站点流量一致）
+		out[0] = 0x60 // 版本 6，无流量类别（TOS 等价位全 0，与普通站点流量一致）
+		// 显式清零 Traffic Class 低 4 位与 Flow Label 20 位：
+		// out 是复用的缓冲，不覆写会残留上一次报文的脏字节。
+		out[1], out[2], out[3] = 0, 0, 0
 		binary.BigEndian.PutUint16(out[4:6], uint16(tcpLen)) // payload length
 		out[6] = 6                                           // next header = TCP
 		out[7] = 64                                          // hop limit，与 IPv4 的 TTL 64 对齐
@@ -567,7 +575,11 @@ func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint1
 		pseudoLen = 40
 	} else {
 		// ---- IPv4 头 ----
-		srcOct := srcIP.As4()
+		// 防御：若 srcIP 尚未纠正到同族，用零地址兜底而不是让 As4() panic。
+		var srcOct [4]byte
+		if srcIP.Is4() {
+			srcOct = srcIP.As4()
+		}
 		dstOct := dstIP.As4()
 		out[0] = 0x45 // 版本 4，头长 5*4=20
 		out[1] = 0    // TOS 普通
