@@ -42,7 +42,7 @@ import (
 // with error code 0」，随后新请求全部超时，而套接字队列是空的——
 // 数据堵在用户态队列里，内核侧看不出来。
 //
-// 16384 × 1332 ≈ 21.8MB，比 16MB 窗口多 36%。
+// 16384 × 1200 ≈ 19.6MB，比 16MB 窗口多 22%。
 // 客户端只有 1 条会话；服务端按会话计。
 // **不要照抄 Rust 的 8192**：Rust 侧 quinn 的窗口与这里不同。
 const rxQueueDepth = 16384
@@ -51,7 +51,8 @@ const rxQueueDepth = 16384
 //
 // 真实载荷通常更大，所以按它算出的容量是上界，
 // 拿去和接收窗口比不会把不够装误判成够装。
-const minQUICPayload = 1332
+// 必须与 quic/config.go 的 initialMTU（1200）保持一致。
+const minQUICPayload = 1200
 
 // RxQueueCapacity 返回收包队列能缓存的最大字节数。
 //

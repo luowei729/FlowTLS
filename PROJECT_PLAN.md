@@ -22,7 +22,7 @@ Go v1/v2 的失败不是个别 bug，而是**架构偏离**：
 2. **不自造机制**。不做 Probe、不做 suspectConn、不做发送队列、不做 Brutal、
    不做 BPF 过滤器、不做 conntrack 规则、不做额外重试层。
 3. **wire format 逐字节对齐**，用 `legacy-rust` 的冻结向量做门禁。
-4. **参数逐项照抄**：`wscale=9`、`initial_mtu=1332`、窗口 16MB/4MB、
+4. **参数逐项照抄**：`wscale=9`、`initial_mtu=1200`（rev.27 起；原 1332）、窗口 16MB/4MB、
    `keep_alive=10s`、`idle=30s`、`max_bidi=1024`、队列/水位常数。
 5. **每个 Go 函数必须能指出它对应 Rust 的哪个函数**。对不上就说明我在发明。
 
@@ -92,8 +92,8 @@ IPID_MARK              = 0xF100          packet.rs
 TS_OPT_LEN             = 12              packet.rs
 SYN 选项               MSS1460+SACK+TS+NOP+wscale9（20 字节）
 advertised_window      = clamp((16MB-unread)>>9, 1, 65535)
-initial_mtu            = 1332            quic/config.rs
-min_mtu                = 1332
+initial_mtu            = 1200            flowtls/quic/config.go（rev.27 起统一，原 1332）
+min_mtu                = 1200
 mtu_discovery          = off
 receive_window         = 16MB
 stream_receive_window  = 4MB
@@ -203,6 +203,22 @@ git show legacy-rust:src/client.rs | grep -oE '^(pub )?(async )?fn [a-z_0-9]+' |
 | P8 | 伪装站下沉到库 | **完成**（rev.23，见 §9.2） |
 | P9 | 第二轮核心传输层修复 + 「允许不安全」对齐 anytls | **完成**（rev.25，见 §9.3） |
 | P10 | 服务端地址族语义对齐 anytls（`0.0.0.0` 仅 v4、`::` 双栈） | **完成**（rev.26，见 §9.4） |
+| P11 | QUIC 载荷 MTU 统一降为 1200（IPv6 路径 MTU 黑洞修复） | **完成**（rev.27，见 §9.5） |
+
+### 9.5 rev.27 QUIC 载荷 MTU 统一降为 1200（2026-12-15）
+
+东京 IPv6 节点 FlowTLS 一直 QUIC 握手超时、IPv4 正常。双点抓包定位为**路径 MTU
+黑洞**：QUIC 初始 MTU 1332 在 IPv6 下的总包为 1454 字节，超过实测约 1400~1436 的
+路径 MTU 被静默丢弃；伪 TCP 无 PMTUD、不处理 ICMPv6 PTB，而普通内核 TCP 会自适应，
+因此伪站正常、隧道超时，容易误判为 IDC FortiGate 拦截。
+
+改动：`flowtls/quic/config.go` `initialMTU` 1332→1200（IPv4/IPv6 统一，总包
+1285/1305）；`flowtls/session.go` `minQUICPayload` 同步 1200；新增
+`SynOptionsFor` 按地址族选择 MSS（IPv4 1460 / IPv6 1440）；新增
+`TestSynOptionsForFamilyMSS`；同步 `docs/DESIGN.md`、`README.md`、`CHANGELOG.md`、
+`DEVTIPS.md` 第 187 条。
+
+真实链路验证：东京 IPv6 同端口，MTU 1332 握手超时，MTU 1200 建连 373ms、HTTP 200。
 
 ### 9.4 rev.26 服务端监听地址语义对齐 anytls（2026-12-15）
 
@@ -738,7 +754,7 @@ bytesLostMultiplier = 2
 
 | 参数 | 我们 | hy2 | 原因 |
 |---|---|---|---|
-| `InitialPacketSize` | **1332** | 默认 1280 | 外层封装固定 33 字节算出来的 |
+| `InitialPacketSize` | **1200** | 默认 1280 | rev.27 起统一取 RFC 9000 最小值，避开 IPv6 低 MTU 路径（原 1332 会被静默丢） |
 | `DisablePathMTUDiscovery` | **true** | false（Linux 开） | 跨境丢包被 BlackHoleDetector 误判打回 1200 |
 | `StreamReceiveWindow` | 4MB | 8MB | quinn 组装器 `MAX_CHUNKS=1024` 约束 |
 | `ConnReceiveWindow` | 16MB | 20MB | 同上 |
@@ -1087,6 +1103,7 @@ curl -k https://<server>:8443/
 | rev.24 | 核心传输层 15 项 Bug 修复（UDP deadline panic、流短写丢数据、32 位 Linux ABI、服务端 `flush set` 断流、双读乱序、延迟 ACK、握手包序/首包 `peerSeq`、Windows 发送并发等） | 正确性/稳定性修复，**无 wire format 变更**（2026-12-13） |
 | rev.25 | 第二轮传输层 12 项修复（UDP 域名、超 MTU 丢弃、首包多记录、Windows 握手包消费、SYN-ACK 标记校验等）+「允许不安全」按 anytls 定义真正接入证书校验 | 正确性修复；无 wire format 变更（2026-12-15） |
 | rev.26 | 服务端监听语义对齐 anytls：`0.0.0.0` 仅 IPv4、`::` 同时建 raw4+raw6 双栈；每 raw 独立读协程与按族回包；iptables 回落按实际启用族写入 | 功能/正确性修复；无 wire format 变更（2026-12-15） |
+| rev.27 | QUIC 载荷 MTU 统一 1332→1200（修复 IPv6 路径 MTU 黑洞导致的 QUIC 握手超时）；IPv4/IPv6 统一；SYN/SYN-ACK 按地址族 MSS（IPv4 1460 / IPv6 1440） | 正确性修复；无 wire format 变更；rev.26↔rev.27 可互通（2026-12-15） |
 
 ### 已确立的诊断判据（下次直接照用）
 
@@ -1113,8 +1130,9 @@ curl -k https://<server>:8443/
 
 `hk1→tk3` 的 IPv4 透明代理无法靠头字段识别绕过。当前验证过的方案是
 二层 GRE-over-IPv6 隧道（`ip6gretap`）+ tk3 `IPPROTO_RAW` 回包 + QUIC
-MTU 1200，隧道段 20.7MB / 23s、`lost=0`、RTT 48ms。落地需增加可选
-MTU 配置、tk3 第二监听、hk1 relay 隧道内 SNAT，并用 Windows 做最终验证。
+MTU 1200，隧道段 20.7MB / 23s、`lost=0`、RTT 48ms。rev.27 已把 QUIC
+MTU 统一为 1200，落地仅剩 tk3 第二监听、hk1 relay 隧道内 SNAT，并用 Windows
+做最终验证。
 
 ### 未做且不建议现在做的
 

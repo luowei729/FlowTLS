@@ -41,6 +41,29 @@ func TestSynOptionsLayout(t *testing.T) {
 	}
 }
 
+// TestSynOptionsForFamilyMSS 钉住按地址族选择的 MSS：
+// IPv4 1460（1500-20-20），IPv6 1440（1500-40-20）。
+// 之前 IPv6 也用 1460，与真实 IPv6 主机不符，是可识别的伪造指纹。
+func TestSynOptionsForFamilyMSS(t *testing.T) {
+	v4 := SynOptionsFor(netip.MustParseAddr("203.0.113.10"), 1, 0)
+	if !bytes.Equal(v4[0:4], []byte{0x02, 0x04, 0x05, 0xb4}) {
+		t.Fatalf("IPv4 的 MSS 应为 1460，得到 % x", v4[0:4])
+	}
+	v6 := SynOptionsFor(netip.MustParseAddr("2001:db8::1"), 1, 0)
+	if !bytes.Equal(v6[0:4], []byte{0x02, 0x04, 0x05, 0xa0}) {
+		t.Fatalf("IPv6 的 MSS 应为 1440，得到 % x", v6[0:4])
+	}
+	// 除 MSS 外其余选项必须一致（仅值字段不同）。
+	if !bytes.Equal(v4[4:], v6[4:]) {
+		t.Fatal("IPv4/IPv6 的 SACK、时间戳、wscale 选项必须一致")
+	}
+	// 4-in-6 地址也要按 IPv4 处理。
+	v4in6 := SynOptionsFor(netip.MustParseAddr("::ffff:203.0.113.10"), 1, 0)
+	if !bytes.Equal(v4in6[0:4], []byte{0x02, 0x04, 0x05, 0xb4}) {
+		t.Fatalf("4-in-6 地址的 MSS 应按 IPv4 处理（1460），得到 % x", v4in6[0:4])
+	}
+}
+
 // TestIPIDProgression 验证 IP ID 就是普通的每包递增计数器。
 //
 // **IP ID 不再承载任何标记**（标记已移到 TCP ISN，见 packet.go 的长注释）。

@@ -1,5 +1,57 @@
 # CHANGELOG
 
+## 2026-12-15 (北京时间) — 1.14.4-rev.27
+
+### 修复：QUIC 载荷 MTU 统一降为 1200（解决 IPv6 在低 MTU 路径 QUIC 握手超时）
+
+**wire format 未改动**（冻结向量门禁 `docs/interop_check.sh` 仍 PASS）。
+rev.26 ↔ rev.27 可互通：新端发出的包更小，旧端接收缓冲足够。
+
+#### 问题背景
+
+东京节点 IPv6 直连时 FlowTLS 一直 QUIC 握手超时，而 IPv4 正常。路由器与服务端双边
+抓包定位到根因是**路径 MTU 黑洞**：
+
+- QUIC 初始 MTU 1332 + 外层记录 33B + TCP 头 32B + IP 头（v4 20B / v6 40B）
+  得到总包 IPv4 1417 字节、IPv6 **1454 字节**；
+- 路由器→东京 IPv6 路径实测 MTU 约 1400~1436（ping 1428 通、1448 以上不通），
+  1454 字节的伪 TLS 数据段被路径静默丢弃；
+- 伪 TCP 层没有 PMTUD、也不处理 ICMPv6 Packet Too Big，所以握手永远停在
+  「SYN/SYN-ACK/ClientHello 已到、后续 AppData 丢光」；同端口普通内核 TCP（伪装站、
+  普通 HTTP）会自动降 MSS / 处理 ICMPv6 PTB，所以能通，很容易误判成 IDC 防火墙按
+  协议特征拦截。
+- IPv4 也存在 PPPoE（1492）、隧道、移动网络等低于 1500 的路径，1332 载荷产生的
+  1417 字节包同样有风险。
+
+#### 改动
+
+- **`flowtls/quic/config.go`**：`initialMTU` 从 1332 改为 **1200**（IPv4/IPv6 统一），
+  不再沿用 Rust 的 1332。新总包 IPv4 1285 字节 / IPv6 1305 字节；
+  `InitialPacketSize` 同步降为 1200；更新常量注释说明原因。
+- **`flowtls/session.go`**：`minQUICPayload` 同步 1332 → 1200（收包队列容量
+  16384 × 1200 ≈ 19.6MB，仍大于 16MB 连接级接收窗口）。
+- **`flowtls/packet.go`**：新增 `SynOptionsFor(dst netip.Addr, tsval, tsecr)`，
+  按目标地址族选 MSS：IPv4 1460、IPv6 **1440**（之前 IPv6 的 SYN/SYN-ACK 也填 1460，
+  与真实 IPv6 主机不符，属可识别指纹）。`SynOptions` 保留 IPv4 默认值给旧测试。
+- **`flowtls/client.go` / `flowtls/listener.go`**：SYN 与 SYN-ACK 改用
+  `SynOptionsFor` 传入对端地址。
+- **`flowtls/codec_bench_test.go`**：基准载荷 1332 → 1200 与 `initialMTU` 对齐；
+  `flowtls/quic/compat_old.go` 注释同步。
+- **测试**：新增 `TestSynOptionsForFamilyMSS`（IPv4 1460 / IPv6 1440 / 4-in-6 按 IPv4）。
+
+#### 验证
+
+- `flowtls` / `sing-box` 适配层 `go test -race`、`make platforms`（8 平台）、
+  `interop_check.sh`、`leak_check.sh`、`make verify` 全部 PASS；
+- 东京 IPv6 真实链路对比实验（同一服务端、同一端口）：QUIC MTU 1332 时握手超时，
+  抓包只收到 ClientHello；改为 MTU 1200 后建连 373ms、HTTP 200 正常。
+
+#### 影响
+
+单包有效载荷从 1332 降到 1200（约 -10%），相同吞吐下包数约 +11%；当前节点多为
+100~300Mbps，对 CPU 影响可忽略。统一 1200 同时覆盖 IPv4 的 PPPoE/隧道路径与
+`DEVTIPS.md` 第 173 条中 `hk1→tk3` IPv6 GRE 隧道方案对 MTU 1200 的硬要求。
+
 ## 2026-12-15 (北京时间) — 1.14.4-rev.26
 
 ### 修复：服务端监听地址语义与 anytls/sing-box 对齐（`0.0.0.0` 仅 IPv4、`::` 双栈）

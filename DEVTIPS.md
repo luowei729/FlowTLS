@@ -6,6 +6,58 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 187. IPv6 路径 MTU 小于 1500 时，QUIC MTU 1332 的包被静默丢弃（2026-12-15 06:50 北京时间，rev.27）
+
+东京节点（198.51.100.38 / IPv6 2001:db8:38e0:1:404a::a3）的 FlowTLS 一直 QUIC 握手
+超时，但同端口伪装站 HTTPS、普通 HTTP 的 IPv6 访问都正常；一度怀疑 IDC 的
+FortiGate Basic 识别了伪 TLS 特征。
+
+排查结果：**不是防火墙识别，是路径 MTU 黑洞**。
+
+### 实测证据
+
+1. 路由器 → 东京 IPv6 `8443`（FlowTLS）失败；东京侧 tcpdump 只看到
+   SYN / SYN-ACK / 527B 的伪 ClientHello，之后所有 1382B 的数据段**在到达网卡前
+   就被丢弃**；
+2. 同一条 IPv6 路径上普通 HTTP 上传/下载 100KB 正常（内核 TCP 会收到
+   ICMPv6 Packet Too Big 并自动降 MSS/MTU）；
+3. 从新的 `ftserver` 测试服务端换端口（19443）同样失败，排除端口与旧进程；
+4. 用 `ping -6 -s` 扫大小：到东京 v6 路径总长 1428 字节能过，1448/1454 不通
+   （大致 MTU 1400~1440）；
+5. 把 QUIC `InitialPacketSize` 临时改成 1200 后，同一服务端/同一端口：
+   建连 373ms、HTTP 200，抓包最大段 1250B（总包 1322B），完全正常。
+
+### 为什么 v4 通、v6 不通
+
+QUIC 载荷 MTU 1332 时：
+
+| | IPv4 | IPv6 |
+|---|---|---|
+| IP 头 | 20B | **40B** |
+| 外层记录（5+12+16） | 33B | 33B |
+| TCP 头（含 TS） | 32B | 32B |
+| 总包 | 1417B | **1454B** |
+
+IPv6 头多 20 字节，1454 超过路径 MTU 被静默丢弃。伪 TCP 没有 PMTUD、
+也不处理 ICMPv6 Packet Too Big，所以不会降包长；普通内核 TCP 会，因此同样路径
+普通流量正常 —— 这就是误判成 FortiGate 拦截的原因。
+
+### 修法（rev.27）
+
+- `flowtls/quic/config.go` 的 `initialMTU` 从 1332 改为 **1200**（RFC 9000 最小初始
+  包长，IPv4/IPv6 统一）；新总包 1285/1305 字节；
+- `flowtls/session.go` 的 `minQUICPayload` 同步 1200（队列容量 16384×1200≈19.6MB
+  仍大于 16MB 接收窗口）；
+- 新增 `SynOptionsFor` 按地址族设置 MSS（IPv4 1460 / IPv6 1440）。
+
+### 排查判据（下次照用）
+
+- 节点「v4 通、v6 超时」先不要怀疑防火墙：对比两边 IP 头长度差（+20B），
+  在客户端侧抓 FlowTLS 数据段长度，超过路径 MTU 就会被静默丢；
+- 用 `ping -6 -s <payload>` 从客户端扫到服务端，快速确认路径 MTU 是否小于 1454；
+- 服务端侧的 `tcpdump` 只看到 ClientHello 看不到后续 AppData，且普通 HTTPS 同时
+  正常，基本就是路径 MTU 而不是 IDC DPI。
+
 ## 186. 服务端 `0.0.0.0` 只建 v4 raw 而 nft 双栈 DROP，IPv6 永远卡在 SYN（2026-12-15 04:25 北京时间，rev.26）
 
 洛杉矶节点（V2bX）的 flowtls 配 `ListenIP: "0.0.0.0"`，IPv6 客户端连它完全不通，

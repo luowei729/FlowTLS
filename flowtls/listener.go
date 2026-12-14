@@ -1068,7 +1068,8 @@ func (l *Listener) handleSYN(client netip.AddrPort, p ParsedPacket, isnMark uint
 	if p.HasTS {
 		tsecr = p.TSVal
 	}
-	opts := SynOptions(ts, tsecr)
+	// SYN-ACK 的 MSS 按客户端地址族取（IPv4 1460 / IPv6 1440）。
+	opts := SynOptionsFor(client.Addr(), ts, tsecr)
 	// 回包走与客户端地址族匹配的 raw 通道；双栈时 v4/v6 必须各用各的 fd。
 	raw := l.rawFor(client.Addr())
 	if raw == nil {

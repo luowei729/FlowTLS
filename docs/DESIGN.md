@@ -26,7 +26,7 @@ IP 头(20) | TCP 头(20) | 17 03 03 | len(2) | nonce(12) | AES-128-GCM(QUIC 数�
   字节，再换算回未缩放值，空载 32768）——恒为 65535 是明显的伪造特征。
 - IP ID 是每会话的**随机起始值 + 每包递增**，不承载任何标记（真实 Linux 用
   per-destination 计数器）。早期「IP ID 在 `0xF100~0xF1FF` 内递增」已废弃。
-- 后续包每包额外开销 37 字节，首包 54 字节；QUIC 初始 MTU 1332，加上外层后总包约 1417/1434，仍不分片。
+- 后续包每包额外开销 37 字节，首包 54 字节；QUIC 载荷 MTU 统一为 1200，加上外层后总包 IPv4 约 1285 / IPv6 约 1305，仍不分片（伪 TCP 不做 PMTUD，需低于路径常见 MTU 1400~1436）。
 - **首包头只在鉴权完成前携带**：客户端在收到服务端第一个能解开的包之前，每个包都带
   `ver + authID`（QUIC Initial 丢包重传时仍能被服务端识别）；确认可达后不再携带。
   服务端方向从不携带。
@@ -341,7 +341,7 @@ UDP 不走 QUIC 流，走 **RFC 9221 DATAGRAM 扩展**。设计目标是与 hyst
 | 客户端 QUIC 发送 | `datagrams().send(pkt, drop=true)`，缓冲满丢最旧 |
 | 服务端上行 | `to_target.try_send()`，通道满即丢 |
 | 服务端回程 | `action_tx.try_send()`，主循环跟不上即丢 |
-| 超过 `datagrams().max_size()`（约 1200B） | 直接丢，不分片 |
+| 超过 `datagrams().max_size()`（MTU 1200 下约 1060B） | 直接丢，不分片 |
 
 `drop=true` 的语义是「丢掉还在本地排队、未被 `poll_transmit` 取走的包」，
 已经进 QUIC 状态机的包不会被挤掉。
@@ -360,7 +360,7 @@ UDP 不走 QUIC 流，走 **RFC 9221 DATAGRAM 扩展**。设计目标是与 hyst
 **零影响**。datagram 是 QUIC 帧类型，与 stream 数据共用同一个 QUIC 包，
 外层 FakeTCP / AEAD / 批量发送路径一行都没改。单包上限由
 `conn.datagrams().max_size()` 每包检查（等于 `path MTU - 1RTT overhead - 帧头`，
-当前 MTU 1332 下约 1200 字节）。
+当前 MTU 1200 下约 1060 字节）。
 
 ## 7. 流控与背压
 
@@ -440,7 +440,8 @@ quinn-proto 的接收组装器有硬编码常量 `MAX_CHUNKS = 1024`，
 - 新连接：`endpoint.accept(incoming, now, &mut buf, Some(server_config))`
 - 出向：`conn.poll_transmit(now, 32, &mut buf)`，**每次循环前 buf.clear()**
 - 定时器：`conn.poll_timeout()` + `conn.handle_timeout(now)`
-- 传输参数：`initial_mtu 1332`、`receive_window 16MB`、`stream_receive_window 4MB`、
+- 传输参数：`initial_mtu 1200`（rev.27 起；Rust 原值 1332 在低 MTU IPv6 路径
+  会被静默丢弃）、`receive_window 16MB`、`stream_receive_window 4MB`、
   `send_window max_cwnd×2`、`keep_alive 10s`、`max_idle_timeout 30s`、ACK 频率 5ms、
   `datagram_receive_buffer_size 1MB`
 - UDP：`conn.datagrams().send(bytes, drop=true)` / `.recv()` / `.max_size()`

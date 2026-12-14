@@ -373,6 +373,8 @@ func writeTSOption(dst []byte, tsval, tsecr uint32) {
 // SynOptions 构造 SYN / SYN-ACK 的 TCP 选项（20 字节，与真实 Linux 开启
 // 时间戳后完全一致）：MSS 1460 + SACK permitted + TS + NOP + wscale 9。
 //
+// 地址族相关的 MSS 请用 SynOptionsFor；本函数保留给 IPv4 默认值与既有测试。
+//
 // 字节布局（相对选项起点）：
 //
 //	 0..4   02 04 05 b4             MSS 1460
@@ -392,6 +394,20 @@ func SynOptions(tsval, tsecr uint32) [20]byte {
 	o[17] = 0x03 // wscale kind
 	o[18] = 0x03 // wscale len = 3
 	o[19] = WScale
+	return o
+}
+
+// SynOptionsFor 按目标地址族构造 SYN / SYN-ACK 选项。
+//
+// IPv4 的最大段长是 1500 - 20(IP) - 20(TCP) = 1460；
+// IPv6 是 1500 - 40(IPv6) - 20(TCP) = 1440。
+// 之前 IPv6 的 SYN-ACK 也填 1460，与真实 IPv6 主机不符，可作为伪造特征被识别。
+func SynOptionsFor(dstIP netip.Addr, tsval, tsecr uint32) [20]byte {
+	o := SynOptions(tsval, tsecr)
+	if dstIP.Unmap().Is6() {
+		// MSS 占选项前 4 字节：kind=2, len=4, 值(2 字节)
+		binary.BigEndian.PutUint16(o[2:4], 1440)
+	}
 	return o
 }
 

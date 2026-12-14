@@ -195,7 +195,8 @@ func (s *Session) exchangeSYN(ctx context.Context) error {
 	s.ipid = NextIPID(s.ipid)
 	s.mu.Unlock()
 
-	opts := SynOptions(tsval, 0)
+	// SYN 的 MSS 按目标地址族取（IPv4 1460 / IPv6 1440）。
+	opts := SynOptionsFor(s.peer.Addr(), tsval, 0)
 	syn := BuildPacket(s.raw.localIP, s.peer.Addr(), s.localPort, s.remotePort, TcpSeg{
 		Seq:   s.synISN,
 		Ack:   0,
@@ -237,7 +238,7 @@ func (s *Session) exchangeSYN(ctx context.Context) error {
 			s.ipid = NextIPID(s.ipid)
 			s.mu.Unlock()
 
-			opts := SynOptions(tsval, 0)
+			opts := SynOptionsFor(s.peer.Addr(), tsval, 0)
 			syn := BuildPacket(s.raw.localIP, s.peer.Addr(), s.localPort, s.remotePort, TcpSeg{
 				Seq:     s.synISN,
 				Flags:   TCPSYN,

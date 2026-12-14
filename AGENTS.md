@@ -284,6 +284,13 @@ sudo ./dist/sing-box-1.14.4-rev.1-linux-amd64 run -c client.json   # 客户端
   （不做 NDP 邻居发现），因此吞吐低于 IPv4 的 AF_PACKET 路径；
   带扩展头的 IPv6 报文一律不解析（本协议从不发送扩展头）。
   分流机制不变：ISN 标记在 TCP 头里，与 IP 版本无关。
+- **内层 QUIC 载荷 MTU 统一为 1200（IPv4/IPv6 共用），不要改回 1332**：
+  伪 TCP 层没有 PMTUD、也不处理 ICMPv6 Packet Too Big。IPv6 路径实测 MTU
+  常见 1400~1436，1332 载荷加外层 33B + IPv6 头 40B + TCP 头 32B = 1454B
+  会被路径静默丢弃，现象是「IPv4 通、IPv6 一直 QUIC 握手超时」；IPv4 也有
+  PPPoE/隧道/移动网络低于 1500 的路径。1200 是 RFC 9000 最小初始包长，
+  IPv4/IPv6 总包分别 1285/1305。SYN/SYN-ACK 的 MSS 按地址族取（v4 1460 /
+  v6 1440，见 `SynOptionsFor`）。详见 `DEVTIPS.md` 第 187 条。
 - **平台支持**：Linux 是唯一「完整验证」的目标；Windows 走 WinDivert 驱动，
   **代码从未在真机上跑过**——只有交叉编译和过滤器编码的字节级单测通过。
   首次部署必须按 `PROJECT_PLAN.md` §W9 的手工清单验证（管理员权限、

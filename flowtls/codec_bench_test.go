@@ -20,8 +20,8 @@ package flowtls
 // # 读法
 //
 // 每个 op 是「一次 Seal + 一次 Open」（即一个数据报的完整收发加解密）。
-// 1332 字节是 QUIC 载荷 MTU（见 quic/config.go 的 initialMTU），
-// ns/op 除以 1332 即为单核可处理的字节速率上限。
+// 1200 字节是 QUIC 载荷 MTU（见 quic/config.go 的 initialMTU），
+// ns/op 除以 1200 即为单核可处理的字节速率上限。
 //
 // 100 Mbps 单向 = 约 9400 pps。若 ns/op 是 1000，那么单向加密占约 0.94% 单核；
 // 若 ns/op 是 10000（10µs），则占约 9.4%——**这个量级才值得优化**。
@@ -40,7 +40,7 @@ import (
 )
 
 // benchPayloadSize 与 quic/config.go 的 initialMTU 对齐。
-const benchPayloadSize = 1332
+const benchPayloadSize = 1200
 
 // newBenchPayload 造一块伪随机明文（避免全零被某些实现特殊优化）。
 func newBenchPayload() []byte {

@@ -317,7 +317,7 @@ func TestListenFamiliesMatchesAnytls(t *testing.T) {
 		{"127.0.0.1", true, false},
 		{"203.0.113.10", true, false},
 		{"::1", false, true},
-		{"2607:9d00:2000:3e8::1", false, true},
+		{"2001:db8:3e8::1", false, true},
 	}
 	for _, tc := range cases {
 		addr := netip.MustParseAddr(tc.addr)

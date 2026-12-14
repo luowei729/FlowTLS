@@ -26,10 +26,15 @@ const ALPN = "flowtls"
 const (
 	// initialMTU 是 QUIC 载荷 MTU。
 	//
-	// 跨境路径实测 MTU ≥ 1428，QUIC 载荷取 1332：
-	// 外层 33 字节（5 记录头 + 12 nonce + 16 tag）+ IP 20 + TCP 32
-	// （含 12 字节时间戳选项）= 总包 1417 字节，留有余量。
-	initialMTU = 1332
+	// **统一取 1200（IPv4 / IPv6 共用）**：外层 33 字节（5 记录头 + 12 nonce +
+	// 16 tag）+ IP 头 20/40 + TCP 32（含 12 字节时间戳选项）= 总包 1285/1305。
+	//
+	// 不能取 1332：IPv6 路径实测 MTU 约 1400~1436（移动网络 / 境外链路常见
+	// 1320~1400），1332 产生的 IPv6 总包 1454 字节会被路径静默丢弃，而伪 TCP
+	// 层没有 PMTUD 也不会处理 ICMPv6 Packet Too Big，表现为 QUIC 握手超时。
+	// IPv4 也存在 PPPoE(1492) / 隧道 / 移动网络等低于 1500 的路径，统一 1200
+	// 是 RFC 9000 允许的最小初始包长，能穿过绝大多数正常路径。
+	initialMTU = 1200
 
 	// maxIdleTimeout：空闲 30 秒断开。与 Rust `max_idle_timeout(30s)` 一致。
 	maxIdleTimeout = 30 * time.Second
@@ -146,7 +151,8 @@ func baseConfig() *quicgo.Config {
 		//
 		// 我们的路径 MTU 是自己说了算的：外层封装固定、头部长度固定。
 		DisablePathMTUDiscovery: true,
-		// InitialPacketSize 与 Rust 的 initial_mtu(1332) 逐字节对齐。
+		// InitialPacketSize 统一取 1200：兼顾 IPv6 低 MTU 路径与 IPv4 隧道路径，
+		// 不再沿用 Rust 的 1332（IPv6 上会生成超路径 MTU 的包被静默丢弃）。
 		InitialPacketSize: initialMTU,
 		// MaxIdleTimeout / KeepAlivePeriod 与 Rust 一致。
 		MaxIdleTimeout:  maxIdleTimeout,
