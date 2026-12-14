@@ -126,11 +126,21 @@ local function build(szType, content, result, H)
         -- 变成「已填写但为空」，而 flowtls_outbound 只对存在的键做转换，
         -- 不写键才能正确继承核心默认值（例如带宽默认 1000 Mbps）。
 
-        -- SNI 只影响伪 ClientHello 的外观，不参与任何校验
+        -- SNI 同时用于伪 ClientHello 外观与内层 QUIC 证书校验的 ServerName
         if params.sni and params.sni ~= "" then
                 result.sni = params.sni
         elseif params.peer and params.peer ~= "" then
                 result.sni = params.peer
+        end
+
+        -- 允许不安全：定义与 v2board anytls 的 insecure 完全一致
+        --   1 = 是：不校验服务端证书（自签名证书场景）
+        --   0 = 否：要求校验证书
+        -- 缺失不写键：继承核心历史默认（不校验），兼容旧链接。
+        if params.insecure == "1" or params.insecure == "0" then
+                result.insecure = params.insecure
+        elseif params.allow_insecure == "1" or params.allow_insecure == "0" then
+                result.insecure = params.allow_insecure
         end
 
         -- 三次握手：symbolic（默认）/ none。

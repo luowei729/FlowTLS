@@ -195,8 +195,20 @@ type FlowTLSOutboundOptions struct {
 	// bool 零值是 false，若写成 `Handshake bool`，默认行为就变成「关闭握手」，
 	// 而正确默认是**开启**——严格 NAT/状态防火墙只放行握手完成的流量。
 	Handshake string `json:"handshake,omitempty"`
-	// SNI 对应 Rust `sni`，只影响伪 ClientHello 的外观，不参与握手校验。
+	// SNI 对应 Rust `sni`，作用于两处：
+	//   - 伪 ClientHello 的 server_name 扩展（外观）；
+	//   - 内层 QUIC TLS 证书校验的 ServerName（当 Insecure=false 时）。
+	// 因此它应当填证书上的域名，不必等于 server 地址。
 	SNI string `json:"sni,omitempty"`
+	// Insecure 控制内层 QUIC TLS 是否校验证书，语义与 anytls 的 tls.insecure
+	// 完全一致：
+	//   - true  = 允许不安全 / 不校验证书（自签证书场景，面板选「是」）
+	//   - false = 要求校验证书（面板选「否」）
+	//
+	// 用指针区分「未填」与「显式 false」：未填（nil）时保持历史默认
+	// （不校验证书），避免旧 sing-box 配置升级后连自签服务端突然失败；
+	// 面板与订阅插件会始终下发显式 true/false。
+	Insecure *bool `json:"insecure,omitempty"`
 	// UpMbps / DownMbps 与入站同名，含义见入站注释。
 	// 客户端的 UpMbps 是上传速率，DownMbps 是下载速率。
 	UpMbps   int `json:"up_mbps,omitempty"`

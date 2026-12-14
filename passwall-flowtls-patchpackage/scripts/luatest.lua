@@ -225,7 +225,7 @@ ok(found, "协议下拉框里已加入 FlowTLS")
 -- 自定义字段里已经没有 source_port / ip_id_mark / iptables_mode
 -- （三者都改为核心自动处理），剩下的字段都要挂 flowtls 依赖，
 -- 否则选其它协议时会全部露出
-local mine = { "sni", "handshake", "up_mbps", "down_mbps", "udp_enabled" }
+local mine = { "sni", "insecure", "handshake", "up_mbps", "down_mbps", "udp_enabled" }
 for _, n in ipairs(mine) do
 	local o = sec.fields[n]
 	ok(o ~= nil and o.option == "singbox_" .. n,
@@ -331,6 +331,17 @@ local flow3 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "84
 ok(flow3.udp_enabled == true, "udp_enabled=1 → 显式开启")
 ok(flow3.source_port == nil, "旧配置里的 source_port 已被清除")
 ok(flow3.up_mbps == nil, "空串不产生 0 值字段")
+
+-- 允许不安全：与 anytls 语义一致，1=不校验证书，0=校验证书，留空不写字段
+local flow4 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "8443",
+        password = "pw", insecure = "1" }, "n4")
+ok(flow4.insecure == true, "insecure=1 → true（不校验证书）")
+local flow5 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "8443",
+        password = "pw", insecure = "0" }, "n5")
+ok(flow5.insecure == false, "insecure=0 → false（要求校验证书）")
+local flow6 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "8443",
+        password = "pw" }, "n6")
+ok(flow6.insecure == nil, "insecure 留空 → 不输出字段（继承核心默认）")
 
 -- 非 flowtls 必须逐字节等价
 local other = gen(nil, { protocol = "hysteria2", address = "198.51.100.1", port = "443" }, "n4")

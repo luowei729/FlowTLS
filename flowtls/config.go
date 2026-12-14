@@ -45,7 +45,9 @@ type ClientConfig struct {
 	Server netip.AddrPort
 	// Password 是外层 AEAD 的密钥来源。
 	Password string
-	// SNI 只影响伪 ClientHello 的外观，不参与握手校验。
+	// SNI 用于伪 ClientHello 的 server_name 扩展；sing-box 适配层在
+	// 内层 QUIC TLS 要求校验证书（insecure=false）时也用它作为 ServerName。
+	// 协议层自己不做证书校验（安全由外层 AEAD 保证）。
 	SNI string
 	// SourcePort 是客户端源端口。**0 表示自动分配**（推荐）。
 	//
@@ -320,8 +322,14 @@ func (s *ServerConfig) ISNMarks() []uint16 {
 	}
 	passwords, err := NormalizePasswords(s.Password, s.Passwords, nil)
 	if err != nil || len(passwords) == 0 {
-		// Validate 已校验过，这里只保证不返回空集。
-		return []uint16{DeriveISNMark(defaultISNMarkSeed)}
+		// 空凭据（DynamicUsers 启动窗口，或 Register 意外失败）：
+		// 返回空集而**不是公开可推导的兜底标记**。
+		//
+		// 兜底 seed 写在开源代码里，等于公开指纹：面板动态用户模式下
+		// 启动到 AddUsers 之间会把该标记写进 nft 并接受其 SYN，
+		// 任何知道仓库的人都能探测到；空集则「谁都不认」，直到 AddPasswords
+		// 重新刷新真实标记。
+		return nil
 	}
 	out := make([]uint16, 0, len(passwords))
 	seen := make(map[uint16]struct{}, len(passwords))
@@ -335,9 +343,3 @@ func (s *ServerConfig) ISNMarks() []uint16 {
 	}
 	return out
 }
-
-// defaultISNMarkSeed 是 NormalizePasswords 意外失败时的派生源。
-//
-// 不直接用常量标记：常量会让「凭据配置错误」的部署与「某个用了
-// 这串字面量的部署」共享标记，等于把兜底路径变成公开指纹。
-const defaultISNMarkSeed = "flowtls-default-isn-mark"

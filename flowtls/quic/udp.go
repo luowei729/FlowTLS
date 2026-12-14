@@ -20,11 +20,15 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	quicgo "github.com/sagernet/quic-go"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
 
 	"github.com/luowei729/flowtls"
@@ -41,15 +45,20 @@ const udpRxQueueDepth = 256
 
 // udpPacket 是合并下行队列里的一帧。
 type udpPacket struct {
-	from net.Addr
+	// dest 是该下行包所属会话的目标地址。
+	//
+	// **必须存 Socksaddr 而不是 net.UDPAddr**：域名目标（如 DNS-over-UDP）
+	// 需要原样回传给 sing-box 的 ReadPacket，转成 UDPAddr 会丢掉 Fqdn，
+	// 后续回包写回时就会变成非法地址（WritePacket/WriteTo 直接失败）。
+	dest M.Socksaddr
 	data []byte
 }
 
 // udpSession 是「本地 relay + 目标地址」映射出来的一条会话。
 type udpSession struct {
 	id uint32
-	// from 是该会话的下行源地址（ReadFrom 回报给调用方，恒非 nil）。
-	from net.Addr
+	// dest 是该会话的目标地址（保留域名，作为下行源地址回传）。
+	dest M.Socksaddr
 	// targetFrame 是目标地址帧（不含长度前缀），每个上行包都要带。
 	targetFrame []byte
 	// sink 是本会话所属 udpConn 的合并下行队列。
@@ -69,10 +78,10 @@ type udpSession struct {
 type udpConn struct {
 	client *Client
 
-	// defaultFrame / defaultFrom 来自 ListenPacket 的初始目标，
-	// 供 addr 为 nil 的 WriteTo 使用。
-	defaultFrame []byte
-	defaultFrom  net.Addr
+	// defaultFrame / defaultTarget 来自 ListenPacket 的初始目标，
+	// 供 addr 为 nil 的 WriteTo/WritePacket 使用。
+	defaultFrame  []byte
+	defaultTarget M.Socksaddr
 
 	mu       sync.Mutex
 	sessions map[string]*udpSession // key = 目标地址帧
@@ -85,7 +94,15 @@ type udpConn struct {
 	closed atomic.Bool
 }
 
-var _ net.PacketConn = (*udpConn)(nil)
+// 同时钉住标准库 PacketConn 与 sing-box 的 NetPacketConn：
+//
+// 少了 ReadPacket/WritePacket 时，sing-box 的 bufio.NewPacketConn 会退化成
+// ExtendedPacketConn，把 M.Socksaddr 转成 *net.UDPAddr（域名 Fqdn 丢失），
+// 于是域名 UDP 目标必然报「地址帧格式错误」，一个包就关掉整条 UDP 中继。
+var (
+	_ net.PacketConn  = (*udpConn)(nil)
+	_ N.NetPacketConn = (*udpConn)(nil)
+)
 
 // ListenPacket 建立一条 UDP 中继，返回可直接当 net.PacketConn 使用的对象。
 //
@@ -96,21 +113,26 @@ func (c *Client) ListenPacket(ctx context.Context, target string, port uint16) (
 	if c.conn == nil {
 		return nil, ErrNoSession
 	}
-	frame, err := encodeTargetFrame(target, port)
+	// 目标统一解析成 Socksaddr：保留域名（不本地解析），
+	// 这样上行地址帧与下行回包地址都能原样带回域名。
+	dest := M.ParseSocksaddrHostPort(target, port).Unwrap()
+	if !dest.IsValid() {
+		return nil, flowtls.ErrBadAddress
+	}
+	frame, err := encodeSocksaddrFrame(dest)
 	if err != nil {
 		return nil, err
 	}
 	// 父 ctx 取 QUIC 连接：连接断了所有会话自动作废，不需要额外通知。
 	parentCtx, parentCancel := context.WithCancelCause(c.conn.Context())
 	u := &udpConn{
-		client:       c,
-		defaultFrame: frame,
-		// 域名目标同样保留非 nil 的 net.Addr，避免 ReadFrom 返回 nil 源地址。
-		defaultFrom: addrForLog(target, port),
-		sessions:    make(map[string]*udpSession),
-		rx:          make(chan udpPacket, udpRxQueueDepth),
-		ctx:         parentCtx,
-		cancel:      parentCancel,
+		client:        c,
+		defaultFrame:  frame,
+		defaultTarget: dest,
+		sessions:      make(map[string]*udpSession),
+		rx:            make(chan udpPacket, udpRxQueueDepth),
+		ctx:           parentCtx,
+		cancel:        parentCancel,
 		// 必须调用 pipe.MakeDeadline() 初始化内部 cancel 通道：
 		// 零值 Deadline 的 cancel 为 nil，SetReadDeadline 触发超时时会 close(nil) panic。
 		readDeadline: pipe.MakeDeadline(),
@@ -123,16 +145,23 @@ func (c *Client) ListenPacket(ctx context.Context, target string, port uint16) (
 	return u, nil
 }
 
-// encodeTargetFrame 生成不含长度前缀的地址帧（UDP 上行用它）。
-func encodeTargetFrame(target string, port uint16) ([]byte, error) {
-	if a, err := netip.ParseAddr(target); err == nil {
-		return flowtls.EncodeAddressFrame(netip.AddrPortFrom(a.Unmap(), port))
+// encodeSocksaddrFrame 生成不含长度前缀的地址帧（UDP 上行用它）。
+//
+// 域名的场景不能先解析成 IP：FlowTLS 的设计是「域名原样传给服务端解析」，
+// 客户端本地解析会泄漏 DNS 并破坏该语义。
+func encodeSocksaddrFrame(dest M.Socksaddr) ([]byte, error) {
+	dest = dest.Unwrap()
+	if dest.IsIP() {
+		return flowtls.EncodeAddressFrame(netip.AddrPortFrom(dest.Addr, dest.Port))
 	}
-	return flowtls.EncodeDomainFrame(target, port)
+	if dest.Fqdn == "" {
+		return nil, flowtls.ErrBadAddress
+	}
+	return flowtls.EncodeDomainFrame(dest.Fqdn, dest.Port)
 }
 
 // sessionFor 取得（必要时创建）某个目标对应的会话。
-func (u *udpConn) sessionFor(frame []byte, from net.Addr) *udpSession {
+func (u *udpConn) sessionFor(frame []byte, dest M.Socksaddr) *udpSession {
 	key := string(frame)
 
 	u.mu.Lock()
@@ -150,7 +179,7 @@ func (u *udpConn) sessionFor(frame []byte, from net.Addr) *udpSession {
 	sessCtx, sessCancel := context.WithCancelCause(u.ctx)
 	s := &udpSession{
 		id:          id,
-		from:        from,
+		dest:        dest,
 		targetFrame: frame,
 		sink:        u.rx,
 		ctx:         sessCtx,
@@ -236,7 +265,7 @@ func (c *Client) dispatchDatagrams() {
 		copy(buf, payload)
 		s.lastUsed.Store(time.Now().UnixNano())
 		select {
-		case s.sink <- udpPacket{from: s.from, data: buf}:
+		case s.sink <- udpPacket{dest: s.dest, data: buf}:
 		case <-s.ctx.Done():
 			// 会话已关：丢弃（UDP 语义）
 		default:
@@ -246,16 +275,46 @@ func (c *Client) dispatchDatagrams() {
 	}
 }
 
+// socksaddrToNetAddr 把 Socksaddr 转成 net.Addr。
+//
+// IP 目标返回 *net.UDPAddr（兼容期望 UDPAddr 的调用方），
+// 域名目标返回 Socksaddr 本身（实现 net.Addr，String() 为 host:port），
+// 不能返回 UDPAddr —— 那会把 Fqdn 丢掉。
+func socksaddrToNetAddr(dest M.Socksaddr) net.Addr {
+	dest = dest.Unwrap()
+	if dest.IsIP() {
+		return dest.UDPAddr()
+	}
+	return dest
+}
+
 // ReadFrom 实现 net.PacketConn。
 func (u *udpConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case pkt := <-u.rx:
 		n := copy(p, pkt.data)
-		return n, pkt.from, nil
+		return n, socksaddrToNetAddr(pkt.dest), nil
 	case <-u.ctx.Done():
 		return 0, nil, net.ErrClosed
 	case <-u.readDeadline.Wait():
 		return 0, nil, os.ErrDeadlineExceeded
+	}
+}
+
+// ReadPacket 实现 sing-box 的 N.PacketReader。
+//
+// 用 Socksaddr 直接返回目标地址，保留域名（见 udpPacket.dest 的说明）。
+func (u *udpConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	select {
+	case pkt := <-u.rx:
+		if _, err := buffer.Write(pkt.data); err != nil {
+			return M.Socksaddr{}, err
+		}
+		return pkt.dest, nil
+	case <-u.ctx.Done():
+		return M.Socksaddr{}, net.ErrClosed
+	case <-u.readDeadline.Wait():
+		return M.Socksaddr{}, os.ErrDeadlineExceeded
 	}
 }
 
@@ -280,6 +339,27 @@ func (u *udpConn) LocalAddr() net.Addr {
 	return nil
 }
 
+// WritePacket 实现 sing-box 的 N.PacketWriter。
+//
+// 这是 sing-box 路由层实际调用的入口：它携带 M.Socksaddr，域名目标
+// 不会被转成 *net.UDPAddr（否则 Fqdn 丢失，必然失败）。
+func (u *udpConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	// 所有权归写方：与 sing-box 其它 PacketWriter 一致，无论成功失败都释放缓冲。
+	defer buffer.Release()
+	if u.closed.Load() {
+		return net.ErrClosed
+	}
+	dest := destination.Unwrap()
+	if !dest.IsValid() {
+		dest = u.defaultTarget
+	}
+	frame, err := encodeSocksaddrFrame(dest)
+	if err != nil {
+		return err
+	}
+	return u.write(frame, dest, buffer.Bytes())
+}
+
 // WriteTo 发送一个 UDP 数据报。
 //
 // addr 允许为 nil（沿用 ListenPacket 时给的目标），也允许指定不同目标：
@@ -289,47 +369,48 @@ func (u *udpConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if u.closed.Load() {
 		return 0, net.ErrClosed
 	}
-	frame := u.defaultFrame
-	from := u.defaultFrom
+	dest := u.defaultTarget
 	if addr != nil {
-		ap, ok := addrPortOf(addr)
+		d, ok := addrToTarget(addr)
 		if !ok {
 			// **不能静默回退到默认目标**：那会把包发到错误的地方，
 			// 这类串流在代理场景下极难排查。
 			return 0, errors.New("flowtls: 不支持的 UDP 地址类型")
 		}
-		// 统一 Unmap，避免 ::ffff:8.8.8.8 被错误编码成 ATYPIPv6。
-		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-		f, err := flowtls.EncodeAddressFrame(ap)
-		if err != nil {
-			return 0, err
-		}
-		frame = f
-		from = net.UDPAddrFromAddrPort(ap)
+		dest = d
 	}
-	s := u.sessionFor(frame, from)
-	if s == nil {
-		return 0, net.ErrClosed
+	frame, err := encodeSocksaddrFrame(dest)
+	if err != nil {
+		return 0, err
 	}
-	// 每包带 session + 地址帧
-	pkt := flowtls.EncodeClientDatagram(nil, s.id, frame, p)
-	// SendDatagram 的语义：超出当前 MTU 会返回 DatagramTooLargeError。
-	// 按 UDP 语义直接丢弃，不做应用层分片（与 Rust 一致）。
-	if err := u.client.conn.SendDatagram(pkt); err != nil {
-		var tooLarge *quicgo.DatagramTooLargeError
-		if errors.As(err, &tooLarge) {
-			return 0, errDatagramTooLarge
-		}
+	if err := u.write(frame, dest, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
-// errDatagramTooLarge 表示载荷超出单包 MTU。
+// write 是 WriteTo / WritePacket 的共同发送路径。
 //
-// 单独定义而不是直接透传：调用方需要区分「这条会话坏了」和「这个包太大」
-// ——后者只该丢一个包，不该关会话。
-var errDatagramTooLarge = errors.New("flowtls: UDP 载荷超出单包 MTU（不做分片，直接丢弃）")
+// 超 MTU 时**返回 nil（丢弃该包）**：UDP 语义是不重传、不分片，
+// 但绝不能返回错误——sing-box 的 bufio.CopyPacket 只把 unix.EMSGSIZE
+// 当可忽略，其它错误会关闭整条 UDP 会话，变成「一个过大的包杀掉全部 UDP」。
+func (u *udpConn) write(frame []byte, dest M.Socksaddr, payload []byte) error {
+	s := u.sessionFor(frame, dest)
+	if s == nil {
+		return net.ErrClosed
+	}
+	// 每包带 session + 地址帧
+	pkt := flowtls.EncodeClientDatagram(nil, s.id, frame, payload)
+	if err := u.client.conn.SendDatagram(pkt); err != nil {
+		var tooLarge *quicgo.DatagramTooLargeError
+		if errors.As(err, &tooLarge) {
+			// 超 MTU：按 UDP 语义直接丢弃，不杀会话。
+			return nil
+		}
+		return err
+	}
+	return nil
+}
 
 // Close 关闭中继。
 func (u *udpConn) Close() error {
@@ -352,17 +433,57 @@ func (u *udpConn) Close() error {
 	return nil
 }
 
-// addrPortOf 从 net.Addr 提取 netip.AddrPort。
-func addrPortOf(addr net.Addr) (netip.AddrPort, bool) {
+// addrToTarget 从 net.Addr 提取目标 Socksaddr（IP 或域名）。
+//
+// 与旧的 addrPortOf 不同，这里**保留域名**：sing-box 的
+// ExtendedPacketConn 等上层可能把域名包装成字符串地址（host:port），
+// 只解析 netip.AddrPort 会丢掉它。
+func addrToTarget(addr net.Addr) (M.Socksaddr, bool) {
 	switch a := addr.(type) {
+	case M.Socksaddr:
+		a = a.Unwrap()
+		return a, a.IsValid()
 	case *net.UDPAddr:
-		return a.AddrPort(), true
+		if a == nil {
+			return M.Socksaddr{}, false
+		}
+		if a.Port < 0 || a.Port > 65535 {
+			return M.Socksaddr{}, false
+		}
+		ap := a.AddrPort()
+		if !ap.Addr().IsValid() {
+			return M.Socksaddr{}, false
+		}
+		return M.SocksaddrFrom(ap.Addr().Unmap(), uint16(a.Port)), true
 	case *net.TCPAddr:
-		return netip.AddrPortFrom(a.AddrPort().Addr(), a.AddrPort().Port()), true
+		if a == nil {
+			return M.Socksaddr{}, false
+		}
+		if a.Port < 0 || a.Port > 65535 {
+			return M.Socksaddr{}, false
+		}
+		ap := a.AddrPort()
+		if !ap.Addr().IsValid() {
+			return M.Socksaddr{}, false
+		}
+		return M.SocksaddrFrom(ap.Addr().Unmap(), uint16(a.Port)), true
 	}
-	ap, err := netip.ParseAddrPort(addr.String())
+	if addr == nil {
+		return M.Socksaddr{}, false
+	}
+	host, portStr, err := net.SplitHostPort(addr.String())
 	if err != nil {
-		return netip.AddrPort{}, false
+		return M.Socksaddr{}, false
 	}
-	return ap, true
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return M.Socksaddr{}, false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return M.SocksaddrFrom(ip.Unmap(), uint16(port)), true
+	}
+	if host == "" {
+		return M.Socksaddr{}, false
+	}
+	return M.Socksaddr{Fqdn: host, Port: uint16(port)}, true
 }

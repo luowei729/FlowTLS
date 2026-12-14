@@ -260,6 +260,18 @@ func (o *Outbound) resolveServer(ctx context.Context) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(addrs[0].Unmap(), o.opts.ServerPort), nil
 }
 
+// allowInsecureFromOptions 解释 FlowTLSOutboundOptions.Insecure：
+//
+// 与 anytls 的 tls.insecure 同定义（true=不校验证书，false=校验证书）；
+// 未配置（nil）保持历史默认不校验，避免旧 sing-box 配置升级后连自签
+// 服务端突然失败。面板与订阅插件会始终下发显式 true/false。
+func allowInsecureFromOptions(opts option.FlowTLSOutboundOptions) bool {
+	if opts.Insecure == nil {
+		return true
+	}
+	return *opts.Insecure
+}
+
 // connect 建立一条新通道。调用方必须保证同一时刻只有一处在建连。
 func (o *Outbound) connect(ctx context.Context) (*ftquic.Client, error) {
 	server, err := o.resolveServer(ctx)
@@ -274,6 +286,11 @@ func (o *Outbound) connect(ctx context.Context) (*ftquic.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 内层 QUIC TLS 校验策略与 anytls 的 insecure 同定义：
+	//   insecure=true（面板「允许不安全=是」）→ 不校验证书；
+	//   insecure=false（面板「否」）→ 用 sni 作为 ServerName 校验证书。
+	// 未配置（nil）保持历史默认不校验，兼容旧配置。
+	tlsConf := ftquic.ClientTLSConfigFor(sni, allowInsecureFromOptions(o.opts))
 
 	onStats := func(s ftquic.PathStats) {
 		o.logger.Debug("flowtls: QUIC 路径统计 peer=", s.Remote,
@@ -298,6 +315,7 @@ func (o *Outbound) connect(ctx context.Context) (*ftquic.Client, error) {
 			// 传输层日志从此全部由 `log.level` 控制。
 			Logger: o.logger,
 		},
+		TLSConfig:   tlsConf,
 		DialTimeout: 15 * time.Second,
 		// 与 hysteria2 同一对：up 限本端上传，down 告诉服务端限它发往本端的速率。
 		// 真正发出去的是 min(本端 up, 服务端回的 down)。

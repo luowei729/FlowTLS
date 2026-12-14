@@ -265,7 +265,8 @@ sudo ./dist/sing-box-1.14.4-rev.3-linux-amd64 run -c server.json
       "server": "1.2.3.4",
       "server_port": 8443,
       "password": "与服务端一致",
-      "sni": "your.domain"
+      "sni": "your.domain",
+      "insecure": true
     }
   ]
 }

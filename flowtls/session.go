@@ -235,6 +235,12 @@ type deadlineSignal struct {
 	mu    sync.Mutex
 	timer *time.Timer
 	ch    chan struct{}
+	// gen 是代际计数器，每次 set/stop 递增。
+	//
+	// 定时回调只允许关闭自己那一代的 channel：只靠 timer.Stop()
+	// 无法阻止「已到期但尚未执行」的旧回调，它会在新 set 复用
+	// 同一个 channel 后把它关闭，导致新的 deadline 提前失效。
+	gen uint64
 }
 
 func isClosedChan(ch <-chan struct{}) bool {
@@ -263,6 +269,7 @@ func (d *deadlineSignal) wait() <-chan struct{} {
 func (d *deadlineSignal) set(t time.Time) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.gen++ // 使旧定时器的待执行回调失效
 	if d.timer != nil {
 		d.timer.Stop()
 		d.timer = nil
@@ -280,10 +287,13 @@ func (d *deadlineSignal) set(t time.Time) {
 			d.ch = make(chan struct{})
 		}
 		cur := d.ch
+		myGen := d.gen
 		d.timer = time.AfterFunc(dur, func() {
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if d.ch == cur && !isClosedChan(cur) {
+			// 仅当仍属于同一代且 channel 未被替换时才关闭，
+			// 避免旧回调误关新 deadline 的 channel。
+			if d.gen == myGen && d.ch == cur && !isClosedChan(cur) {
 				close(cur)
 			}
 		})
@@ -297,6 +307,7 @@ func (d *deadlineSignal) set(t time.Time) {
 
 func (d *deadlineSignal) stop() {
 	d.mu.Lock()
+	d.gen++ // 使待执行的定时回调失效
 	if d.timer != nil {
 		d.timer.Stop()
 		d.timer = nil
@@ -600,8 +611,16 @@ func (s *Session) Close() error {
 }
 
 // LocalAddr 返回本端地址。
+//
+// 优先用会话自己的 localIP（服务端从入包目的地址继承而来），
+// 多 IP 主机上才能与 appendSegmentLocked 实际写入的源地址一致；
+// 客户端会话 localIP 为空，回落到 raw socket 的路由探测值。
 func (s *Session) LocalAddr() net.Addr {
-	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(s.raw.localIP, s.localPort))
+	ip := s.localIP
+	if !ip.IsValid() && s.raw != nil {
+		ip = s.raw.localIP
+	}
+	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, s.localPort))
 }
 
 // peerUDPAddr 返回对端地址的 net.Addr 视图（每次分配一个，量很小）。
@@ -728,6 +747,9 @@ type recvResult struct {
 	frame []byte
 	h     frameHandle
 	err   error
+	// cost 是交给 frameBudget 的字节数（与 acquire 的 n 一致）；
+	// 错误帧或无数据帧为 0。消费方处理完必须 release(cost) 归还预算。
+	cost int
 }
 
 // recvLoop 是收包协程：读原始帧 → 过滤 → 解密 → 投递（对应 Rust 收包线程）。
@@ -744,6 +766,9 @@ func (s *Session) recvLoop() {
 		slots = newRecvSlots()
 	}
 	frames := make(chan recvResult, recvHandoffDepth)
+	// 交接队列在途帧的总字节预算：避免主循环阻塞时 frames 堆满数百 MB
+	// 大帧（GRO 合并包），同时保留 8192 个小帧的抗抖动能力。
+	budget := newFrameBudget()
 	go func() {
 		scratch := make([]byte, recvBufSize)
 		for {
@@ -756,12 +781,18 @@ func (s *Session) recvLoop() {
 			}
 			var frame []byte
 			if err == nil && n > 0 {
+				// 先拿预算再分配拷贝：预算不足时阻塞读协程（背压），
+				// 与 channel 满时的行为一致，不会丢包。
+				if !budget.acquire(n, s.closeCh) {
+					return
+				}
 				frame = make([]byte, n)
 				copy(frame, scratch[:n])
 			}
 			select {
-			case frames <- recvResult{frame: frame, err: err}:
+			case frames <- recvResult{frame: frame, err: err, cost: len(frame)}:
 			case <-s.closeCh:
+				budget.release(len(frame))
 				return
 			}
 			if err != nil {
@@ -799,11 +830,16 @@ func (s *Session) recvLoop() {
 						if slots.lens[i] <= 0 {
 							continue
 						}
-						f := make([]byte, slots.lens[i])
-						copy(f, slots.bufs[i][:slots.lens[i]])
+						sz := slots.lens[i]
+						if !budget.acquire(sz, s.closeCh) {
+							return
+						}
+						f := make([]byte, sz)
+						copy(f, slots.bufs[i][:sz])
 						select {
-						case frames <- recvResult{frame: f}:
+						case frames <- recvResult{frame: f, cost: sz}:
 						case <-s.closeCh:
+							budget.release(sz)
 							return
 						}
 					}
@@ -839,6 +875,7 @@ func (s *Session) recvLoop() {
 			continue
 		}
 		if res.err != nil {
+			budget.release(res.cost)
 			if s.closed.Load() || errors.Is(res.err, errSocketClosed) {
 				return
 			}
@@ -848,15 +885,16 @@ func (s *Session) recvLoop() {
 		if len(res.frame) > 0 {
 			s.recvFrame(res.frame)
 		}
+		budget.release(res.cost)
 		// 从 frames 顺序排空已到达的帧（绝不直接读 s.raw，避免乱序）。
-		s.drainFrames(frames)
+		s.drainFrames(frames, budget)
 		// 一轮收包结束才判定一次延迟确认（对应 Rust 批末的 `due` 判定）
 		s.flushDelayedACK()
 	}
 }
 
 // drainFrames 非阻塞地从 frames 通道顺序消化已到达的帧（每轮最多 maxRecvBatch 帧）。
-func (s *Session) drainFrames(frames <-chan recvResult) {
+func (s *Session) drainFrames(frames <-chan recvResult, budget *frameBudget) {
 	for i := 1; i < maxRecvBatch; i++ {
 		if s.closed.Load() {
 			return
@@ -864,6 +902,7 @@ func (s *Session) drainFrames(frames <-chan recvResult) {
 		select {
 		case res := <-frames:
 			if res.err != nil {
+				budget.release(res.cost)
 				if !s.closed.Load() && !errors.Is(res.err, errSocketClosed) {
 					s.logger.Error("raw recv 失败: ", res.err)
 				}
@@ -872,6 +911,7 @@ func (s *Session) drainFrames(frames <-chan recvResult) {
 			if len(res.frame) > 0 {
 				s.recvFrame(res.frame)
 			}
+			budget.release(res.cost)
 		default:
 			return
 		}
@@ -891,8 +931,14 @@ func (s *Session) recvFrame(raw []byte) {
 		return
 	}
 	// 等待 SYN-ACK 阶段：先完成三次握手，这个包不再送进 QUIC。
-	if s.awaitingSYNACK.Load() && s.isSYNACKFor(p) {
-		s.handleSYNACK(p)
+	//
+	// SYN-ACK 必须校验 ISN 标记；标记不匹配的 SYN-ACK（同端口真网站或
+	// 错误目标）必须直接丢弃，不能落到 handleIncoming —— 那样会被当成
+	// 普通包推进 peerSeq/时间戳，污染握手状态。
+	if s.awaitingSYNACK.Load() && p.Flags&TCPSYN != 0 && p.Flags&TCPACK != 0 {
+		if s.isSYNACKFor(p) {
+			s.handleSYNACK(p)
+		}
 		return
 	}
 	s.handleIncoming(p)

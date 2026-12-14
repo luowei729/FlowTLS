@@ -201,6 +201,26 @@ git show legacy-rust:src/client.rs | grep -oE '^(pub )?(async )?fn [a-z_0-9]+' |
 | P6 | 横向验证 | **完成**（rev.20 真链路双向验证，见 §9.1） |
 | P7 | IPv6 / 动态用户 / 面板对接 | **完成**（V2bX + v2board，rev.21~22） |
 | P8 | 伪装站下沉到库 | **完成**（rev.23，见 §9.2） |
+| P9 | 第二轮核心传输层修复 + 「允许不安全」对齐 anytls | **完成**（rev.25，见 §9.3） |
+
+### 9.3 rev.25 传输层缺陷修复与「允许不安全」语义对齐（2026-12-15）
+
+在 rev.24 全量审查之后，对 `flowtls/` 与 `sing-box/protocol/flowtls/` 做第二轮
+逐文件审查，修复 12 处传输层缺陷，并把面板「允许不安全」开关真正接入证书校验：
+
+| 类别 | 内容 | 落地 |
+|---|---|---|
+| 客户端 UDP | 实现 `N.NetPacketConn` 保留域名目标；`WriteTo` 支持域名；超 MTU 静默丢弃 | `flowtls/quic/udp.go` |
+| 服务端首包 | 交付同段全部已认证 AppData 记录（GRO 合并不再丢 QUIC 包） | `flowtls/listener.go` |
+| Windows 回注 | `pending` 四元组的握手 ACK / 伪 ClientHello 标记 consumed，防止内核回 RST | `flowtls/listener.go` |
+| 握手校验 | 客户端校验 SYN-ACK 的 ISN 标记；不匹配直接丢弃且不推进状态 | `flowtls/client.go`、`session.go` |
+| 并发/资源 | `deadlineSignal` generation；`credsMu` 串行凭据变更；删凭据同步清理 `byAddr`；动态用户空标记集合；交接队列 32MB 字节预算；`wPkt` 预分配 | `flowtls/session.go`、`listener.go`、`config.go`、`frame_budget.go` |
+| 边界 | IPv6 通配伪装站保留 `"::"`；`TcpClock.Observe` PAWS 单调；`LocalAddr` 优先会话 `localIP` | `masquerade.go`、`packet.go`、`session.go` |
+| 证书校验 | v2board「允许不安全」按 anytls 定义：1=不校验、0=校验证书；sing-box `insecure` 三态（nil 兼容旧默认）；服务端复用 masquerade/CertConfig 真证书作为内层 QUIC 证书；插件/PassWall/分享链接全部透传 | `v2board`、`sing-box/option/flowtls.go`、`outbound.go`、`inbound.go`、`flowtls/quic/config.go`、`V2bX/core/flowtls`、`plugin-node-convert.js`、PassWall |
+
+tests/门禁：`go test -race`（flowtls 与 sing-box 适配层）、`make platforms`、
+`interop_check.sh`、`leak_check.sh`、V2bX 带 `flowtls_olddeps` 标签单测、
+PassWall `luatest.lua` 全部 PASS。详见 `CHANGELOG.md` 与 `DEVTIPS.md` 第 185 条。
 
 ### 9.2 rev.23 伪装站下沉（2026-12-04）
 
@@ -1044,6 +1064,7 @@ curl -k https://<server>:8443/
 | rev.17 | 分流标记 IP ID → TCP ISN，删掉全部 IP ID 路径 | **破坏性变更**（两端须同时升级），载荷层不变 |
 | rev.19 | nft 查表规则也刷新集合条目（`update`） | 正确性修复：隧道不再每 10 分钟断一次 |
 | rev.24 | 核心传输层 15 项 Bug 修复（UDP deadline panic、流短写丢数据、32 位 Linux ABI、服务端 `flush set` 断流、双读乱序、延迟 ACK、握手包序/首包 `peerSeq`、Windows 发送并发等） | 正确性/稳定性修复，**无 wire format 变更**（2026-12-13） |
+| rev.25 | 第二轮传输层 12 项修复（UDP 域名、超 MTU 丢弃、首包多记录、Windows 握手包消费、SYN-ACK 标记校验等）+「允许不安全」按 anytls 定义真正接入证书校验 | 正确性修复；无 wire format 变更（2026-12-15） |
 
 ### 已确立的诊断判据（下次直接照用）
 

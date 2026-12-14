@@ -75,10 +75,27 @@ func ServerConfig() *quicgo.Config {
 	return baseConfig()
 }
 
-// ClientTLSConfig 返回客户端的内层 TLS 配置（跳过校验 + ALPN）。
+// ClientTLSConfig 返回历史默认的内层 TLS 配置（跳过校验 + ALPN）。
+//
+// 保留这个无参版本只为兼容旧配置与旧调用方；需要按「允许不安全」开关
+// 校验证书时，用 ClientTLSConfigFor。
 func ClientTLSConfig() *tls.Config {
+	return ClientTLSConfigFor("", true)
+}
+
+// ClientTLSConfigFor 按「允许不安全」语义构造客户端内层 TLS 配置。
+//
+// 语义与 v2board anytls 的 insecure 完全一致：
+//   - allowInsecure=true  → InsecureSkipVerify=true，不校验证书（自签证书场景）；
+//   - allowInsecure=false → 校验证书，serverName 同时作 TLS SNI 与证书主机名校验。
+//
+// serverName 由上层传入（通常是 FlowTLS 的 sni 选项；为空时用服务端地址），
+// 不能留空然后依赖底层从 IP 推导：面板的 SNI 说明就是「当节点地址与证书
+// 不一致时用于证书验证」。
+func ClientTLSConfigFor(serverName string, allowInsecure bool) *tls.Config {
 	return &tls.Config{
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: allowInsecure,
+		ServerName:         serverName,
 		NextProtos:         []string{ALPN},
 		MinVersion:         tls.VersionTLS13,
 	}
@@ -86,9 +103,27 @@ func ClientTLSConfig() *tls.Config {
 
 // ServerTLSConfig 生成服务端内层 TLS 配置（自签证书 + ALPN）。
 //
-// 证书是运行时自签的：客户端本来就不校验，外层已有真实鉴权。
+// 证书是运行时自签的：不配真证书时只能配合客户端的「允许不安全」使用，
+// 外层已有 AEAD 鉴权。
 func ServerTLSConfig() (*tls.Config, error) {
 	return selfSignedTLS()
+}
+
+// LoadServerTLSConfig 从证书文件加载服务端内层 QUIC TLS 配置。
+//
+// 服务端「允许不安全=否」要让客户端真正校验证书，就必须给内层 QUIC
+// 配一张可被系统信任链验证的真证书（通常是同端口伪装站用的那张）。
+// 加载失败由调用方决定是报错还是回落自签。
+func LoadServerTLSConfig(certPath, keyPath string) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{ALPN},
+		MinVersion:   tls.VersionTLS13,
+	}, nil
 }
 
 // baseConfig 是两端共用的传输参数（对应 Rust `transport_config`）。

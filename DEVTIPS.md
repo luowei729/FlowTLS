@@ -6,6 +6,118 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 185. 核心传输层第二轮审查修复 + 「允许不安全」按 anytls 定义落地（2026-12-15 北京时间，rev.25）
+
+第二轮逐文件审查 `flowtls/` 与 `sing-box/protocol/flowtls/`，修掉 12 处单测
+覆盖不到的传输层缺陷，并把 v2board「允许不安全」开关从「面板保留字段」改成
+真正生效的证书校验开关（定义完全对齐 anytls）。
+
+### 传输层缺陷（按严重度）
+
+1. **客户端 `udpConn` 必须实现 `N.NetPacketConn`**：sing-box 的
+   `bufio.NewPacketConn` 对只实现 `net.PacketConn` 的对象会退化成
+   `ExtendedPacketConn`，把 `M.Socksaddr` 转成 `*net.UDPAddr` 时丢掉域名
+   `Fqdn`，`WriteTo` 收到非法地址后 `packetConnectionCopy` 会关闭整条 UDP
+   中继。现在 `udpConn` 实现 `ReadPacket`/`WritePacket`，内部用
+   `M.Socksaddr` 保存目标；`WriteTo` 也识别域名地址（含 `host:port` 字符串）。
+2. **UDP 超 MTU 必须静默丢弃**：`bufio.CopyPacket` 只把 `unix.EMSGSIZE`
+   当作可忽略错误，其它错误会终止 packet copy 并关闭会话。`WriteTo` 不能
+   返回自定义的 `errDatagramTooLarge`，现在统一返回 `nil` 丢弃单包。
+3. **首包内多条 AppData 记录都要交付**：服务端 `handleFirstPacket` 原来解出
+   第一条就 `break`，GRO 合并的同一 TCP 段里后续 QUIC Initial/Data 会被丢掉
+   而 `peerSeq` 仍按整段推进（TCP 层已确认）。现在首条认证确定凭据后，按顺序
+   交付本段全部已解密记录（后续记录兼容首包头和后续包格式）。
+4. **Windows 服务端握手阶段包必须 consumed**：`pending` 四元组在首包前会有
+   纯 ACK（三次握手第 3 包）和伪 ClientHello（0x16 记录），它们既不是首包也
+   不命中「纯 SYN + ISN 标记」的 `protocolOwned`，WinDivert 会 Reinject 给
+   内核；内核没有 socket 会回 RST，中间设备拆 NAT。Linux 上 nft 动态集合
+   DROP 兜住了，Windows 没有，所以 `handlePacket` 新增 pending 分支直接消费。
+5. **客户端必须校验 SYN-ACK 的 ISN 标记**：`DESIGN.md` 写明服务端 SYN-ACK
+   也打同一标记，但 `Dial` 没给 `Session.isnMark` 赋值、`isSYNACKFor` 只判
+   SYN+ACK，同端口真网站或错误目标的 SYN-ACK 会被接受。现在校验低 16 位标记，
+   且标记不匹配的 SYN-ACK 直接丢弃，不能掉进 `handleIncoming` 推进
+   `peerSeq`/时间戳。
+6. **`deadlineSignal` 要用 generation 防旧回调**：`timer.Stop()` 不能阻止
+   「已到期但尚未执行」的 `AfterFunc` 回调；旧回调只比 `d.ch == cur` 时，
+   新 `set` 复用同一 channel 会被旧回调误关，导致新 deadline 提前超时。
+   每次 `set`/`stop` 自增 `gen`，回调只关闭自己那一代。
+7. **动态用户空凭据不要公开兜底标记**：`DynamicUsers` 启动到
+   `AddPasswords` 之间，`ISNMarks()` 原来返回
+   `DeriveISNMark("flowtls-default-isn-mark")`，这是写死在开源仓库里的公开
+   指纹，还会被写进 nft 规则。现在空凭据返回空集合（不认任何 SYN），等真实
+   凭据加入后刷新。
+8. **删凭据要同步清理会话表；凭据变更要串行化**：`RemovePasswords` 原来只
+   `Close()` 受害者会话却不从 `byAddr` 删除；并发 `AddPasswords`/
+   `RemovePasswords` 各自读 `creds.passwords()` 后在锁外重写 `isnMarks`
+   和 nft 规则，后写者可能用旧快照覆盖新标记。现在 `credsMu` 串行化增删 +
+   `refreshMarksLocked`，删除时同步 `delete(l.byAddr, addr)`。
+9. **IPv6 通配伪装站不要改绑 IPv4**：`NewMasquerade` 把 `"::"` 也转成
+   `"0.0.0.0"`，导致 IPv6 inbound 的同端口伪装站只监听 IPv4，v6 探测看到
+   「TCP 能连、TLS 不应答」。现在只把空串转 IPv4 通配。
+10. **`TcpClock.Observe` 要遵守 PAWS 单调**：乱序旧包的 TSval 小于当前值时
+    直接覆盖会让回包 `TSecr` 回退，是时间戳类 DPI 可识别的特征；现在用 32 位
+    回绕安全比较，仅接受更新的时间戳。
+11. **`Session.LocalAddr` 优先会话 `localIP`**：服务端会话从入包目的地址继承
+    `localIP` 回包，但 `LocalAddr` 原来一直用 raw socket 的探测值，多 IP 主机
+    上不一致；客户端 `localIP` 为空时回落 raw 值。
+12. **交接队列要加字节预算**：`frames chan` 深度 8192 只限帧数不限字节，GRO
+    大帧（几十 KB）在慢会话阻塞 `deliver` 时能堆到数百 MB。新增
+    `flowtls/frame_budget.go`：保留 8192 帧抗抖动能力，同时限制在途字节
+    32MB（4KB 令牌），拿不到预算就阻塞读协程（与 channel 满一致，不丢包）。
+    握手缓冲 `wPkt` 也改为构造时预分配容量 `txBufCap`。
+
+### 「允许不安全」以 anytls 为准（v2board 面板 → 订阅 → 核心）
+
+**定义（v2board `AnyTLSController` / `Singbox::buildAnyTLS`）**：
+
+| 面板「允许不安全」 | 数据库 `insecure` | 含义 |
+|---|---|---|
+| 是 | 1 | **不校验**服务端证书（`tls.insecure=true`） |
+| 否 | 0 | **要求校验**服务端证书（`tls.insecure=false`） |
+
+面板提示原文就是「使用自签名证书需要允许不安全，用户才可以连接」，
+`server_name` 的占位符说明「当节点地址与证书不一致时用于证书验证」。
+
+FlowTLS 这次把同一语义贯通到全链路（**不再是「面板保留字段、无实际作用」**）：
+
+1. **v2board**：`v2_server_flowtls` 增加 `insecure tinyint(1)`，**默认 1**
+   （`install.sql` 与 `update.sql`；老部署会补列）。默认 1 是为了兼容历史：
+   FlowTLS 一直跳过内层证书校验且服务端默认自签，旧记录迁过来不应立刻连不上；
+   管理员改用真证书后在面板选“否”保存才会变成 0。`buildFlowtls` 和
+   `Helper::buildFlowtlsUri` 对缺字段（未迁移的旧行）也回退到 1；
+   `FlowtlsController` 校验 `required|in:0,1`；`buildFlowtls` 输出顶层
+   `"insecure": true/false`；`Helper::buildFlowtlsUri` 始终输出 `insecure=1/0`。
+2. **sing-box**：`FlowTLSOutboundOptions` 增加 `Insecure *bool`
+   （`json:"insecure"`）。**用指针是为了三态**：
+   - 显式 `true`：不校验证书（面板「是」）→ `ClientTLSConfigFor(sni, true)`；
+   - 显式 `false`：用 `sni`（为空用 `server`）作为 `ServerName` 校验证书（面板「否」）；
+   - **未填（nil）**：保持历史默认不校验，避免旧 sing-box 配置升级后连自签
+     服务端突然失败。面板与订阅插件始终下发显式布尔，不会落到 nil。
+3. **服务端内层 QUIC 证书**：
+   - sing-box inbound：配置了 `masquerade` 时复用其 `certificate_path`/
+     `key_path` 加载内层 QUIC 证书；
+   - V2bX `core/flowtls`：`CertConfig.CertFile`/`KeyFile` 可读时复用为内层
+     QUIC 证书（加载失败只 Warn 并回落自签，不影响节点启动）；
+   - 没配证书时仍由库运行时生成自签证书——这时客户端必须选「允许不安全=是」，
+     选「否」会按预期在校验阶段失败。
+4. **`sni` 现在承担两个职责**：伪 ClientHello 的 `server_name` 扩展（外观），
+   以及 `insecure=false` 时内层 QUIC TLS 的 `ServerName`（证书域名校验）。
+   填错 SNI 在「允许不安全=否」时校验失败；选「是」时仍只是外观，不影响连接。
+5. **订阅插件与 PassWall**：`plugin-node-convert.js` 解析/生成 `insecure`；
+   PassWall `flowtls_subscribe.lua` 解析 `insecure`/`allow_insecure` 进 UCI，
+   `flowtls_fields.lua` 增加「允许不安全」选项，`flowtls_outbound.lua` 映射为
+   sing-box `insecure` 布尔；未带参数的旧链接/旧 UCI 不写字段，继承核心历史默认。
+6. **测试**：`flowtls/quic/tls_test.go`（真实 QUIC 握手：自签服务端下严格模式
+   必须失败、允许不安全必须成功；证书文件加载）、`sing-box/protocol/flowtls/
+   outbound_test.go`（nil/true/false 三态）、PassWall `luatest.lua`（1/0/留空）。
+
+### 一个容易看错的地方
+
+`flowtls/quic` 里的字段/函数名统一用 **`allowInsecure` / `InsecureSkipVerify`**
+来表达「允许不安全」；不要把它理解反了：
+`allowInsecure=true` 对应 Go `tls.Config.InsecureSkipVerify=true`（跳过校验），
+与 anytls 的 `insecure: true` 一致。
+
 ## 184. 核心传输层全量审查发现的 15 处隐蔽坑（2026-12-13 北京时间，rev.24）
 
 本次系统审计 `flowtls/` 与 `sing-box/protocol/flowtls/`，挖出多处「单测平时踩不到、真机高并发/特殊架构/弱网下必炸」的经典传输层陷阱，集中记录以防回归：

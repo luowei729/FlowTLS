@@ -15,6 +15,7 @@ package quic
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,12 @@ type ClientOptions struct {
 	FlowTLS flowtls.ClientConfig
 	// QUIC 为 nil 时使用 ClientConfig()。
 	QUIC *quicgo.Config
+	// TLSConfig 是内层 QUIC 的 TLS 配置；为 nil 时沿用历史默认
+	// ClientTLSConfig()（不校验证书）。
+	//
+	// 上层（如 sing-box 适配层）应依据配置里的 insecure 开关显式传入
+	// ClientTLSConfigFor(sni, allowInsecure)：true 不校验、false 校验证书。
+	TLSConfig *tls.Config
 	// DialTimeout 限制建连（含伪造 TCP 握手与 QUIC 握手）的总时长。
 	DialTimeout time.Duration
 	// SendBPS 是本端上传速率（字节/秒），对应 hysteria2 的 up。
@@ -117,7 +124,11 @@ func NewClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	if quicConf == nil {
 		quicConf = ClientConfig()
 	}
-	tlsConf := ClientTLSConfig()
+	tlsConf := opts.TLSConfig
+	if tlsConf == nil {
+		// 旧调用方没传 TLSConfig：保持历史默认（跳过证书校验）。
+		tlsConf = ClientTLSConfig()
+	}
 
 	transport := &quicgo.Transport{Conn: session}
 	conn, err := transport.Dial(dialCtx, session.RemoteAddr(), tlsConf, quicConf)

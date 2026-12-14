@@ -107,8 +107,10 @@ Go 版对应 `masquerade.certificate_path` / `masquerade.key_path`，
 caddy file-server --root /var/www --listen :8443 --tls you@example.com
 ```
 
-> 内层 QUIC 用的证书是**运行时自签**，不需要配置——安全性由外层 AEAD 保证。
-> 这两者不要混淆。
+> 内层 QUIC 证书：不配置时仍是**运行时自签**（安全性由外层 AEAD 保证）；
+> 如果配了 `masquerade` 真证书，sing-box inbound 会**复用同一张证书**作为
+> 内层 QUIC 证书，这样客户端 `insecure=false` 时才能通过系统信任链校验。
+> 两者不要混淆：伪装站与内层 QUIC 共用同一份真证书文件，只是监听协议不同。
 
 **2. `site.dir`**
 
@@ -165,7 +167,8 @@ net:
       "server": "1.2.3.4",
       "server_port": 8443,
       "password": "与服务端一致",
-      "sni": "your.domain"
+      "sni": "your.domain",
+      "insecure": true
     }
   ]
 }
@@ -177,7 +180,8 @@ net:
 |---|---|---|
 | `server: "host:port"` | `server` + `server_port` | 拆成两个字段 |
 | `password` | `password` | 一致 |
-| `sni` | `sni` | 一致，只影响伪 ClientHello 外观 |
+| `sni` | `sni` | 同时用于伪 ClientHello 外观与内层 QUIC 证书校验的 ServerName |
+| （无） | `insecure` | **新增**，与 anytls 的 `tls.insecure` 同义：`true`=不校验证书（自签场景），`false`=要求校验证书；未填保持历史默认不校验 |
 | `faketcp.source_port` | （删掉即可） | **旧值不要再填**：填了就是固定端口，两台机器经同一 NAT 去同一服务端时会四元组撞车、互相踢会话。新版规则按服务端地址匹配，不再需要它 |
 | `faketcp.ip_id_magic` | （删掉即可） | 新版由 `HKDF(password)` 自动派生，两端一致；手填会重新引入固定指纹 |
 | `faketcp.handshake: symbolic` | （默认开启） | 无需配置 |

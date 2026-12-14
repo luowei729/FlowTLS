@@ -82,8 +82,16 @@ return function(orig)
 		-- 一个固定值，失去上面两个好处。
 		result.ip_id_mark = nil
 
-		-- 只影响伪 ClientHello 的外观，不参与任何校验
+		-- 伪 ClientHello 的 SNI；允许不安全=否时也是证书校验的 ServerName
 		result.sni = str(node.sni)
+
+		-- 允许不安全：与 anytls 的 insecure 同义，1=不校验证书，0=校验证书。
+		-- 留空不写字段：核心沿用历史默认（不校验），兼容旧配置。
+		if node.insecure == "1" then
+			result.insecure = true
+		elseif node.insecure == "0" then
+			result.insecure = false
+		end
 
 		-- 三次握手：symbolic（默认）/ none
 		result.handshake = str(node.handshake)

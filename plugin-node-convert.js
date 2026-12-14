@@ -285,7 +285,7 @@ export default async () => {
   }
 
   /**
-   * 解析 `flowtls://<password>@<host>:<port>?sni=..&up_mbps=..#<名称>`
+   * 解析 `flowtls://<password>@<host>:<port>?sni=..&insecure=..&up_mbps=..#<名称>`
    *
    * 这个格式在三处必须逐字一致，改一处就要同步另外两处：
    *   1. 本文件                       （GUI for sing-box / Sub-Store 插件）
@@ -347,8 +347,16 @@ export default async () => {
       password
     }
     // 只写有值的字段：客户端对缺失字段用默认值，写空串可能让内核拒绝启动
+    // sni 同时用于伪 ClientHello 外观与内层 QUIC 证书校验的 ServerName
     const sni = params.sni || params.peer
     if (sni) node.sni = sni
+    // 允许不安全：定义与 anytls 的 insecure 一致
+    //   insecure=1 → true（不校验证书，自签证书场景）
+    //   insecure=0 → false（要求校验证书）
+    // 兼容旧链接未带该参数：保持 undefined，由 sing-box 侧沿用历史默认（不校验）。
+    const insecure = params.insecure ?? params.allow_insecure
+    if (insecure === '1' || insecure === '0') node.insecure = insecure === '1'
+    else if (insecure === 'true' || insecure === 'false') node.insecure = insecure === 'true'
     if (params.handshake === 'symbolic' || params.handshake === 'none') node.handshake = params.handshake
     for (const key of ['up_mbps', 'down_mbps']) {
       const v = Number(params[key])
@@ -369,6 +377,8 @@ export default async () => {
    *
    * **不写 tls 块**：外层是伪 TLS（自签，安全由 AEAD 保证），
    * 写 tls.enabled 会让 sing-box 去走真证书握手，直接连不上。
+   * 内层 QUIC 的证书校验开关用顶层 `insecure` 字段，语义与 anytls
+   * 的 tls.insecure 一致：true=不校验，false=校验证书。
    *
    * @param {object} node parseFlowtlsLink 的返回值
    */
@@ -381,6 +391,7 @@ export default async () => {
       password: node.password
     }
     if (node.sni) out.sni = node.sni
+    if (typeof node.insecure === 'boolean') out.insecure = node.insecure
     if (node.handshake) out.handshake = node.handshake
     if (node.up_mbps) out.up_mbps = node.up_mbps
     if (node.down_mbps) out.down_mbps = node.down_mbps

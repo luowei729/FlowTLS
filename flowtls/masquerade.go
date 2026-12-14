@@ -115,7 +115,12 @@ func NewMasquerade(host string, port uint16, cfg MasqueradeConfig, logger Logger
 	if err != nil {
 		return nil, fmt.Errorf("flowtls: 加载伪装站证书失败: %w", err)
 	}
-	if host == "" || host == "::" {
+	// 只有空串按 IPv4 通配处理；IPv6 通配 "::" 必须原样保留。
+	//
+	// 之前把 "::" 也改成 "0.0.0.0"，导致 IPv6 inbound 的同端口伪装站
+	// 只监听 IPv4，探测方走 v6 连端口会出现「TCP 能连、TLS 不应答」，
+	// 反而成为明显的代理特征。
+	if host == "" {
 		host = "0.0.0.0"
 	}
 	listenAddr := net.JoinHostPort(host, fmt.Sprint(port))

@@ -447,8 +447,16 @@ func (c *TcpClock) TSVal() uint32 {
 }
 
 // Observe 记录对端的时间戳，供后续回包回显。
+//
+// 按 RFC 7323 PAWS 的单调规则忽略回退的时间戳：乱序重传的旧包携带的
+// TSval 可能小于已记录值，直接覆盖会让后续回包的 TSecr 回退，
+// 成为时间戳类 DPI 可立即识别的伪造特征。
 func (c *TcpClock) Observe(tsval uint32, ok bool) {
-	if ok {
+	if !ok {
+		return
+	}
+	// 32 位回绕安全的符号比较：tsval 比当前值新（或首包 PeerTS=0）就更新。
+	if c.PeerTS == 0 || int32(tsval-c.PeerTS) > 0 {
 		c.PeerTS = tsval
 	}
 }

@@ -57,8 +57,15 @@
       //
       // **改 password 会同时换掉 mark**，所以两端要一起改。
 
-      // 只影响伪 ClientHello 的外观，不参与任何校验
+      // 伪 ClientHello 的 SNI；同时是允许不安全=否时证书校验的 ServerName。
+      // 面板/订阅会自动下发 insecure；手动配置时不写沿历史默认（不校验）。
       "sni": "your.domain",
+
+      // 允许不安全（与 anytls 的 tls.insecure 同义）：
+      //   true  = 不校验内层 QUIC 证书（自签证书场景）
+      //   false = 要求校验证书（服务端需配真证书）
+      // 省略时保持历史默认 true（不校验），避免旧配置升级后连不上自签服务端。
+      "insecure": true,
 
       // 标准三次握手，取值只有两个（与 Rust 完全一致）：
       //   symbolic — 默认。SYN → SYN-ACK → ACK，之后才发数据

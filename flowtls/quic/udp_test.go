@@ -56,7 +56,7 @@ func TestUDPConnDomainDefaultFromNotNil(t *testing.T) {
 	defer pc.Close()
 
 	u := pc.(*udpConn)
-	u.rx <- udpPacket{from: u.defaultFrom, data: []byte("resp")}
+	u.rx <- udpPacket{dest: u.defaultTarget, data: []byte("resp")}
 
 	buf := make([]byte, 16)
 	n, addr, err := pc.ReadFrom(buf)

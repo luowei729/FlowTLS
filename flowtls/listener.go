@@ -95,6 +95,14 @@ type Listener struct {
 	idleTimeout      time.Duration
 	handshakeTimeout time.Duration
 
+	// credsMu 串行化凭据增删与 ISN 标记/防火墙刷新。
+	//
+	// 不加这把锁时，并发 AddPasswords/RemovePasswords 会各自读取
+	// creds.passwords() 后在锁外重写 isnMarks 与 nft 规则，后写者可能
+	// 用旧快照覆盖新凭据的标记，导致新用户 SYN 被内核回 RST。
+	// 凭据变动是低频操作（面板用户同步），串行化代价可忽略。
+	credsMu sync.Mutex
+
 	mu sync.RWMutex
 	// byAddr 是四元组 → 会话。服务端所有包的查表依据。
 	byAddr map[netip.AddrPort]*Session
@@ -267,6 +275,10 @@ func (l *Listener) Credentials() int { return l.creds.len() }
 //
 // 幂等：同一条密码重复添加不报错（面板可能重复下发全量列表）。
 func (l *Listener) AddPasswords(passwords []string) error {
+	// 凭据表、ISN 标记与防火墙规则必须作为一组原子变更：
+	// 否则并发增删会让后写者用旧凭据快照覆盖新标记。
+	l.credsMu.Lock()
+	defer l.credsMu.Unlock()
 	added := 0
 	for _, p := range passwords {
 		before := l.creds.len()
@@ -280,7 +292,7 @@ func (l *Listener) AddPasswords(passwords []string) error {
 	if added == 0 {
 		return nil
 	}
-	l.refreshMarks()
+	l.refreshMarksLocked()
 	l.logger.Info("flowtls: 已追加 ", added, " 条凭据，当前共 ", l.creds.len(), " 条")
 	return nil
 }
@@ -291,6 +303,7 @@ func (l *Listener) AddPasswords(passwords []string) error {
 // 已建立的 QUIC 连接会继续跑（密钥已经在内存里），
 // 用户被删了还能继续用直到连接自然结束 —— 那是计费漏洞。
 func (l *Listener) RemovePasswords(passwords []string) error {
+	l.credsMu.Lock()
 	removed := 0
 	gone := make(map[string]struct{}, len(passwords))
 	for _, p := range passwords {
@@ -300,14 +313,20 @@ func (l *Listener) RemovePasswords(passwords []string) error {
 		}
 	}
 	if removed == 0 {
+		l.credsMu.Unlock()
 		return nil
 	}
-	l.refreshMarks()
-	// 关闭受影响会话。
+	l.refreshMarksLocked()
+	l.credsMu.Unlock()
+
+	// 关闭受影响会话并同步从 byAddr 移除：
+	// 只 Close 不删表会让已死会话留在表里，后续同四元组包走「已有会话」
+	// 分支再触发 dropSession，且旧会话可能迟至 120s 空闲回收才消失。
 	l.mu.Lock()
 	var victims []*Session
-	for _, s := range l.byAddr {
+	for addr, s := range l.byAddr {
 		if _, hit := gone[s.credentialPassword]; hit {
+			delete(l.byAddr, addr)
 			victims = append(victims, s)
 		}
 	}
@@ -320,11 +339,14 @@ func (l *Listener) RemovePasswords(passwords []string) error {
 	return nil
 }
 
-// refreshMarks 按当前凭据表重算标记并重写防火墙。
+// refreshMarksLocked 按当前凭据表重算标记并重写防火墙。
+//
+// 调用方必须持有 l.credsMu（见 AddPasswords/RemovePasswords）：
+// 标记快照与防火墙规则必须对应同一份凭据表。
 //
 // 显式钉死标记（fixedMark != 0）时保持原值不变：
 // 那种部署的客户端配置写死了同一个 mark，换掉会让所有客户端失联。
-func (l *Listener) refreshMarks() {
+func (l *Listener) refreshMarksLocked() {
 	if l.fixedMark != 0 {
 		return // 标记固定，增删用户不影响分流
 	}
@@ -416,6 +438,9 @@ func (l *Listener) recvLoop() {
 	}
 	pendingAck := make(map[*Session]struct{}, 16)
 	frames := make(chan recvResult, recvHandoffDepth)
+	// 交接队列在途帧总字节预算（与客户端一致）：避免一条慢会话阻塞
+	// deliver 时 frames 堆满数百 MB 的 GRO 大帧。
+	budget := newFrameBudget()
 	// 将读子协程纳入 l.wg，确保 Listener.Close() 返回时无任何残留协程。
 	l.wg.Add(1)
 	go func() {
@@ -431,6 +456,9 @@ func (l *Listener) recvLoop() {
 			}
 			var frame []byte
 			if err == nil && n > 0 {
+				if !budget.acquire(n, l.ctx.Done()) {
+					return
+				}
 				frame = make([]byte, n)
 				copy(frame, scratch[:n])
 			}
@@ -438,8 +466,9 @@ func (l *Listener) recvLoop() {
 			// 因为只有本协程读 l.raw，TakeFrameHandle 无并发竞争。
 			h := l.raw.TakeFrameHandle()
 			select {
-			case frames <- recvResult{frame: frame, h: h, err: err}:
+			case frames <- recvResult{frame: frame, h: h, err: err, cost: len(frame)}:
 			case <-l.ctx.Done():
+				budget.release(len(frame))
 				return
 			}
 			if err != nil {
@@ -475,11 +504,16 @@ func (l *Listener) recvLoop() {
 						if slots.lens[i] <= 0 {
 							continue
 						}
-						f := make([]byte, slots.lens[i])
-						copy(f, slots.bufs[i][:slots.lens[i]])
+						sz := slots.lens[i]
+						if !budget.acquire(sz, l.ctx.Done()) {
+							return
+						}
+						f := make([]byte, sz)
+						copy(f, slots.bufs[i][:sz])
 						select {
-						case frames <- recvResult{frame: f}:
+						case frames <- recvResult{frame: f, cost: sz}:
 						case <-l.ctx.Done():
+							budget.release(sz)
 							return
 						}
 					}
@@ -515,6 +549,7 @@ func (l *Listener) recvLoop() {
 			continue
 		}
 		if res.err != nil {
+			budget.release(res.cost)
 			if l.ctx.Err() != nil || errors.Is(res.err, errSocketClosed) {
 				return
 			}
@@ -526,7 +561,8 @@ func (l *Listener) recvLoop() {
 				pendingAck[sess] = struct{}{}
 			}
 		}
-		l.drainFrames(frames, pendingAck)
+		budget.release(res.cost)
+		l.drainFrames(frames, pendingAck, budget)
 		// 一轮收包结束：对仍有待确认数据段的会话判定延迟确认；
 		// 本轮未满 40ms/2 包的会话会继续留在 pendingAck，等待 5ms 心跳补发。
 		flushPendingACKs(pendingAck)
@@ -548,7 +584,7 @@ func flushPendingACKs(pendingAck map[*Session]struct{}) {
 }
 
 // drainFrames 非阻塞地从 frames 通道顺序排空已到达的帧（每轮最多 maxRecvBatch 帧）。
-func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session]struct{}) {
+func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session]struct{}, budget *frameBudget) {
 	for i := 1; i < maxRecvBatch; i++ {
 		if l.ctx.Err() != nil {
 			return
@@ -556,6 +592,7 @@ func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session
 		select {
 		case res := <-frames:
 			if res.err != nil {
+				budget.release(res.cost)
 				if l.ctx.Err() == nil && !errors.Is(res.err, errSocketClosed) {
 					l.logger.Error("raw recv 失败: ", res.err)
 				}
@@ -566,6 +603,7 @@ func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session
 					pendingAck[sess] = struct{}{}
 				}
 			}
+			budget.release(res.cost)
 		default:
 			return
 		}
@@ -747,6 +785,16 @@ func (l *Listener) handlePacket(p ParsedPacket) (*Session, bool) {
 			return nil, true
 		}
 	}
+	// 4) pending 四元组在握手阶段产生的非首包流量，例如纯 ACK 和伪
+	// ClientHello（0x16 记录）：它们没有 AppData 首包头，handleFirstPacket
+	// 解不开，但确实属于正在建立的伪连接。
+	//
+	// **必须返回 consumed=true**：Linux 上 nft 动态集合会 DROP 它们，
+	// 但 Windows 走 WinDivert，若判成无关流量回注给内核，内核找不到 socket
+	// 会回 RST，中间设备拆 NAT 映射，握手直接失败。
+	if l.hasPending(client) {
+		return nil, true
+	}
 	// 不认识：不消费（Windows 会重新注入给内核）。
 	return nil, false
 }
@@ -757,6 +805,21 @@ func (l *Listener) sessionFor(client netip.AddrPort) *Session {
 	sess := l.byAddr[client]
 	l.mu.RUnlock()
 	return sess
+}
+
+// hasPending 报告这个四元组是否处于「已回 SYN-ACK、等待首包」的握手窗口内。
+//
+// 窗口比 synStateTTL 短时不拒绝（返回 true 即可消费掉握手包）：
+// 超时由 maintainLoop 回收，这里只判断存在性与存活时间，
+// 避免过期 pending 永远吞掉同四元组的后续真实流量。
+func (l *Listener) hasPending(client netip.AddrPort) bool {
+	l.mu.RLock()
+	st, ok := l.pending[client]
+	l.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	return time.Since(st.at) < synStateTTL
 }
 
 // handleSYN 回应 SYN-ACK 并登记 pending（对应 Rust 的 SYN 分支）。
@@ -867,7 +930,13 @@ func (l *Listener) handleSYN(client netip.AddrPort, p ParsedPacket, isnMark uint
 // Linux 上它只用于日志/正确性表达，AF_PACKET 是内核的被动复制。
 func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (consumed bool) {
 	var (
-		plain   []byte
+		// plains 收集本段里所有已认证的 AppData 明文。
+		//
+		// **不能只取第一条就 break**：网卡 GRO 会把多个 TCP 段合并成一个
+		// skb，客户端首包响应里也可能同时带多条 QUIC Initial/Data 记录。
+		// 只交付第一条会静默丢掉同段后续 QUIC 包，而 peerSeq 仍按整段末尾
+		// 推进，相当于在 TCP 层把它们确认掉了（丢失不可见、只表现为重传/卡顿）。
+		plains  [][]byte
 		entry   *userEntry
 		firstOK bool
 	)
@@ -875,20 +944,41 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 		if rec.Type != RecAppData {
 			continue
 		}
-		ver, authID, ok := ParseFirstHeader(rec.Payload)
-		if !ok || ver != ProtocolVersion {
+		if !firstOK {
+			// 第一条 AppData 必须带首包头并用对应凭据的密钥认证，
+			// 认证成功才算选定了本研究中的凭据（entry）。
+			ver, authID, ok := ParseFirstHeader(rec.Payload)
+			if !ok || ver != ProtocolVersion {
+				continue
+			}
+			e, found := l.creds.lookup(authID)
+			if !found {
+				continue
+			}
+			out, ok := e.codec.OpenFirst(rec.Payload)
+			if !ok {
+				continue
+			}
+			plain := make([]byte, len(out))
+			copy(plain, out)
+			plains = append(plains, plain)
+			entry = e
+			firstOK = true
 			continue
 		}
-		e, found := l.creds.lookup(authID)
-		if !found {
-			continue
+		// 同段后续记录：客户端在收到服务端首个可解密包之前每个包都带
+		// 首包头（established 为 false），所以优先按首包解；兼容已建立
+		// 标志的情况再退回后续包格式。
+		out, ok := entry.codec.OpenFirst(rec.Payload)
+		if !ok {
+			out, ok = entry.codec.Open(rec.Payload)
 		}
-		out, ok := e.codec.OpenFirst(rec.Payload)
 		if !ok {
 			continue
 		}
-		plain, entry, firstOK = out, e, true
-		break
+		plain := make([]byte, len(out))
+		copy(plain, out)
+		plains = append(plains, plain)
 	}
 	if !firstOK {
 		// 不是我们的客户端，或密钥不对：不消费本帧（Windows 会把它还给内核）。
@@ -967,10 +1057,13 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	// 启动收包？**不能**：服务端所有会话共享 Listener 的收包协程，
 	// 会话自己再起一个会把别家会话的包抢走（见 AGENTS.md 约束 3）。
 
-	// 把首包投进队列，让上层的 quic.Transport 一启动就能读到。
+	// 把首包里的全部已认证记录按原顺序投进队列，让上层的
+	// quic.Transport 一启动就能读到。
 	sess.lastSeenAt.Store(time.Now().UnixNano())
-	sess.pktsRecv.Add(1)
-	sess.deliver(plain)
+	for _, plain := range plains {
+		sess.pktsRecv.Add(1)
+		sess.deliver(plain)
+	}
 
 	// 非阻塞投递到 acceptCh：recvLoop 是全服唯一的收包协程，若上层 Accept 积压，
 	// 在这里阻塞会把全服所有已有连接全部冻结；队列满时放弃该新会话并清理表项。
@@ -1025,6 +1118,9 @@ func newServerSession(raw *rawSocket, codec *Codec, peer netip.AddrPort,
 		lastAck:    time.Now(),
 		rx:         make(chan []byte, rxQueueDepth),
 		closeCh:    make(chan struct{}),
+		// 握手阶段单包缓冲预分配：wPkt 为零值时每次都重新分配，
+		// 这里按 MTU 余量预放置，让 ServerHello/ACK 构包复用同一块内存。
+		wPkt: make([]byte, 0, txBufCap),
 		// 只给上层做身份映射，任何日志都不能引用它。
 		credentialPassword: credentialPassword,
 	}

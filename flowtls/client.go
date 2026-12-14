@@ -142,6 +142,11 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		remotePort: cfg.Server.Port(),
 		ipid:       uint16(randomUint32()),
 		clock:      NewTcpClock(),
+		// 回包 ISN 标记：只用于校验 SYN-ACK（确认对面是我们的服务端）。
+		// 少赋值会让 isSYNACKFor 退化为只看 SYN+ACK，无法识别同端口真网站。
+		isnMark: cfg.ISNMark,
+		// 握手单包缓冲预分配，避免 ClientHello 构包时重复分配。
+		wPkt: make([]byte, 0, txBufCap),
 		// Rust 在 SYN 之前就把 seq 设为 isn+1（SYN 占 1 个序号）
 		seq:     isn + 1,
 		lastAck: time.Now(),
@@ -309,5 +314,15 @@ func (s *Session) handleSYNACK(p ParsedPacket) {
 //
 // 真正的鉴权是后续 AEAD，不靠这个字段，所以放宽不会降低安全性。
 func (s *Session) isSYNACKFor(p ParsedPacket) bool {
-	return p.Flags&TCPSYN != 0 && p.Flags&TCPACK != 0
+	if p.Flags&TCPSYN == 0 || p.Flags&TCPACK == 0 {
+		return false
+	}
+	// 服务端回 SYN-ACK 时把自己这一侧的 ISN 低 16 位也打上同一标记
+	// （见 handleSYN）；客户端据此确认对面是本协议服务端，
+	// 而不是同端口伪装的其它服务/真网站（真网站内核不会产生带标记的 ISN）。
+	// s.isnMark == 0 只会在单测手工构造 Session 时出现，此时保持旧行为。
+	if s.isnMark != 0 && ISNMarkOf(p.Seq) != s.isnMark {
+		return false
+	}
+	return true
 }

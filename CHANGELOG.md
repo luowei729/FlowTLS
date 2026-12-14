@@ -1,5 +1,112 @@
 # CHANGELOG
 
+## 2026-12-15 (北京时间) — 1.14.4-rev.25
+
+### 修复：核心传输层审查项全部落地 + FlowTLS「允许不安全」与 anytls 对齐
+
+**wire format 未改动**（冻结向量门禁 `docs/interop_check.sh` 仍 PASS）。
+内层 QUIC TLS 的证书行为有增强：服务端配置了真证书时复用它供客户端严格校验，
+未配置时回落自签（兼容旧行为）。
+
+#### P0（数据面 / 静默丢包 / 握手失败）
+
+1. **客户端 UDP 域名目标必然失败并关掉整条 UDP 中继**（`flowtls/quic/udp.go`）
+   - `udpConn` 未实现 sing-box 的 `N.NetPacketConn`，`bufio.NewPacketConn` 退化成
+     `ExtendedPacketConn`，把 `M.Socksaddr` 转成 `*net.UDPAddr` 丢掉域名（`Fqdn`），
+     `EncodeAddressFrame` 报错后 `packetConnectionCopy` 直接关闭整个 UDP 会话。
+   - 现实现 `ReadPacket`/`WritePacket`（域名原样传递），`WriteTo` 也支持域名地址；
+     `udpPacket`/`udpSession` 用 `M.Socksaddr` 保存目标。
+2. **UDP 超过 MTU 返回错误会杀掉整条 UDP 中继**（`flowtls/quic/udp.go`）
+   - 改为按 UDP 语义静默丢弃该包（`WritePacket`/`WriteTo` 返回成功），与 hysteria2
+     / 服务端 `inboundPacketConn.WritePacket` 一致；sing-box 只把 `EMSGSIZE` 当可忽略，
+     自定义错误会导致整条 packet conn 被关闭。
+3. **服务端首包只交付第一条 AppData，GRO 合并帧会静默丢弃后续 QUIC 包**
+   （`flowtls/listener.go`）
+   - `handleFirstPacket` 解出第一条记录就 `break`，同段后续记录丢弃而 `peerSeq`
+     仍按整段推进（相当于 TCP 层确认了丢失数据）。现认证首条凭据后，按顺序交付
+     本段全部已解密 AppData 记录。
+4. **Windows 服务端把握手 ACK / 伪 ClientHello 回注内核触发 RST**
+   （`flowtls/listener.go`）
+   - `pending` 四元组在首包到达前的纯 ACK 与 0x16 握手记录既不是首包也不命中
+     `protocolOwned`（只认纯 SYN+ISN 标记），Windows WinDivert 会 Reinject 给内核，
+     内核无 socket 回 RST 拆 NAT。现 `pending` 窗口内的包一律标记 consumed。
+
+#### P1（协议状态机 / 竞态 / 凭据管理）
+
+5. **客户端未校验服务端 SYN-ACK 的 ISN 标记**（`flowtls/client.go`、
+   `flowtls/session.go`）
+   - `Dial` 未给 `Session.isnMark` 赋值、`isSYNACKFor` 只判 SYN+ACK，同端口真网站
+     或错误目标的 SYN-ACK 会被接受。现按服务端 SYN-ACK 的 ISN 低 16 位校验标记；
+     标记不匹配的 SYN-ACK 直接丢弃，不再落入 `handleIncoming` 污染 `peerSeq`/时间戳。
+6. **`deadlineSignal` 旧定时器回调误关新 deadline 的 channel**
+   （`flowtls/session.go`）
+   - 增加 generation 计数，旧 `time.AfterFunc` 回调只能关闭自己那代的 channel，
+     消除「新 deadline 被提前判超时」。
+7. **`DynamicUsers` 空凭据使用公开可推导的兜底 ISN 标记**
+   （`flowtls/config.go`）
+   - 删除开源代码里的 `defaultISNMarkSeed` 兜底；空凭据返回空标记集合（谁都不认），
+     等 `AddPasswords` 刷新真实标记，避免面板启动窗口暴露固定指纹。
+8. **`RemovePasswords` 未清理已关闭会话；并发增删凭据会丢标记刷新**
+   （`flowtls/listener.go`）
+   - 删除凭据时同步从 `byAddr` 移除受害者会话；`AddPasswords`/`RemovePasswords`
+     与 ISN 标记/防火墙刷新用 `credsMu` 串行化（`refreshMarksLocked`）。
+
+#### P2（边界与资源）
+
+9. **IPv6 通配伪装站被强制改绑 IPv4**（`flowtls/masquerade.go`）
+   - `NewMasquerade` 只把空 host 转 `0.0.0.0`，保留 `"::"`，避免 IPv6 探测看到
+     「TCP 可连、TLS 不应答」。
+10. **`TcpClock.Observe` 允许时间戳回退**（`flowtls/packet.go`）
+    - 按 RFC 7323 PAWS 单调规则忽略乱序旧包的 TSval，防止回包 `TSecr` 回退特征。
+11. **`Session.LocalAddr` 未使用会话 `localIP`**（`flowtls/session.go`）
+    - 多 IP 主机上 `LocalAddr` 与 `appendSegmentLocked` 实际源地址不一致；现优先
+      会话 `localIP`。
+12. **握手单包缓冲 `wPkt` 从未预分配、收包交接队列无字节上限**
+    （`flowtls/session.go`、`flowtls/listener.go`、新增 `flowtls/frame_budget.go`）
+    - `wPkt` 在构造会话时预分配；交接队列保留 8192 帧深度，同时加 32MB 字节预算，
+      避免慢会话阻塞 `deliver` 时被 GRO 大帧撑到数百 MB。
+
+#### 面板 / 订阅 / 证书校验（与 anytls 定义对齐）
+
+13. **v2board「允许不安全」定义以 anytls 为准**（`v2board` +
+    `flowtls/quic` + `sing-box` + 订阅插件 + PassWall）
+    - anytls 的定义：`insecure=1`（面板「是」）→ **不校验服务端证书**；
+      `insecure=0`（面板「否」）→ **要求校验证书**；`server_name` 在校验时作为
+      TLS ServerName。
+    - v2board：`v2_server_flowtls` 补 `insecure` 列（`install.sql`/`update.sql`，
+      默认 1 兼容旧部署的「不校验」历史行为；选「否」保存后为 0），
+      `FlowtlsController` 验证 `required|in:0,1`，`buildFlowtls` 输出顶层
+      `insecure` 布尔，`Helper::buildFlowtlsUri` 输出 `insecure=1/0`，缺列时
+      回退默认 1。
+    - sing-box：`FlowTLSOutboundOptions` 新增 `Insecure *bool`（`json:"insecure"`）；
+      `insecure=true` 不校验证书，`insecure=false` 用 `sni`（为空时用 server）
+      作为 `ServerName` 校验证书；未填保持历史默认不校验，兼容旧配置。
+      出站通过 `flowtls/quic.ClientTLSConfigFor` 传给内层 QUIC。
+    - 服务端：sing-box inbound 复用 `masquerade` 证书、V2bX `core/flowtls`
+      复用 `CertConfig` 证书作为内层 QUIC 证书（加载失败时回落自签），
+      这样「允许不安全=否」可以真正完成证书链校验；自签场景必须选「是」。
+    - 订阅插件 `plugin-node-convert.js`、PassWall 补丁包同步解析/透传
+      `insecure`（`insecure=1/0` 或 `allow_insecure=1/0`），并新增 PassWall
+      「允许不安全」字段与出站映射。
+    - `sni` 说明更新：既是伪 ClientHello 的 SNI，也是内层 QUIC 严格校验时的
+      `ServerName`（填错域名在 `insecure=false` 时会校验失败，`insecure=true`
+      时不影响连接）。
+    - 回归测试：`flowtls/quic/tls_test.go`（映射语义 + 真实 QUIC 握手严格失败/
+      宽松成功 + 证书文件加载）、`sing-box/protocol/flowtls/outbound_test.go`、
+      `flowtls/transport_v25_test.go`、`flowtls/quic/udp_v25_test.go`、
+      PassWall `scripts/luatest.lua`。
+
+### 验证
+
+- `cd flowtls && go test -race ./...`：PASS（含新增测试）
+- `cd sing-box && go test -race ./protocol/flowtls/...`：PASS
+- `make platforms`（8 个平台组合）：PASS
+- `bash docs/interop_check.sh`：PASS
+- `bash docs/leak_check.sh`：PASS
+- `cd V2bX && GOEXPERIMENT=jsonv2 go test -tags "flowtls flowtls_olddeps" ./core/flowtls/`：PASS
+- PassWall `lua scripts/luatest.lua .`：全部通过
+- `php -l`（v2board 改动文件）与 `node --check plugin-node-convert.js`：PASS
+
 ## 2026-12-13 (北京时间) — 1.14.4-rev.24
 
 ### 修复：FlowTLS 核心传输层与适配层全量深度审查（15 项 Bug 修复）

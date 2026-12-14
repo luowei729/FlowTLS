@@ -16,6 +16,7 @@ package flowtls
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -220,6 +221,19 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		cfg.LocalIP = a.Unmap()
 	}
 
+	// 内层 QUIC 证书：有同端口伪装站的真证书就复用它，让客户端
+	// 「允许不安全=否」能真正完成证书校验；没有则用库内的运行时自签证书
+	// （只能配合客户端「允许不安全=是」，与之前行为一致）。
+	var quicTLS *tls.Config
+	if h.opts.Masquerade != nil &&
+		h.opts.Masquerade.CertificatePath != "" && h.opts.Masquerade.KeyPath != "" {
+		tc, terr := ftquic.LoadServerTLSConfig(h.opts.Masquerade.CertificatePath, h.opts.Masquerade.KeyPath)
+		if terr != nil {
+			return E.Cause(terr, "flowtls: 加载内层 QUIC 证书失败")
+		}
+		quicTLS = tc
+	}
+
 	onStats := func(s ftquic.PathStats) {
 		h.logger.Debug("flowtls: QUIC 路径统计 peer=", s.Remote,
 			" rtt=", s.RTT.Round(time.Millisecond),
@@ -232,6 +246,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 
 	srv, err := ftquic.NewServer(ftquic.ServerOptions{
 		FlowTLS: cfg,
+		TLS:     quicTLS,
 		// 与 hysteria2 同一对：up 限本端发送，down 回给客户端限它的发送。
 		// 真正发出去的是 min(本端 up, 客户端报的 down)。
 		SendBPS:    mbpsToBPS(h.opts.UpMbps),
