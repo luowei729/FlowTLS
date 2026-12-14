@@ -302,6 +302,33 @@ func TestBuildClientHelloSNIIsCosmetic(t *testing.T) {
 	}
 }
 
+// TestListenFamiliesMatchesAnytls 钉住 ListenIP 地址族语义与 anytls/sing-box 一致：
+//   - 0.0.0.0 只启用 IPv4（sing-box 会显式转成 tcp4）；
+//   - :: 启用双栈（sing-box 对 :: 使用 tcp + [::]，Go/Linux 下为 v4+v6）；
+//   - 具体地址只启用对应族。
+func TestListenFamiliesMatchesAnytls(t *testing.T) {
+	cases := []struct {
+		addr   string
+		wantV4 bool
+		wantV6 bool
+	}{
+		{"0.0.0.0", true, false},
+		{"::", true, true},
+		{"127.0.0.1", true, false},
+		{"203.0.113.10", true, false},
+		{"::1", false, true},
+		{"2607:9d00:2000:3e8::1", false, true},
+	}
+	for _, tc := range cases {
+		addr := netip.MustParseAddr(tc.addr)
+		v4, v6 := listenFamilies(addr)
+		if v4 != tc.wantV4 || v6 != tc.wantV6 {
+			t.Errorf("listenFamilies(%s)=(%v,%v)，期望 (%v,%v)",
+				tc.addr, v4, v6, tc.wantV4, tc.wantV6)
+		}
+	}
+}
+
 // TestNewServerSessionPreallocWPkt 钉住握手缓冲预分配（避免每包重新分配）。
 func TestNewServerSessionPreallocWPkt(t *testing.T) {
 	codec, err := NewServerCodec("pw")

@@ -750,6 +750,9 @@ type recvResult struct {
 	// cost 是交给 frameBudget 的字节数（与 acquire 的 n 一致）；
 	// 错误帧或无数据帧为 0。消费方处理完必须 release(cost) 归还预算。
 	cost int
+	// source 是服务端收包时该帧来自的 raw 通道（双栈时区分 v4/v6），
+	// 用于按对应通道回注（Windows）；客户端单栈会话为 nil。
+	source *rawSocket
 }
 
 // recvLoop 是收包协程：读原始帧 → 过滤 → 解密 → 投递（对应 Rust 收包线程）。

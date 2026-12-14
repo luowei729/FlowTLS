@@ -59,7 +59,7 @@ udp:
 
 | Rust YAML | sing-box JSON | 说明 |
 |---|---|---|
-| `listen: "0.0.0.0:8443"` | `listen` + `listen_port` | 拆成两个字段 |
+| `listen: "0.0.0.0:8443"` | `listen` + `listen_port` | 拆成两个字段。地址族语义对齐 anytls：`"0.0.0.0"` 仅 IPv4，`"::"` 同时监听 IPv4+IPv6（双栈），具体地址只服务对应族 |
 | `password` | `password` | 一致；外层 AEAD 的密钥来源 |
 | `users[].name/password` | `passwords: ["…"]` | **字段换了**：服务端从 rev.12 起没有「用户」概念，只有「凭据」。`users` 仍能解析（`name` 忽略），但新配置请用 `passwords` |
 | `faketcp.ip_id_magic` | （删掉即可） | 新版由 `HKDF(password)` 自动派生，两端一致 |

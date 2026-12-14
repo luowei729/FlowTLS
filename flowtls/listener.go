@@ -50,6 +50,30 @@ type synState struct {
 // synStateTTL 是 pending 复用窗口（Rust `s.at.elapsed() < 10s`）。
 const synStateTTL = 10 * time.Second
 
+// listenFamilies 根据 listen 地址返回需要建立的地址族通道。
+//
+// 语义对齐 anytls 使用的 sing-box common/listener（M.NetworkFromNetAddr）：
+//   - 0.0.0.0 → 网络 "tcp4"，只监听 IPv4；
+//   - ::      → 网络 "tcp" + "[::]:port"，Go/Linux 上是 IPv4+IPv6 双栈
+//     （v4-mapped 也接受）；
+//   - 具体地址 → 只监听对应地址族。
+//
+// 伪 TCP 的 raw socket 一次只能绑一个地址族，所以把 :: 拆成 raw4 + raw6
+// 两条通道；不能把 0.0.0.0 也当成双栈，那与 anytls 的 tcp4 语义相反。
+func listenFamilies(listen netip.Addr) (wantV4, wantV6 bool) {
+	if !listen.IsValid() {
+		return true, false
+	}
+	listen = listen.Unmap()
+	if listen.IsUnspecified() {
+		if listen.Is4() {
+			return true, false // 0.0.0.0：只 IPv4
+		}
+		return true, true // ::：对齐 anytls/[::] 的双栈行为
+	}
+	return listen.Is4(), listen.Is6()
+}
+
 // ListenerOptions 是 NewListener 的参数。
 type ListenerOptions struct {
 	// IdleTimeout 是单条会话的空闲回收时间，默认 120s。
@@ -62,7 +86,16 @@ type ListenerOptions struct {
 
 // Listener 是服务端入口：接收伪造 TCP 连接并交给上层（quic.Transport）。
 type Listener struct {
-	raw *rawSocket
+	// raw 是主 raw 通道（单栈与旧测试的兼容别名）。
+	//
+	// 伪 TCP 走 raw socket，一个 raw socket 只能绑定一个地址族。地址族语义
+	// 对齐 anytls/sing-box 的 ListenIP：
+	//   - 0.0.0.0 → 只建 IPv4 raw；
+	//   - ::      → raw4 + raw6（Go 的 [::] 是双栈监听，anytls 的 :: 同样如此）；
+	//   - 具体地址 → 只建对应族。
+	raw  *rawSocket
+	raw4 *rawSocket
+	raw6 *rawSocket
 	// creds 是凭据表（authID → 该凭据的编解码器）。
 	//
 	// 叫 creds 而不是 users：本轮改动去掉了用户名，服务端认识的是
@@ -84,8 +117,10 @@ type Listener struct {
 	// fixedMark 是配置里显式钉死的标记（0 表示按凭据派生）。
 	// 非 0 时增删用户不改变标记集合。
 	fixedMark uint16
-	// firewallFamily 是本 Listener 的地址族，重写防火墙规则时要用。
-	firewallFamily bool
+	// firewallV4 / firewallV6 表示需要写入哪个地址族的防火墙规则
+	// （仅 nft 不可用时的 iptables 回落需要区分；nft 脚本本身双栈）。
+	firewallV4 bool
+	firewallV6 bool
 	// logger 是诊断日志出口，恒非 nil（构造时经 loggerOr 归一）。
 	//
 	// 服务端所有会话共享它：收包路径是单协程共享 socket，
@@ -158,41 +193,98 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	// 凭据的标记都纳入识别范围。
 	isnMarks := cfg.ISNMarks()
 
-	// 源地址与探测目的的选取，按优先级：
-	//
-	//   1. 源地址：配置的 local_ip 优先（NAT 云主机要显式填内网地址）；
-	//      没配时**用 listen 的具体地址**——客户端发往的就是这个地址，
-	//      回包源地址填它永远正确，而且不需要任何路由探测。
-	//   2. 探测目的：listen 是具体地址时就用它（回环/单 IP 机器可离线建 socket）；
-	//      listen 是通配地址（0.0.0.0 / ::）时才用公网地址逼出默认路由。
-	//
-	// 为什么必须这样：之前无条件用 8.8.8.8 探测，在只有 link-local 的机器
-	// （或 IPv6 还没配全局地址的云主机）上会直接 `network is unreachable`，
-	// 连 `listen: ::1` 的本机联调都起不来。用 listen 自身地址就不依赖出口。
+	// 监听地址与地址族（对齐 anytls/sing-box 的 ListenIP 语义）：
+	//   - 0.0.0.0 → 只建 IPv4 raw（sing-box 的 NetworkFromNetAddr 会转成 tcp4）；
+	//   - :: → raw4 + raw6（Go 的 [::] 是双栈监听，anytls 配置 :: 即靠此）；
+	//   - 具体地址 → 只有对应那一族。
+	// 若配置写 0.0.0.0 却期望 IPv6，nft 仍会 DROP 带标记的 v6 SYN，但没有
+	// v6 raw 去回 SYN-ACK，现象就是「IPv6 节点 Ping 通但 TCPing/URL 全超时」。
 	listenAddr := cfg.Listen.Addr().Unmap()
-	isV6 := listenAddr.Is6()
-	local := cfg.LocalIP
-	if !local.IsValid() && !listenAddr.IsUnspecified() {
-		local = listenAddr
+	wantV4, wantV6 := listenFamilies(listenAddr)
+	wildcard6 := !listenAddr.IsValid() || (listenAddr.IsUnspecified() && listenAddr.Is6())
+
+	// local_ip 只对同地址族生效；跨族时留空让 newRawSocket 各自路由探测。
+	localV4 := cfg.LocalIP
+	if localV4.IsValid() && localV4.Unmap().Is6() {
+		localV4 = netip.Addr{}
 	}
-	dst := listenAddr
-	if dst.IsUnspecified() || !dst.IsValid() {
-		if isV6 {
-			dst = netip.MustParseAddr("2001:4860:4860::8888")
-		} else {
-			dst = netip.MustParseAddr("8.8.8.8")
-		}
+	localV6 := cfg.LocalIP
+	if localV6.IsValid() && !localV6.Unmap().Is6() {
+		localV6 = netip.Addr{}
 	}
+	if !localV4.IsValid() && listenAddr.Is4() && !listenAddr.IsUnspecified() {
+		localV4 = listenAddr
+	}
+	if !localV6.IsValid() && listenAddr.Is6() && !listenAddr.IsUnspecified() {
+		localV6 = listenAddr
+	}
+
+	// 探测目的：listen 是具体地址时用它（回环/单 IP 机器可离线建 socket）；
+	// 通配地址则用公网地址逼出默认路由（与远端探测逻辑一致）。
+	dstV4 := netip.MustParseAddr("8.8.8.8")
+	if listenAddr.Is4() && !listenAddr.IsUnspecified() {
+		dstV4 = listenAddr
+	}
+	dstV6 := netip.MustParseAddr("2001:4860:4860::8888")
+	if listenAddr.Is6() && !listenAddr.IsUnspecified() {
+		dstV6 = listenAddr
+	}
+
 	// 服务端传 true：下载方向的服务端要发全部数据，
 	// AF_PACKET 在 1 核 ARM 上比 IPPROTO_RAW 快 3~4 倍（见 socket_linux.go 文件头）。
 	//
 	// role 只有 Windows 用（WinDivert 过滤器在 Open() 时固定，需要监听端口）。
-	raw, err := newRawSocket(dst, local, logger, true, socketRole{
-		server:     true,
-		listenPort: cfg.Listen.Port(),
-	})
-	if err != nil {
-		return nil, err
+	role := socketRole{server: true, listenPort: cfg.Listen.Port()}
+	var (
+		raw4 *rawSocket
+		raw6 *rawSocket
+		err4 error
+		err6 error
+	)
+	if wantV4 {
+		raw4, err4 = newRawSocket(dstV4, localV4, logger, true, role)
+	}
+	if wantV6 {
+		raw6, err6 = newRawSocket(dstV6, localV6, logger, true, role)
+	}
+	if wantV4 && raw4 == nil {
+		if !wildcard6 {
+			// 显式 IPv4（含 0.0.0.0）建不出来：必须报错，不能静默换族。
+			return nil, err4
+		}
+		logger.Warn("flowtls: IPv4 raw socket 不可用，仅监听 IPv6: ", err4)
+	}
+	if wantV6 && raw6 == nil {
+		if !wildcard6 {
+			// 显式 IPv6 具体地址建不出来：直接报错。
+			if raw4 != nil {
+				_ = raw4.Close()
+			}
+			return nil, err6
+		}
+		// :: 是双栈通配：若本机/平台不支持 IPv6（如没有 v6 路由、Windows
+		// 只有 v4 WinDivert），降级为只监听 IPv4，而不是让服务起不来。
+		// 这也与 rev.25 之前 0.0.0.0 的旧行为兼容。
+		if raw4 != nil {
+			logger.Warn("flowtls: IPv6 raw socket 不可用，仅监听 IPv4: ", err6)
+		}
+	}
+	if raw4 == nil && raw6 == nil {
+		if err4 != nil {
+			return nil, err4
+		}
+		if err6 != nil {
+			return nil, err6
+		}
+		return nil, errors.New("flowtls: 无法创建 IPv4/IPv6 raw socket")
+	}
+	// 主 raw（对外 Addr/LocalIP 与旧测试的兼容别名）：
+	// 与 listen 地址族一致优先（:: 时选 v6 为主），否则落到可用的那一族。
+	raw := raw4
+	if listenAddr.Is6() && raw6 != nil {
+		raw = raw6
+	} else if raw == nil {
+		raw = raw6
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -204,10 +296,14 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	// 少了它们内核会自己回 SYN-ACK / RST，把伪连接和同端口的真实网站都搞乱。
 	// 写不进去就带着原因失败，比静默不通强。
 	//
-	// isV6 只影响 nft 不可用时的 iptables 回落（ip6tables + u32 偏移 44）；
-	// nft 脚本本身是双栈的（同一个端口可能同时跑 v4/v6 两个 inbound）。
-	if err := EnsureServer(cfg.Listen.Port(), isnMarks, isV6); err != nil {
-		_ = raw.Close()
+	// nft 脚本本身双栈；nft 不可用时按实际启用的地址族写 iptables/ip6tables。
+	if err := EnsureServerFamilies(cfg.Listen.Port(), isnMarks, raw4 != nil, raw6 != nil); err != nil {
+		if raw4 != nil {
+			_ = raw4.Close()
+		}
+		if raw6 != nil && raw6 != raw4 {
+			_ = raw6.Close()
+		}
 		cancel()
 		return nil, err
 	}
@@ -218,6 +314,8 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 
 	l := &Listener{
 		raw:    raw,
+		raw4:   raw4,
+		raw6:   raw6,
 		port:   cfg.Listen.Port(),
 		creds:  creds,
 		logger: logger,
@@ -234,8 +332,10 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 		ctx:              ctx,
 		cancel:           cancel,
 		// 显式钉死的标记在增删用户时保持不变（兼容已冻结的部署）。
-		fixedMark:      cfg.ISNMark,
-		firewallFamily: isV6,
+		fixedMark: cfg.ISNMark,
+		// 仅用于 nft 不可用时的 iptables 回落：实际启用了哪个族就写哪个族。
+		firewallV4: raw4 != nil,
+		firewallV6: raw6 != nil,
 	}
 	// isnMarks 漏传时 `isnMarkOf` 恒返回 0，现象是「服务端永远不回 SYN-ACK」，
 	// 而且日志上完全看不出原因。先存一份初始快照。
@@ -256,7 +356,64 @@ func (l *Listener) Addr() netip.AddrPort {
 func (l *Listener) LocalIP() netip.Addr { return l.raw.localIP }
 
 // SendMode 返回底层发送路径描述，供上层记启动日志。
-func (l *Listener) SendMode() string { return l.raw.SendMode() }
+//
+// 双栈时同时报告两族的路径，避免启动日志只看到 IPv4 而误以为没有 IPv6。
+func (l *Listener) SendMode() string {
+	if l.raw4 != nil && l.raw6 != nil && l.raw4 != l.raw6 {
+		return "v4[" + l.raw4.SendMode() + "] v6[" + l.raw6.SendMode() + "]"
+	}
+	if l.raw != nil {
+		return l.raw.SendMode()
+	}
+	return "none"
+}
+
+// rawFor 返回处理该地址族使用的 raw socket。
+//
+// 测试手工构造的 Listener 通常只有 raw 字段（raw4/raw6 为 nil），
+// 此时一律回退到 raw，保持旧行为不变。
+func (l *Listener) rawFor(addr netip.Addr) *rawSocket {
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if l.raw6 != nil {
+			return l.raw6
+		}
+	} else if addr.Is4() {
+		if l.raw4 != nil {
+			return l.raw4
+		}
+	}
+	if l.raw != nil {
+		return l.raw
+	}
+	if addr.Is6() {
+		return l.raw6
+	}
+	return l.raw4
+}
+
+// uniqueRaws 返回去重后的 raw socket 列表（双栈时为 v4 与 v6 两条）。
+//
+// l.raw 是单栈兼容别名，双栈时它等于 raw4 或 raw6，必须去重后再关闭/读包，
+// 否则同一 fd 会被关闭两次或同一个 socket 被两个协程并发读。
+func (l *Listener) uniqueRaws() []*rawSocket {
+	var out []*rawSocket
+	add := func(r *rawSocket) {
+		if r == nil {
+			return
+		}
+		for _, x := range out {
+			if x == r {
+				return
+			}
+		}
+		out = append(out, r)
+	}
+	add(l.raw)
+	add(l.raw4)
+	add(l.raw6)
+	return out
+}
 
 // Credentials 返回凭据条数（供启动日志展示）。
 //
@@ -363,7 +520,7 @@ func (l *Listener) refreshMarksLocked() {
 	l.storeMarks(marks)
 	// 重写防火墙：nft 脚本是「先 flush chain 再整批 add」，
 	// 所以新标记会自动生效，旧标记自动消失。
-	if err := EnsureServer(l.port, marks, l.firewallFamily); err != nil {
+	if err := EnsureServerFamilies(l.port, marks, l.firewallV4, l.firewallV6); err != nil {
 		// 这里不能返回错误给调用方：凭据已经加进去了，用户能连上
 		// （Linux 上 AF_PACKET 是内核处理的被动复制，规则只决定
 		// 「内核要不要同时处理同一个包」）。报错会让面板以为整轮同步失败。
@@ -400,8 +557,12 @@ func (l *Listener) Close() error {
 	var err error
 	l.closeOnce.Do(func() {
 		l.cancel()
-		// 关 raw socket 会唤醒阻塞在 Recv 上的 recvLoop
-		err = l.raw.Close()
+		// 关所有 raw socket 会唤醒阻塞在 Recv 上的读协程（双栈有两条）。
+		for _, r := range l.uniqueRaws() {
+			if cerr := r.Close(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
 	})
 	l.wg.Wait()
 
@@ -420,108 +581,32 @@ func (l *Listener) Close() error {
 	return err
 }
 
-// recvLoop 是唯一的收包分发协程：由单一子协程读原始帧入队，主循环按序解析分发。
+// recvLoop 是唯一的收包分发协程：每个 raw 通道一个子协程读原始帧入队，
+// 主循环按序解析分发。
 //
-// 单一 socket 读取者原则：只有内部读协程访问 l.raw.Recv / recvBatch / TakeFrameHandle，
+// 单一 socket 读取者原则：每个 raw 通道只有自己的读协程访问，
 // 避免主循环与子协程并发读同一 recvFD 造成帧乱序（握手 SYN 与首包倒置、QUIC 虚假丢包）
-// 以及 WinDivert 下 lastAddr 的并发覆写竞争。
+// 以及 WinDivert 下 lastAddr 的并发覆写竞争。双栈时 v4/v6 各一个读协程，
+// 各自持有独立的 recvmmsg 槽位与接收缓冲，互不共享。
 //
 // 延迟确认追踪：用 pendingAck 集合保留仍有未确认数据段的会话，
 // 只有 flushDelayedACK 确认已清空（或会话已关闭）后才移出，
 // 避免每轮清空 touched 后 5ms 心跳永远遍历空切片导致单包尾包永不发 ACK。
 func (l *Listener) recvLoop() {
 	defer l.wg.Done()
-	// 批量收包的槽位：仅当 FLOWTLS_RECVMMSG=1 时分配，由唯一读协程独占使用。
-	var slots *recvSlots
-	if recvBatchEnabled() {
-		slots = newRecvSlots()
-	}
 	pendingAck := make(map[*Session]struct{}, 16)
 	frames := make(chan recvResult, recvHandoffDepth)
 	// 交接队列在途帧总字节预算（与客户端一致）：避免一条慢会话阻塞
 	// deliver 时 frames 堆满数百 MB 的 GRO 大帧。
 	budget := newFrameBudget()
-	// 将读子协程纳入 l.wg，确保 Listener.Close() 返回时无任何残留协程。
-	l.wg.Add(1)
-	go func() {
-		defer l.wg.Done()
-		scratch := make([]byte, recvBufSize)
-		for {
-			if l.ctx.Err() != nil {
-				return
-			}
-			n, err := l.raw.Recv(scratch)
-			if errors.Is(err, errSocketClosed) || l.ctx.Err() != nil {
-				return
-			}
-			var frame []byte
-			if err == nil && n > 0 {
-				if !budget.acquire(n, l.ctx.Done()) {
-					return
-				}
-				frame = make([]byte, n)
-				copy(frame, scratch[:n])
-			}
-			// **必须在这里立刻取句柄**：Recv 一返回，下一次循环就可能把它覆盖。
-			// 因为只有本协程读 l.raw，TakeFrameHandle 无并发竞争。
-			h := l.raw.TakeFrameHandle()
-			select {
-			case frames <- recvResult{frame: frame, h: h, err: err, cost: len(frame)}:
-			case <-l.ctx.Done():
-				budget.release(len(frame))
-				return
-			}
-			if err != nil {
-				select {
-				case <-time.After(10 * time.Millisecond):
-				case <-l.ctx.Done():
-					return
-				}
-				continue
-			}
-			// 开启 recvmmsg 时在同一读协程内顺序排空，保证帧序严格一致。
-			if slots != nil {
-				for done := 1; done < maxRecvBatch; {
-					if l.ctx.Err() != nil {
-						return
-					}
-					cnt, berr := l.raw.recvBatch(slots)
-					if berr != nil {
-						if errors.Is(berr, errSocketClosed) || l.ctx.Err() != nil {
-							return
-						}
-						select {
-						case frames <- recvResult{err: berr}:
-						case <-l.ctx.Done():
-							return
-						}
-						break
-					}
-					if cnt == 0 {
-						break
-					}
-					for i := 0; i < cnt; i++ {
-						if slots.lens[i] <= 0 {
-							continue
-						}
-						sz := slots.lens[i]
-						if !budget.acquire(sz, l.ctx.Done()) {
-							return
-						}
-						f := make([]byte, sz)
-						copy(f, slots.bufs[i][:sz])
-						select {
-						case frames <- recvResult{frame: f, cost: sz}:
-						case <-l.ctx.Done():
-							budget.release(sz)
-							return
-						}
-					}
-					done += cnt
-				}
-			}
-		}
-	}()
+	// 每个启用的 raw 通道各起一个读协程；纳入 l.wg 保证 Close 返回时无残留。
+	for _, raw := range l.uniqueRaws() {
+		l.wg.Add(1)
+		go func(raw *rawSocket) {
+			defer l.wg.Done()
+			l.readRawFrames(raw, frames, budget)
+		}(raw)
+	}
 	wake := time.NewTimer(5 * time.Millisecond)
 	defer wake.Stop()
 	for {
@@ -557,7 +642,7 @@ func (l *Listener) recvLoop() {
 			continue
 		}
 		if len(res.frame) > 0 {
-			if sess := l.recvFrame(res.frame, res.h); sess != nil {
+			if sess := l.recvFrame(res.frame, res.h, res.source); sess != nil {
 				pendingAck[sess] = struct{}{}
 			}
 		}
@@ -566,6 +651,94 @@ func (l *Listener) recvLoop() {
 		// 一轮收包结束：对仍有待确认数据段的会话判定延迟确认；
 		// 本轮未满 40ms/2 包的会话会继续留在 pendingAck，等待 5ms 心跳补发。
 		flushPendingACKs(pendingAck)
+	}
+}
+
+// readRawFrames 是单个 raw 通道的读协程主体：读原始帧、做字节预算、入队 frames。
+//
+// 每个 raw 通道独占自己的 recvmmsg 槽位与接收缓冲；双栈时 v4/v6 两个读协程
+// 并行运行，但各自只读自己的 socket，不会并发访问同一 recvFD。
+func (l *Listener) readRawFrames(raw *rawSocket, frames chan<- recvResult, budget *frameBudget) {
+	// 批量收包的槽位：仅当 FLOWTLS_RECVMMSG=1 时分配，由本读协程独占使用。
+	var slots *recvSlots
+	if recvBatchEnabled() {
+		slots = newRecvSlots()
+	}
+	scratch := make([]byte, recvBufSize)
+	for {
+		if l.ctx.Err() != nil {
+			return
+		}
+		n, err := raw.Recv(scratch)
+		if errors.Is(err, errSocketClosed) || l.ctx.Err() != nil {
+			return
+		}
+		var frame []byte
+		if err == nil && n > 0 {
+			if !budget.acquire(n, l.ctx.Done()) {
+				return
+			}
+			frame = make([]byte, n)
+			copy(frame, scratch[:n])
+		}
+		// **必须在这里立刻取句柄**：Recv 一返回，下一次循环就可能把它覆盖。
+		// 因为只有本协程读该 raw，TakeFrameHandle 无并发竞争。
+		h := raw.TakeFrameHandle()
+		select {
+		case frames <- recvResult{frame: frame, h: h, err: err, cost: len(frame), source: raw}:
+		case <-l.ctx.Done():
+			budget.release(len(frame))
+			return
+		}
+		if err != nil {
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-l.ctx.Done():
+				return
+			}
+			continue
+		}
+		// 开启 recvmmsg 时在同一读协程内顺序排空，保证帧序严格一致。
+		if slots != nil {
+			for done := 1; done < maxRecvBatch; {
+				if l.ctx.Err() != nil {
+					return
+				}
+				cnt, berr := raw.recvBatch(slots)
+				if berr != nil {
+					if errors.Is(berr, errSocketClosed) || l.ctx.Err() != nil {
+						return
+					}
+					select {
+					case frames <- recvResult{err: berr, source: raw}:
+					case <-l.ctx.Done():
+						return
+					}
+					break
+				}
+				if cnt == 0 {
+					break
+				}
+				for i := 0; i < cnt; i++ {
+					if slots.lens[i] <= 0 {
+						continue
+					}
+					sz := slots.lens[i]
+					if !budget.acquire(sz, l.ctx.Done()) {
+						return
+					}
+					f := make([]byte, sz)
+					copy(f, slots.bufs[i][:sz])
+					select {
+					case frames <- recvResult{frame: f, cost: sz, source: raw}:
+					case <-l.ctx.Done():
+						budget.release(sz)
+						return
+					}
+				}
+				done += cnt
+			}
+		}
 	}
 }
 
@@ -599,7 +772,7 @@ func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session
 				return
 			}
 			if len(res.frame) > 0 {
-				if sess := l.recvFrame(res.frame, res.h); sess != nil {
+				if sess := l.recvFrame(res.frame, res.h, res.source); sess != nil {
 					pendingAck[sess] = struct{}{}
 				}
 			}
@@ -615,7 +788,8 @@ func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session
 // 返回被投递数据帧的会话（供批末做延迟确认）；SYN / 首包路径不需要确认，
 // 返回 nil。
 // h 是这一帧的注入句柄（Windows 需要，Linux 恒为 nil），与 raw 严格配对。
-func (l *Listener) recvFrame(raw []byte, h frameHandle) *Session {
+// source 是收到这一帧的 raw 通道（双栈时区分 v4/v6），nil 时回退到 l.raw。
+func (l *Listener) recvFrame(raw []byte, h frameHandle, source *rawSocket) *Session {
 	p, ok := ParseFrame(raw)
 	if !ok {
 		return nil
@@ -626,7 +800,11 @@ func (l *Listener) recvFrame(raw []byte, h frameHandle) *Session {
 		return nil
 	}
 	sess, consumed := l.handlePacket(p)
-	if !consumed && l.raw.reinjectUnmatched && !l.protocolOwned(p) {
+	srcRaw := source
+	if srcRaw == nil {
+		srcRaw = l.raw
+	}
+	if !consumed && srcRaw != nil && srcRaw.reinjectUnmatched && !l.protocolOwned(p) {
 		// 只有「不属于本协议族」的包才还给内核——典型情况就是同端口伪装站
 		// 的真实浏览器流量。WinDivert 把这些包扣留了，不还回去内核永远看不到，
 		// 伪装站会静默失效。
@@ -639,7 +817,7 @@ func (l *Listener) recvFrame(raw []byte, h frameHandle) *Session {
 		//
 		// Linux 上 reinjectUnmatched 恒为 false：AF_PACKET 只是内核处理的副本，
 		// 忽略它不影响内核继续处理。
-		if err := l.raw.Reinject(raw, h); err != nil {
+		if err := srcRaw.Reinject(raw, h); err != nil {
 			l.logger.Warn("重新注入未识别的包失败: ", err)
 		}
 	}
@@ -891,11 +1069,17 @@ func (l *Listener) handleSYN(client netip.AddrPort, p ParsedPacket, isnMark uint
 		tsecr = p.TSVal
 	}
 	opts := SynOptions(ts, tsecr)
+	// 回包走与客户端地址族匹配的 raw 通道；双栈时 v4/v6 必须各用各的 fd。
+	raw := l.rawFor(client.Addr())
+	if raw == nil {
+		l.logger.Error("发送 SYN-ACK 失败: 没有匹配的 raw 通道 ", client.Addr())
+		return
+	}
 	// 回包源地址用入包的 Dst：客户端发往哪个地址，就从哪个地址回。
 	// 这比路由探测更准（多 IP 主机上探测值未必是客户端访问的那个）。
 	srcIP := p.Dst
 	if !srcIP.IsValid() {
-		srcIP = l.raw.localIP
+		srcIP = raw.localIP
 	}
 	// 上面生成 ISN 时已经打过标记（**不能在发送前再打**：pending 里存的就是
 	// 线上值，会话首字节 seq = 它 + 1，重新打标记会让两者错位）。
@@ -914,7 +1098,7 @@ func (l *Listener) handleSYN(client netip.AddrPort, p ParsedPacket, isnMark uint
 		TSecr:   tsecr,
 		Options: opts[:],
 	})
-	if err := l.raw.Send(pkt, client.Addr()); err != nil {
+	if err := raw.Send(pkt, client.Addr()); err != nil {
 		l.logger.Error("发送 SYN-ACK 失败: ", err)
 	}
 }
@@ -1029,7 +1213,13 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	//     落入 [0x80000001, 0xFFFFFFFF]（50% 概率）时，后续包的回绕保护判定
 	//     `next - peerSeq < 0x80000000` 恒不成立，Ack 将整条连接卡死在 1。
 	peerSeq := p.Seq + seqLen(p.Flags, len(p.Payload))
-	sess := newServerSession(l.raw, entry.codec, client, l.port, ourISN+1, peerSeq, peerISN, clock, isnMark, p.Dst, entry.password, l.logger)
+	// 会话绑定与客户端同地址族的 raw 通道（双栈时决定后续 SendBatch 用哪个 fd）。
+	raw := l.rawFor(client.Addr())
+	if raw == nil {
+		l.logger.Error("创建会话失败: 没有匹配的 raw 通道 ", client.Addr())
+		return false
+	}
+	sess := newServerSession(raw, entry.codec, client, l.port, ourISN+1, peerSeq, peerISN, clock, isnMark, p.Dst, entry.password, l.logger)
 
 	// ---- 发伪 ServerHello（与 Rust 一致）----
 	//

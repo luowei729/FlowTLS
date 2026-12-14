@@ -305,9 +305,9 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 // 空 listen 视为全部 IPv4 地址（0.0.0.0），与 Rust 的默认值一致；
 // 要 IPv6 就显式写 `"listen": "::"`（或具体的 v6 地址）。
 //
-// **不给 "::" 做双栈**：伪 TCP 走 raw socket，socket 的地址族在建连时
-// 就固定了（见 flowtls/socket_linux.go 的 rawSocket.isV6），
-// 一个 inbound 只能服务一个地址族。双栈请配两个 inbound（不同 tag、同名端口）。
+// 地址族语义对齐 anytls/sing-box：`0.0.0.0` 只服务 IPv4；`::` 由库内部
+// 同时建立 IPv4 + IPv6 raw 通道（Go 的 `[::]` 双栈监听行为）；具体地址只服务
+// 对应地址族。单地址族部署仍可配具体 IPv4/IPv6 地址。
 func (h *Inbound) listenAddrPort() (netip.AddrPort, error) {
 	addr, err := h.listenAddr()
 	if err != nil {

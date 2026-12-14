@@ -6,6 +6,41 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 186. 服务端 `0.0.0.0` 只建 v4 raw 而 nft 双栈 DROP，IPv6 永远卡在 SYN（2026-12-15 04:25 北京时间，rev.26）
+
+洛杉矶节点（V2bX）的 flowtls 配 `ListenIP: "0.0.0.0"`，IPv6 客户端连它完全不通，
+但同端口伪装站（内核 TCP v6）却能回 SYN-ACK。路由器抓包看到：客户端发出了带
+ISN 标记的 IPv6 SYN，之后没有任何 SYN-ACK。
+
+原因有两层：
+
+1. `NewListener` 按 `listen` 地址族只建一个 raw socket，`0.0.0.0` 只有 v4 raw；
+2. nft 服务端脚本（`nftServerScript`）本身是双栈的，v6 规则同样把带标记的
+   SYN DROP 掉（且加进 `ft6_<port>` 动态集合），于是内核不能回 SYN-ACK-RST，
+   raw 层又没有 v6 通道，结果就是静默黑洞。
+
+正确的语义应该**对齐 anytls/sing-box 的 ListenIP**（用户明确要求）：
+
+- `0.0.0.0` → sing-box `M.NetworkFromNetAddr` 转成 `tcp4`，只服务 IPv4；
+- `::` → sing-box 用 `tcp` + `[::]:port`，Linux `bindv6only=0` 下 v4+v6 双栈；
+- 具体地址 → 只服务对应地址族。
+
+修法（rev.26）：
+
+- `listenFamilies` 展开成 `wantV4/wantV6`，`Listener` 持 `raw4`/`raw6`；
+- 读包时每个 raw 各一个读协程（`readRawFrames`），帧带 `source`，
+  `rawFor(client.Addr())` 决定回包/建会话用哪条 raw；
+- `EnsureServerFamilies` 只在 nft 不可用时按族拼 iptables/ip6tables；
+- `::` 在没有 v6 路由或 Windows（WinDivert 仅 v4）时降级为 v4-only 并 Warn，
+  具体地址/`0.0.0.0` 建不出来仍然报错。
+
+**排查判据**：如果 IPv6 的 TCPing/URL 超时、但 `ping6` 通且同端口伪装站可从 v6
+访问，先看服务端配置 `listen` 是不是写成了 `0.0.0.0`（或 V2bX `ListenIP`），
+再看启动日志的「发送路径」是否只有 v4。需要双栈就写 `::`。
+
+路由器实测（x86_64 OpenWrt，同机同时刻）：`[::]:19443` 服务端，源 IPv6 客户端
+8ms 建连收到 HTTP 200，IPv4 客户端 18ms 建连收到 HTTP 200。
+
 ## 185. 核心传输层第二轮审查修复 + 「允许不安全」按 anytls 定义落地（2026-12-15 北京时间，rev.25）
 
 第二轮逐文件审查 `flowtls/` 与 `sing-box/protocol/flowtls/`，修掉 12 处单测

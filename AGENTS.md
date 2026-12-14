@@ -277,9 +277,10 @@ sudo ./dist/sing-box-1.14.4-rev.1-linux-amd64 run -c client.json   # 客户端
 
 ## 已知限制
 
-- **FakeTCP 支持 IPv4 与 IPv6，但一个 inbound 只服务一个地址族**。
-  双栈请在 sing-box 里配两个 flowtls inbound（不同 tag、不同 listen）；
-  V2bX 侧同理（两个节点）。IPv6 发送恒走 `AF_INET6 + IPPROTO_RAW`
+- **FakeTCP 支持 IPv4 与 IPv6，监听地址语义对齐 anytls/sing-box 的 ListenIP**：
+  `0.0.0.0` 只服务 IPv4（sing-box 会转成 tcp4）；`::` 由库内部同时建立
+  IPv4 + IPv6 两条 raw 通道（Go 的 `[::]` 双栈监听行为）；具体地址只服务对应
+  地址族。IPv6 发送恒走 `AF_INET6 + IPPROTO_RAW`
   （不做 NDP 邻居发现），因此吞吐低于 IPv4 的 AF_PACKET 路径；
   带扩展头的 IPv6 报文一律不解析（本协议从不发送扩展头）。
   分流机制不变：ISN 标记在 TCP 头里，与 IP 版本无关。

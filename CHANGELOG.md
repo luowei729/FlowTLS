@@ -1,5 +1,61 @@
 # CHANGELOG
 
+## 2026-12-15 (北京时间) — 1.14.4-rev.26
+
+### 修复：服务端监听地址语义与 anytls/sing-box 对齐（`0.0.0.0` 仅 IPv4、`::` 双栈）
+
+**wire format 未改动**（冻结向量门禁 `docs/interop_check.sh` 仍 PASS）。
+`flowtls` 协议库与服务端内部改动，客户端/服务端可混用 rev.25 ↔ rev.26。
+
+#### 问题背景
+
+洛杉矶节点（V2bX，flowtls 节点 `ListenIP: "0.0.0.0"`）在 IPv6 客户端上完全不通：
+路由器抓包看到客户端发出带 ISN 标记的 IPv6 SYN，却没有任何 SYN-ACK；同端口伪装站
+的普通内核 TCP(v6) 却有 SYN-ACK。根因是服务端只创建了 IPv4 raw socket，但 nft 规则
+仍是双栈的（按 ISN 标记 DROP 了 v6 SYN），于是 v6 握手永远停在 SYN 阶段。
+
+#### 改动
+
+- **地址族语义对齐 anytls/sing-box 的 ListenIP**（`flowtls/listener.go`）：
+  - 新增 `listenFamilies(netip.Addr) (wantV4, wantV6 bool)`：
+    `0.0.0.0` → 仅 IPv4（sing-box `M.NetworkFromNetAddr` 会转成 `tcp4`）；
+    `::` → 双栈（sing-box 对 `::` 用 `tcp` + `[::]`，Go/Linux 上同时接受 v4 与 v6）；
+    具体地址 → 只服务对应地址族；空 listen 按旧默认仅 IPv4。
+  - `Listener` 持有 `raw4`/`raw6`（`raw` 保留为主通道兼容别名）；`::` 时
+    `newRawSocket` 分别为 v4/v6 建 raw，v4 仍走 AF_PACKET 快路径，v6 走
+    `AF_INET6 + IPPROTO_RAW`。
+  - 读包：每个启用的 raw 通道各起一个读协程（`readRawFrames`，各自独占
+    `recvmmsg` 槽位与接收缓冲），帧带 `source *rawSocket` 交给主循环；
+    `handleSYN`/`handleFirstPacket` 用 `rawFor(client.Addr())` 选同族通道回包
+    与建会话；Windows 回注（`Reinject`）也按来源通道执行。
+  - `SendMode()` 双栈时同时报告 `v4[...] v6[...]`，启动日志不再只显示 IPv4；
+    `Close()` 去重关闭全部 raw；`recvResult.source` 透传来源通道
+    （`flowtls/session.go`）。
+- **防火墙规则按实际启用地址族写入**（`flowtls/rules.go`）：
+  `EnsureServer` 保留旧签名转调新 `EnsureServerFamilies(port, marks, wantV4, wantV6)`；
+  nft 脚本本身双栈（一个 `inet` 表同时写 v4/v6 规则），只在 nft 不可用回落
+  iptables 时才按族拼接 `serverRules`（`iptables` + `ip6tables`）。
+- **优雅降级（保持旧部署兼容）**：
+  - `::` 且本机/平台不支持 IPv6（无 v6 路由、Windows WinDivert 仅 v4）：Warn 后
+    只监听 IPv4，不让服务起不来；
+  - `::` 且 IPv4 raw 建不出来：Warn 后只监听 IPv6；
+  - 显式具体地址/ `0.0.0.0` 建不出对应 raw 时直接报错，不静默换族。
+- **测试与文档**：`flowtls/transport_v25_test.go` 新增 `TestListenFamiliesMatchesAnytls`
+  钉住六种地址的族映射；`sing-box/protocol/flowtls/inbound.go` 注释与 `AGENTS.md`
+  已知限制同步为新的双栈语义。
+
+#### 验证
+
+- `flowtls` `go test -race ./...`、`sing-box` `go test -race ./protocol/flowtls/...` PASS；
+- `make platforms` 8 个 GOOS/GOARCH 组合均编译通过；`interop_check.sh`、`leak_check.sh` PASS；
+- 路由器真实链路实测同一 `[::]:19443` 双栈服务端：IPv6 客户端 8ms 建连并收到
+  HTTP 200，IPv4 客户端 18ms 建连并收到 HTTP 200，两族共存互不影响。
+
+#### 部署提示
+
+需要同时提供 IPv4 与 IPv6 的服务端请把 `listen` / V2bX `ListenIP` 配成 `"::"`；
+`"0.0.0.0"` 按 anytls 语义仍只服务 IPv4。
+
 ## 2026-12-15 (北京时间) — 1.14.4-rev.25
 
 ### 修复：核心传输层审查项全部落地 + FlowTLS「允许不安全」与 anytls 对齐

@@ -202,6 +202,27 @@ git show legacy-rust:src/client.rs | grep -oE '^(pub )?(async )?fn [a-z_0-9]+' |
 | P7 | IPv6 / 动态用户 / 面板对接 | **完成**（V2bX + v2board，rev.21~22） |
 | P8 | 伪装站下沉到库 | **完成**（rev.23，见 §9.2） |
 | P9 | 第二轮核心传输层修复 + 「允许不安全」对齐 anytls | **完成**（rev.25，见 §9.3） |
+| P10 | 服务端地址族语义对齐 anytls（`0.0.0.0` 仅 v4、`::` 双栈） | **完成**（rev.26，见 §9.4） |
+
+### 9.4 rev.26 服务端监听地址语义对齐 anytls（2026-12-15）
+
+洛杉矶节点 flowtls 配 `ListenIP: "0.0.0.0"` 时 IPv6 客户端永远卡在 SYN：
+服务端只建了 v4 raw，但 nft 服务端规则是双栈的，会把带 ISN 标记的 v6 SYN DROP，
+同端口伪装站（内核 v6 TCP）却能回 SYN-ACK。
+
+按用户要求精确对齐 anytls/sing-box `ListenIP` 语义（不把 `0.0.0.0` 当双栈）：
+
+| `listen` | 地址族通道 | 说明 |
+|---|---|---|
+| `0.0.0.0`（或空） | 仅 IPv4 | sing-box `NetworkFromNetAddr` 转 `tcp4` |
+| `::` | IPv4 + IPv6 | Go/Linux `[::]` 为双栈，anytls 即靠此 |
+| 具体 v4 / v6 地址 | 对应单族 | 建不出对应 raw 直接报错 |
+
+落地：`listenFamilies`、`Listener.raw4/raw6`、`rawFor`/`uniqueRaws`/`SendMode`、
+每 raw 独立读协程 `readRawFrames`、`recvFrame` 携带 `source` 频道、
+`EnsureServerFamilies`；`::` 在不支持 v6 的机器/Windows 上 Warn 降级 v4。
+新增 `TestListenFamiliesMatchesAnytls`；路由器真实链路验证两族共存。
+详见 `CHANGELOG.md` 与 `DEVTIPS.md` 第 186 条。
 
 ### 9.3 rev.25 传输层缺陷修复与「允许不安全」语义对齐（2026-12-15）
 
@@ -1065,6 +1086,7 @@ curl -k https://<server>:8443/
 | rev.19 | nft 查表规则也刷新集合条目（`update`） | 正确性修复：隧道不再每 10 分钟断一次 |
 | rev.24 | 核心传输层 15 项 Bug 修复（UDP deadline panic、流短写丢数据、32 位 Linux ABI、服务端 `flush set` 断流、双读乱序、延迟 ACK、握手包序/首包 `peerSeq`、Windows 发送并发等） | 正确性/稳定性修复，**无 wire format 变更**（2026-12-13） |
 | rev.25 | 第二轮传输层 12 项修复（UDP 域名、超 MTU 丢弃、首包多记录、Windows 握手包消费、SYN-ACK 标记校验等）+「允许不安全」按 anytls 定义真正接入证书校验 | 正确性修复；无 wire format 变更（2026-12-15） |
+| rev.26 | 服务端监听语义对齐 anytls：`0.0.0.0` 仅 IPv4、`::` 同时建 raw4+raw6 双栈；每 raw 独立读协程与按族回包；iptables 回落按实际启用族写入 | 功能/正确性修复；无 wire format 变更（2026-12-15） |
 
 ### 已确立的诊断判据（下次直接照用）
 

@@ -325,13 +325,33 @@ func runIPTables(bin string, args []string) (bool, error) {
 // 而 nftables 没有 u32 扩展 —— 走 iptables 分支会直接失败，隧道起不来，
 // 用户被迫去装三个包。改用 nft 之后这条路不再需要（DEVTIPS 165）。
 func EnsureServer(port uint16, marks []uint16, isV6 bool) error {
+	return EnsureServerFamilies(port, marks, !isV6, isV6)
+}
+
+// EnsureServerFamilies 幂等写入服务端规则，可同时覆盖 IPv4 与 IPv6 的
+// iptables 回落。
+//
+// nft 脚本本身是双栈的（一个 inet 表同时写 v4/v6 规则），成功时只跑一遍；
+// 只有 nft 不可用、回退到 iptables/ip6tables 时才需要按实际启用的地址族
+// 分别写入。
+func EnsureServerFamilies(port uint16, marks []uint16, wantV4, wantV6 bool) error {
 	if !rulesBackendEnabled {
 		return nil // Windows：WinDivert 已扣留伪包，内核看不到（见 rules_windows.go）
 	}
 	if ensureNftServer(port, marks) {
 		return nil
 	}
-	return ensureIPTables(serverRules(port, marks, isV6), "服务端")
+	var rules []rule
+	if wantV4 {
+		rules = append(rules, serverRules(port, marks, false)...)
+	}
+	if wantV6 {
+		rules = append(rules, serverRules(port, marks, true)...)
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	return ensureIPTables(rules, "服务端")
 }
 
 // EnsureClient 幂等写入客户端规则（对应 Rust `ensure_client`）。
