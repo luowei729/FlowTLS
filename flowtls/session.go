@@ -127,9 +127,10 @@ type Session struct {
 	// isnMark 是本条会话在 SYN 上使用的分流标记（0 表示本端是客户端
 	// 且用的是 cfg.ISNMark，或本端是服务端但从对端 SYN 里没提取到）。
 	//
-	// **只用于回包的 SYN-ACK**：服务端回 SYN-ACK 时要把同一个标记写回
-	// 自己这一侧的 ISN，客户端才能确认对面是我们的服务端（而不是同端口
-	// 的真网站）。后续数据包不带任何标记 —— 序列号从 ISN+1 正常递增。
+	// 服务端回 SYN-ACK 时会把同一个标记写回自己这一侧的 ISN；
+	// **客户端不再用它校验 SYN-ACK**（透明 TCP 代理会改写 seq，
+	// 严格校验会让有效 SYN-ACK 被丢弃，见 isSYNACKFor 注释）。
+	// 后续数据包不带任何标记 —— 序列号从 ISN+1 正常递增。
 	isnMark uint16
 	clock   *TcpClock
 	ackPend int
@@ -936,9 +937,9 @@ func (s *Session) recvFrame(raw []byte) {
 	}
 	// 等待 SYN-ACK 阶段：先完成三次握手，这个包不再送进 QUIC。
 	//
-	// SYN-ACK 必须校验 ISN 标记；标记不匹配的 SYN-ACK（同端口真网站或
-	// 错误目标）必须直接丢弃，不能落到 handleIncoming —— 那样会被当成
-	// 普通包推进 peerSeq/时间戳，污染握手状态。
+	// 只接受 SYN+ACK 标志位，**不校验 ISN 标记**：透明 TCP 代理会改写
+	// SYN-ACK 的 seq/TSval，严格校验会让有效 SYN-ACK 被静默丢弃。
+	// 非 SYN+ACK 的包在这里直接返回，不会落到 handleIncoming 污染握手状态。
 	if s.awaitingSYNACK.Load() && p.Flags&TCPSYN != 0 && p.Flags&TCPACK != 0 {
 		if s.isSYNACKFor(p) {
 			s.handleSYNACK(p)

@@ -1,5 +1,44 @@
 # CHANGELOG
 
+## 2026-12-16 (北京时间) — 1.14.4-rev.28
+
+### 修复：放宽客户端 SYN-ACK 的 ISN 标记校验（兼容透明 TCP 代理链路）
+
+**wire format 未改动**（冻结向量门禁 `docs/interop_check.sh` 仍 PASS）。
+rev.27 ↔ rev.28 可互通；只改客户端握手判定。
+
+#### 问题背景
+
+198.51.100.47 → hk1（203.0.113.183:4443）升级到 rev.25+ 后持续
+`flowtls 握手失败: context deadline exceeded`，而同一配置用 rev.20 客户端
+正常。两端同时抓包（同一源端口）确认该链路存在透明 TCP 代理：SYN 的
+ISN 标记 `0xb481` 到达 hk1 时被改写成别的值，SYN-ACK 的 seq/TSval/MSS 也被
+改写（47 发出 SYN 低 16 位 `0xb481` → hk1 收到 `0x4239`；hk1 发出 SYN-ACK
+低 16 位 `0x7550` → 47 收到 `0x3870`）。hk1 上 `@th,48,16 0xb481`
+的 nft 计数恒为 0，带标记的 SYN 从未到达。
+
+根因是 rev.25 在 `isSYNACKFor` 增加的 SYN-ACK ISN 标记校验：被改写的
+SYN-ACK 全部被静默丢弃，客户端只能按 1/2/4/8 秒退避重传 SYN，15 秒后超时。
+
+#### 改动
+
+- **`flowtls/client.go`**：`isSYNACKFor` 恢复为只判 `SYN+ACK` 标志位，
+  不再校验 SYN-ACK 的 ISN 低 16 位（也不校验 ack 号）。安全性不变：四元组
+  已由 `matchPeer` 过滤，真正鉴权是后续首包 AEAD。
+- **`flowtls/session.go`**：`recvFrame` / `isnMark` 注释同步，明确客户端
+  不校验 SYN-ACK 标记。
+- **测试**：`TestClientValidatesSYNACKMark` → `TestClientAcceptsRewrittenSYNACK`；
+  `TestWrongMarkSYNACKDoesNotPolluteSession` → `TestRewrittenMarkSYNACKCompletesHandshake`
+  （验证被改写 ISN 的 SYN-ACK 仍能推进 peerSeq、复位 awaitingSYNACK、关闭门闩）。
+
+#### 验证
+
+- `flowtls` 模块 `go test -race ./...` PASS；
+- 本机回环（rev.27 服务端 ↔ rev.27 客户端）：握手成功，
+  SOCKS 访问 `https://www.cloudflare.com` HTTP 200，证明 rev.27 代码
+  本身可用；
+- rev.28 客户端在 47→hk1 真实代理链路上握手成功（部署后见 `DEVTIPS.md` 188）。
+
 ## 2026-12-15 (北京时间) — 1.14.4-rev.27
 
 ### 修复：QUIC 载荷 MTU 统一降为 1200（解决 IPv6 在低 MTU 路径 QUIC 握手超时）

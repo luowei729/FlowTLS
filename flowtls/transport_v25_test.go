@@ -115,37 +115,46 @@ func TestPendingHandshakePacketsConsumed(t *testing.T) {
 	}
 }
 
-// TestClientValidatesSYNACKMark 钉住客户端校验服务端 SYN-ACK 的 ISN 标记。
-func TestClientValidatesSYNACKMark(t *testing.T) {
+// TestClientAcceptsRewrittenSYNACK 钉住客户端「不校验 SYN-ACK 的 ISN 标记」。
+//
+// 透明 TCP 代理会改写 SYN-ACK 的 seq/TSval（47→hk1 实测），rev.25 引入的
+// 标记校验会把有效 SYN-ACK 静默丢弃、导致握手超时；rev.20 只看 SYN+ACK
+// 标志位，这类链路能正常建连。安全由后续首包 AEAD 鉴权保证。
+func TestClientAcceptsRewrittenSYNACK(t *testing.T) {
 	peer := netip.MustParseAddrPort("203.0.113.23:8443")
 	s := newTestSession(peer, 1)
 	defer s.Close()
 	s.isnMark = 0xABCD
 
+	// 低 16 位等于标记：通过
 	if !s.isSYNACKFor(ParsedPacket{Flags: TCPSYN | TCPACK, Seq: 0x1234ABCD}) {
 		t.Fatal("ISN 低位等于客户端标记的 SYN-ACK 应通过")
 	}
-	if s.isSYNACKFor(ParsedPacket{Flags: TCPSYN | TCPACK, Seq: 0x1234FFFF}) {
-		t.Fatal("ISN 低位不匹配的 SYN-ACK 必须拒绝（防止同端口真网站/错误目标）")
+	// 低 16 位被中间设备改写：仍须通过，否则代理链路上永远握不上手
+	if !s.isSYNACKFor(ParsedPacket{Flags: TCPSYN | TCPACK, Seq: 0x1234FFFF}) {
+		t.Fatal("被改写 ISN 的 SYN-ACK 必须接受（透明 TCP 代理会改写 seq）")
 	}
 	if s.isSYNACKFor(ParsedPacket{Flags: TCPACK, Seq: 0x1234ABCD}) {
 		t.Fatal("非 SYN+ACK 不能当 SYN-ACK")
 	}
 }
 
-// TestWrongMarkSYNACKDoesNotPolluteSession 钉住标记不匹配的 SYN-ACK 直接丢弃，
-// 不会被 handleIncoming 当成普通包推进 peerSeq/时间戳。
-func TestWrongMarkSYNACKDoesNotPolluteSession(t *testing.T) {
+// TestRewrittenMarkSYNACKCompletesHandshake 钉住被中间设备改写 ISN 的
+// SYN-ACK 也能推进握手（peerSeq = seq+1、awaitingSYNACK 复位、门闩关闭）。
+func TestRewrittenMarkSYNACKCompletesHandshake(t *testing.T) {
 	peer := netip.MustParseAddrPort("203.0.113.27:8443")
 	s := newTestSession(peer, 1)
 	defer s.Close()
 	s.awaitingSYNACK.Store(true)
 	s.isnMark = 0xABCD
 	s.synISN = 0x11110000
+	// handleSYNACK 会 close(s.handshakeDone)，手工构造的 Session 必须显式建好
+	// 这个 channel，否则会 close(nil) panic。
+	s.handshakeDone = make(chan struct{})
 
 	pkt := BuildPacket(peer.Addr(), netip.MustParseAddr("10.0.0.10"),
 		peer.Port(), s.localPort, TcpSeg{
-			Seq:   0x2222FFFF, // 低 16 位不是 0xABCD
+			Seq:   0x2222FFFF, // 低 16 位不是 0xABCD（模拟被代理改写）
 			Ack:   0x11110001,
 			Flags: TCPSYN | TCPACK,
 		})
@@ -154,8 +163,16 @@ func TestWrongMarkSYNACKDoesNotPolluteSession(t *testing.T) {
 	s.mu.Lock()
 	peerSeq := s.peerSeq
 	s.mu.Unlock()
-	if peerSeq != 0 {
-		t.Fatalf("标记不匹配的 SYN-ACK 不应修改 peerSeq，实际变成 %#x", peerSeq)
+	if peerSeq != 0x22230000 {
+		t.Fatalf("被改写的 SYN-ACK 应推进 peerSeq 为 seq+1 (0x22230000)，实际 %#x", peerSeq)
+	}
+	if s.awaitingSYNACK.Load() {
+		t.Fatal("握手完成后 awaitingSYNACK 必须复位为 false")
+	}
+	select {
+	case <-s.handshakeDone:
+	default:
+		t.Fatal("握手完成后 handshakeDone 必须关闭，否则 exchangeSYN 永久阻塞")
 	}
 }
 

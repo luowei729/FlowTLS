@@ -250,7 +250,7 @@ git show legacy-rust:src/client.rs | grep -oE '^(pub )?(async )?fn [a-z_0-9]+' |
 | 客户端 UDP | 实现 `N.NetPacketConn` 保留域名目标；`WriteTo` 支持域名；超 MTU 静默丢弃 | `flowtls/quic/udp.go` |
 | 服务端首包 | 交付同段全部已认证 AppData 记录（GRO 合并不再丢 QUIC 包） | `flowtls/listener.go` |
 | Windows 回注 | `pending` 四元组的握手 ACK / 伪 ClientHello 标记 consumed，防止内核回 RST | `flowtls/listener.go` |
-| 握手校验 | 客户端校验 SYN-ACK 的 ISN 标记；不匹配直接丢弃且不推进状态 | `flowtls/client.go`、`session.go` |
+| 握手校验 | 客户端只判 SYN+ACK 标志位，**不校验** SYN-ACK 的 ISN 标记（rev.28 放宽：透明 TCP 代理会改写 seq；安全由首包 AEAD 保证） | `flowtls/client.go`、`session.go` |
 | 并发/资源 | `deadlineSignal` generation；`credsMu` 串行凭据变更；删凭据同步清理 `byAddr`；动态用户空标记集合；交接队列 32MB 字节预算；`wPkt` 预分配 | `flowtls/session.go`、`listener.go`、`config.go`、`frame_budget.go` |
 | 边界 | IPv6 通配伪装站保留 `"::"`；`TcpClock.Observe` PAWS 单调；`LocalAddr` 优先会话 `localIP` | `masquerade.go`、`packet.go`、`session.go` |
 | 证书校验 | v2board「允许不安全」按 anytls 定义：1=不校验、0=校验证书；sing-box `insecure` 三态（nil 兼容旧默认）；服务端复用 masquerade/CertConfig 真证书作为内层 QUIC 证书；插件/PassWall/分享链接全部透传 | `v2board`、`sing-box/option/flowtls.go`、`outbound.go`、`inbound.go`、`flowtls/quic/config.go`、`V2bX/core/flowtls`、`plugin-node-convert.js`、PassWall |
@@ -1104,6 +1104,7 @@ curl -k https://<server>:8443/
 | rev.25 | 第二轮传输层 12 项修复（UDP 域名、超 MTU 丢弃、首包多记录、Windows 握手包消费、SYN-ACK 标记校验等）+「允许不安全」按 anytls 定义真正接入证书校验 | 正确性修复；无 wire format 变更（2026-12-15） |
 | rev.26 | 服务端监听语义对齐 anytls：`0.0.0.0` 仅 IPv4、`::` 同时建 raw4+raw6 双栈；每 raw 独立读协程与按族回包；iptables 回落按实际启用族写入 | 功能/正确性修复；无 wire format 变更（2026-12-15） |
 | rev.27 | QUIC 载荷 MTU 统一 1332→1200（修复 IPv6 路径 MTU 黑洞导致的 QUIC 握手超时）；IPv4/IPv6 统一；SYN/SYN-ACK 按地址族 MSS（IPv4 1460 / IPv6 1440） | 正确性修复；无 wire format 变更；rev.26↔rev.27 可互通（2026-12-15） |
+| rev.28 | 放宽客户端 SYN-ACK 的 ISN 标记校验（兼容透明 TCP 代理改写的链路）；只判 SYN+ACK，安全由首包 AEAD 保证 | 正确性修复；无 wire format 变更；rev.27↔rev.28 可互通（2026-12-16） |
 
 ### 已确立的诊断判据（下次直接照用）
 

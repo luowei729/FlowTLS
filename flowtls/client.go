@@ -142,8 +142,10 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		remotePort: cfg.Server.Port(),
 		ipid:       uint16(randomUint32()),
 		clock:      NewTcpClock(),
-		// 回包 ISN 标记：只用于校验 SYN-ACK（确认对面是我们的服务端）。
-		// 少赋值会让 isSYNACKFor 退化为只看 SYN+ACK，无法识别同端口真网站。
+		// isnMark 记录本端 SYN 使用的分流标记，保留作会话状态；
+		// **不用于校验 SYN-ACK**：中间设备（透明 TCP 代理）会改写
+		// SYN-ACK 的 seq，校验它会让有效 SYN-ACK 被静默丢弃
+		// （见 isSYNACKFor 的注释）。
 		isnMark: cfg.ISNMark,
 		// 握手单包缓冲预分配，避免 ClientHello 构包时重复分配。
 		wPkt: make([]byte, 0, txBufCap),
@@ -305,25 +307,20 @@ func (s *Session) handleSYNACK(p ParsedPacket) {
 //
 //	if flags & TCP_SYN != 0 && flags & TCP_ACK != 0 && awaiting_syn_ack
 //
-// **刻意不校验 `p.Ack == synISN+1`**。上一版多加了这一条，看起来更严格，
-// 实际是多余的：四元组已经由 matchPeer 过滤过，源端口/IP 都对得上，
-// 能走到这里的 SYN+ACK 只可能来自同一个对端。而多一条校验只会带来
-// 一种后果——一旦 ACK 号因为任何原因（对端 pending 状态、中间设备改写）
-// 对不上，有效的 SYN-ACK 被**静默丢弃**，客户端只能在 1/2/4/8 秒退避后
-// 重传 SYN，很容易撞上 sing-box 那侧的建连超时（实测日志里
-// `flowtls 握手失败: context deadline exceeded`）。
+// **刻意不校验 `p.Ack == synISN+1`，也不校验 SYN-ACK 的 ISN 低 16 位
+// 是否等于本端分流标记**。
 //
-// 真正的鉴权是后续 AEAD，不靠这个字段，所以放宽不会降低安全性。
+// 为什么连 ISN 标记也不校验：rev.25 曾用 `ISNMarkOf(p.Seq) == s.isnMark`
+// 确认「对面是本协议服务端」，但在存在透明 TCP 代理的链路上失败
+// （47→hk1 实测：代理会把 SYN 与 SYN-ACK 的 seq、TSval、wscale 全部改写，
+// 客户端看到的 SYN-ACK 低 16 位不是标记值，于是有效 SYN-ACK 被静默丢弃，
+// 只能按 1/2/4/8 秒退避重传 SYN，15 秒后报
+// `flowtls 握手失败: context deadline exceeded`）。rev.20 及更早只看
+// SYN+ACK 标志位，这类链路能正常建连。
+//
+// 四元组已经由 matchPeer 过滤过（IP/端口都对得上，能走到这里只可能来自
+// 同一个对端）；真正的鉴权是后续首包 AEAD（handleFirstPacket 解不开就丢弃），
+// 不靠这个字段，所以放宽不会降低安全性。
 func (s *Session) isSYNACKFor(p ParsedPacket) bool {
-	if p.Flags&TCPSYN == 0 || p.Flags&TCPACK == 0 {
-		return false
-	}
-	// 服务端回 SYN-ACK 时把自己这一侧的 ISN 低 16 位也打上同一标记
-	// （见 handleSYN）；客户端据此确认对面是本协议服务端，
-	// 而不是同端口伪装的其它服务/真网站（真网站内核不会产生带标记的 ISN）。
-	// s.isnMark == 0 只会在单测手工构造 Session 时出现，此时保持旧行为。
-	if s.isnMark != 0 && ISNMarkOf(p.Seq) != s.isnMark {
-		return false
-	}
-	return true
+	return p.Flags&TCPSYN != 0 && p.Flags&TCPACK != 0
 }

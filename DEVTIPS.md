@@ -6,6 +6,46 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 188. 客户端校验 SYN-ACK 的 ISN 标记，在透明 TCP 代理链路上握手必超时（2026-12-16 05:54 北京时间，rev.28）
+
+198.51.100.47 → hk1（203.0.113.183:4443）的 FlowTLS 隧道升级到 rev.25+ 后持续
+`flowtls 握手失败: context deadline exceeded`，同一配置换 rev.20 客户端能连上。
+
+### 实测证据（两端同时抓包，对比同一源端口）
+
+| 抓包点 | SYN / SYN-ACK 的 seq | 低 16 位 | 说明 |
+|---|---|---|---|
+| 47 发出 SYN | `0xbcf1b481` | `0xb481` | 等于 `DeriveISNMark(password)` |
+| hk1 收到 SYN | `0xb0eb4239` | `0x4239` | seq/TSval/MSS 被改写 |
+| hk1 发出 SYN-ACK | `0xf7547550` | `0x7550` | 服务端已打标 |
+| 47 收到 SYN-ACK | `0x15203870` | `0x3870` | 同样被改写 |
+
+hk1 上 nft 的 `tcp flags syn @th,48,16 0xb481` 计数恒为 0：带标记的 SYN 根本没到达
+（链路中间有透明 TCP 代理，前文第 173 条 hk1→tk3 是同一类设备）。客户端于是
+看到同端口伪装站（内核 TCP，wscale 7 / win 65160）回的 SYN-ACK —— 标志位仍是
+SYN+ACK，但 ISN 标记对不上。
+
+### 根因
+
+rev.25 给 `Session.isSYNACKFor` 加了「SYN-ACK 的 ISN 低 16 位必须等于本端分流
+标记」的校验。被代理改写的 SYN-ACK 全部静默丢弃，只能按 1/2/4/8 秒退避重传
+SYN，15 秒后超时。rev.20 只看 SYN+ACK 标志位，首包 AEAD 鉴权在服务端
+`handleFirstPacket` 完成，所以同一链路能正常建连。
+
+### 修法（rev.28）
+
+`flowtls/client.go` 的 `isSYNACKFor` 恢复为只判 `SYN+ACK` 标志位，不再校验
+ISN 标记（也不校验 ack 号）。安全性不变：四元组已经由 `matchPeer` 过滤，
+真正鉴权是首包 AEAD，解不开即静默丢弃。
+
+### 判据
+
+- 「旧版能连、新版握手超时」且配置/密码完全一致 → 先看客户端代码新增了哪些
+  握手包校验；用两端同时抓包对比**同一个源端口**的 seq/TSval/MSS，确认是不是
+  中间设备改写。
+- 注意这种链路上服务端 raw 层仍能靠首包 AEAD 建会话（AF_PACKET 在 netfilter
+  之前收到包），所以「服务端日志有连接、客户端却握手超时」是可能同时出现的。
+
 ## 187. IPv6 路径 MTU 小于 1500 时，QUIC MTU 1332 的包被静默丢弃（2026-12-15 06:50 北京时间，rev.27）
 
 东京节点（198.51.100.38 / IPv6 2001:db8:38e0:1:404a::a3）的 FlowTLS 一直 QUIC 握手
@@ -119,9 +159,11 @@ ISN 标记的 IPv6 SYN，之后没有任何 SYN-ACK。
    不命中「纯 SYN + ISN 标记」的 `protocolOwned`，WinDivert 会 Reinject 给
    内核；内核没有 socket 会回 RST，中间设备拆 NAT。Linux 上 nft 动态集合
    DROP 兜住了，Windows 没有，所以 `handlePacket` 新增 pending 分支直接消费。
-5. **客户端必须校验 SYN-ACK 的 ISN 标记**：`DESIGN.md` 写明服务端 SYN-ACK
+5. **客户端必须校验 SYN-ACK 的 ISN 标记**（**rev.28 已废弃，见第 188 条**：
+   透明 TCP 代理会改写 SYN-ACK 的 seq，严格校验导致有效 SYN-ACK 被静默丢弃、
+   握手永远超时）：`DESIGN.md` 写明服务端 SYN-ACK
    也打同一标记，但 `Dial` 没给 `Session.isnMark` 赋值、`isSYNACKFor` 只判
-   SYN+ACK，同端口真网站或错误目标的 SYN-ACK 会被接受。现在校验低 16 位标记，
+   SYN+ACK，同端口真网站或错误目标的 SYN-ACK 会被接受。当时改为校验低 16 位标记，
    且标记不匹配的 SYN-ACK 直接丢弃，不能掉进 `handleIncoming` 推进
    `peerSeq`/时间戳。
 6. **`deadlineSignal` 要用 generation 防旧回调**：`timer.Stop()` 不能阻止
