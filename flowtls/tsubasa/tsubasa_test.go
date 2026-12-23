@@ -145,10 +145,10 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 			MaxStreams:   1024,
 			TailRepair:   true,
 			IdleTimeout:  defaultIdleTimeout,
-			Keepalive:    defaultKeepalive,
+			Keepalive:    defaultClientKeepalive,
 		})
 
-		// 用内存信道驱动与生产一致的解包与回报逻辑。
+		// 直接复用生产的 handleIncomingPacket 逻辑，确保测试与生产完全一致。
 		go func() {
 			defer close(wt.rxDone)
 			defer wt.sc.Close()
@@ -157,49 +157,7 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 				if err != nil {
 					return
 				}
-				if len(pkt) < wireHeaderLen {
-					continue
-				}
-				now := time.Now()
-				flags := pkt[0]
-				ctr := uint64(pkt[1])<<56 | uint64(pkt[2])<<48 | uint64(pkt[3])<<40 | uint64(pkt[4])<<32 |
-					uint64(pkt[5])<<24 | uint64(pkt[6])<<16 | uint64(pkt[7])<<8 | uint64(pkt[8])
-				bodyEnd := len(pkt)
-				if flags&flagHasReport != 0 && bodyEnd >= wireHeaderLen+wireReportLen {
-					repOff := bodyEnd - wireReportLen
-					ack := cc.Ack{
-						Ctr:     be64(pkt[repOff : repOff+8]),
-						Number:  be64(pkt[repOff : repOff+8]),
-						Packets: be64(pkt[repOff+8 : repOff+16]),
-						Bytes:   be64(pkt[repOff+16 : repOff+24]),
-						RecvAt:  time.Duration(be64(pkt[repOff+24:repOff+32])) * time.Microsecond,
-						Hold:    time.Duration(be32(pkt[repOff+32:repOff+36])) * time.Microsecond,
-					}
-					wt.est.OnAck(ack, now)
-					bodyEnd = repOff
-				}
-				var needFallback bool
-				wt.rxMu.Lock()
-				wt.rxPkts++
-				wt.rxBytes += uint64(len(pkt) + outerWireOverhead)
-				if ctr > wt.rxHighCtr {
-					wt.rxHighCtr = ctr
-					wt.rxHighAt = now
-				}
-				if flags&flagHasPayload != 0 {
-					unreported := wt.rxPkts - wt.rxReportedPkts
-					if unreported >= reportFallbackPkts || wt.lastReportSent.IsZero() || now.Sub(wt.lastReportSent) >= reportFallbackInterval {
-						wt.reportPending = true
-						if now.Sub(wt.lastReportSent) >= reportFallbackInterval {
-							needFallback = true
-						}
-					}
-				}
-				wt.rxMu.Unlock()
-				if flags&flagHasPayload != 0 && bodyEnd > wireHeaderLen {
-					wt.sc.Receive(pkt[wireHeaderLen:bodyEnd])
-				}
-				if needFallback {
+				if wt.handleIncomingPacket(pkt, time.Now()) {
 					_ = ep.send(wt.buildWirePacket(nil, true, true))
 				}
 			}
@@ -405,5 +363,47 @@ func TestGameUDPLossyRecovery(t *testing.T) {
 		totalPkts, got, residualLoss, cliStats.Repairs, cliStats.Rebuilt, srvStats.Repairs, srvStats.Rebuilt)
 	if got < int(float64(totalPkts)*0.90) {
 		t.Fatalf("游戏 UDP 抗丢包到达率偏低: %d/%d (残余丢包 %.2f%%)", got, totalPkts, residualLoss)
+	}
+}
+
+// TestWireRejectsLegacyQUICPacket 钉住 2026-12-23 线上 CPU 100% 事故的回归防线：
+// 未升级的旧版（rev.28 及更早）QUIC 客户端首包（0xc3 开头）以及伪造超大 highCtr
+// 的非法报告包，必须被魔数与 txCtr 上界防线直接丢弃，绝不能让 cc.Estimator.Fated
+// 暴涨导致 stream.lossShare.fates 陷入死循环。
+func TestWireRejectsLegacyQUICPacket(t *testing.T) {
+	_, srv := newTestConnPair(t, 0, time.Millisecond)
+
+	// 1. 构造模拟的旧版 QUIC Initial 首包（首字节 0xc3，尾部为随机字节）。
+	legacyQUIC := make([]byte, 1200)
+	legacyQUIC[0] = 0xc3
+	if _, err := rand.Read(legacyQUIC[1:]); err != nil {
+		t.Fatal(err)
+	}
+	srv.wt.handleIncomingPacket(legacyQUIC, time.Now())
+
+	// 2. 构造魔数合法但伪造超大 highCtr（0x1e923112a50cae9a）的恶意/损坏报告包。
+	forged := make([]byte, wireHeaderLen+wireReportLen)
+	forged[0] = wireMagic0
+	forged[1] = wireMagic1
+	forged[2] = flagHasReport
+	forged[10] = 1 // ctr = 1
+	// highCtr = 0x1e923112a50cae9a
+	copy(forged[wireHeaderLen:wireHeaderLen+8], []byte{0x1e, 0x92, 0x31, 0x12, 0xa5, 0x0c, 0xae, 0x9a})
+	srv.wt.handleIncomingPacket(forged, time.Now())
+
+	// 验证 cc.Estimator 未被污染，且 stream.Conn 未卡死。
+	if v := srv.wt.est.View(); v.Fated != 0 {
+		t.Fatalf("非法包污染了 cc.Estimator: Fated=%d, want 0", v.Fated)
+	}
+	// 确认 stream.Conn 的主循环仍然瞬间响应。
+	done := make(chan struct{})
+	go func() {
+		_ = srv.wt.sc.Stats()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stream.Conn 主循环疑似卡死")
 	}
 }

@@ -6,6 +6,25 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 190. 旧版 QUIC 客户端首包误触发 `lossShare.fates` 64 位死循环打满服务端 CPU（2026-12-23 11:53 北京时间，rev.30）
+
+`rev.29` 上线后，单核服务端在几乎空载（90 KB/s）下 `vb` 用户态 CPU 飙到 70%~100%，
+正常客户端延迟飙到 1.5~2s、`btlbw` 跌到 ~30 KB/s。
+
+`SIGQUIT` 堆栈直接抓到现行：
+`stream.(*lossShare).fates(..., 0x1e923112a50cae9a, 0)` —— 循环 220 亿亿次。
+
+**根因**：外层 FakeTCP + AES-128-GCM 密码未变，尚未升级的 `rev.28` QUIC 客户端仍能通过
+外层 AEAD 解密；其 QUIC Initial 首字节 `0xc3` 低两位恰好为 `11`（命中 `flagHasReport | flagHasPayload`），
+尾部 36 字节随机密文被无校验地解析为 `highCtr = 0x1e923112a50cae9a` 喂给 `cc.Estimator.OnAck`。
+
+**修法（rev.30）**：
+1. `flowtls/tsubasa/wire.go` 包头增加 2 字节魔数 `"TS"` 并校验 `flags` 保留位为 0；
+2. 喂给 `est.OnAck` 前硬校验 `0 < highCtr <= currentTxCtr` 且 `pkts <= highCtr`；
+3. 收到有效报告后立即调用 `wt.sc.Wake()` 对齐原版 `tsubasa/relay/streams.go`，并对齐
+   `IdleTimeout = 2m`、客户端 `Keepalive = 20s`；
+4. 回归测试 `TestWireRejectsLegacyQUICPacket` 钉死该路径。
+
 ## 189. 替换 QUIC 为 tsubasa 核心时的 `CloseRead` 半关闭陷阱与路径报告闭环（2026-12-23 10:55 北京时间，rev.29）
 
 将内层传输核心从 `quic-go` 彻底替换为 `tsubasa`（`internal/stream + cc + fec`）时，

@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 2026-12-23 (北京时间) — 1.14.4-rev.30
+
+### 修复：tsubasa 内层包头魔数校验与 `highCtr` 防线（根治旧版 QUIC 客户端触发服务端 CPU 100% 死循环）
+
+#### 问题背景
+
+部署 rev.29 后，线上单核云主机出现 `vb` 进程空载 CPU 70%~100%、正常连接延迟飙到 1.5~2s、
+`btlbw` 被压死到 ~30 KB/s。抓取 `SIGQUIT` 堆栈定位到 `stream.(*lossShare).fates(0x1e923112a50cae9a, 0)`：
+未升级的旧版（rev.28）QUIC 客户端仍通过外层 AEAD 鉴权，其 QUIC Initial 首字节 `0xc3`
+恰好命中 `flagHasReport | flagHasPayload`，导致尾部 36 字节随机密文被误当成路径报告喂给
+`cc.Estimator.OnAck`，使 `v.Fated` 变成 64 位大数，单条连接即可把服务端 CPU 永久打满。
+
+#### 改动
+
+- **`flowtls/tsubasa/wire.go`**：
+  - 内层包头升级为 11 字节：`['T','S'][flags][ctr u64]`，魔数与 `flags` 保留位严格校验；
+  - `report` 喂给 `est.OnAck` 前硬校验 `0 < highCtr <= currentTxCtr` 且 `pkts <= highCtr`；
+  - 收到有效报告调用 `est.OnAck` 后立即调用 `wt.sc.Wake()`（对齐原版 `tsubasa/relay/streams.go`）；
+  - 对齐原版 `IdleTimeout = 2m`（原 30s 过短导致空闲频繁重连）与仅客户端 `Keepalive = 20s`。
+- **`flowtls/tsubasa/tsubasa_test.go`**：新增 `TestWireRejectsLegacyQUICPacket` 回归测试。
+
 ## 2026-12-23 (北京时间) — 1.14.4-rev.29
 
 ### 破坏性变更：内层传输核心从 `quic-go + Brutal` 彻底替换为 `tsubasa`（`stream + cc + fec`）
