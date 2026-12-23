@@ -124,9 +124,9 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 			statsDone: make(chan struct{}),
 		}
 		wt.sc = rstream.New(rstream.Config{
-			Client:       isClient,
-			Send:         func(p []byte, filler bool) error { return ep.send(wt.buildWirePacket(p, filler, false)) },
-			SendBatch:    func(pkts [][]byte, filler []bool) error {
+			Client: isClient,
+			Send:   func(p []byte, filler bool) error { return ep.send(wt.buildWirePacket(p, filler, false)) },
+			SendBatch: func(pkts [][]byte, filler []bool) error {
 				for i, p := range pkts {
 					f := i < len(filler) && filler[i]
 					if err := ep.send(wt.buildWirePacket(p, f, false)); err != nil {
