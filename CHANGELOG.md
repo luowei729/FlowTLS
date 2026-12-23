@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 2026-12-23 (北京时间) — 1.14.4-rev.32
+
+### 修复：服务端容器重建后客户端 10 秒内自动感知断链并重连恢复
+
+- **`flowtls/tsubasa/wire.go`**：客户端侧增加 `unansweredSinceNano` 无应答检测
+  （`clientDeadPeerTimeout = 10s`），仅在发出业务包后连续 10 秒未收到服务端任何通过
+  AEAD + `"TS"` 魔数校验的回包时主动关闭僵尸连接，触发 `Outbound.channel()` 自动重建
+  隧道；空闲无发包时绝不误杀长连接，且不干预 `tsubasa` 原版流控与拥塞控制。
+- **`flowtls/tsubasa/tsubasa_test.go`**：新增 `TestClientAutoClosesWhenPeerGone` 回归测试。
+
 ## 2026-12-23 (北京时间) — 1.14.4-rev.31
 
 ### 优化：移除 `wire.go` 自造兜底纯报告发包，100% 对齐 `tsubasa` 原版单通道流控驱动

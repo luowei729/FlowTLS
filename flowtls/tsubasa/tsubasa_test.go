@@ -405,3 +405,55 @@ func TestWireRejectsLegacyQUICPacket(t *testing.T) {
 		t.Fatal("stream.Conn 主循环疑似卡死")
 	}
 }
+
+// TestClientAutoClosesWhenPeerGone 模拟服务端容器重建（静默丢弃旧会话所有数据包），
+// 验证客户端发包后在 deadPeerTimeout 内自动关闭僵尸连接，触发 Done() 以便上层重建。
+func TestClientAutoClosesWhenPeerGone(t *testing.T) {
+	now := time.Now()
+	est := cc.NewAt(now)
+	est.Sizes(innerMTUBudget + outerWireOverhead)
+
+	wt := &wireTransport{
+		client:          true,
+		est:             est,
+		epoch:           now,
+		deadPeerTimeout: 200 * time.Millisecond,
+		stopCh:          make(chan struct{}),
+		rxDone:          make(chan struct{}),
+		statsDone:       make(chan struct{}),
+	}
+	wt.sc = rstream.New(rstream.Config{
+		Client:       true,
+		Send:         func(p []byte, filler bool) error { _ = wt.buildWirePacket(p, filler); return nil },
+		Overhead:     wireHeaderLen + outerWireOverhead,
+		Path:         func() *cc.Estimator { return wt.est },
+		Reporting:    wt.requestReport,
+		MaxPacket:    wt.maxStreamPacket,
+		StreamWindow: defaultStreamWindow,
+		ConnWindow:   defaultConnWindow,
+		SendBuffer:   defaultSendBuffer,
+		MaxStreams:   1024,
+		TailRepair:   true,
+		IdleTimeout:  defaultIdleTimeout,
+		Keepalive:    defaultClientKeepalive,
+	})
+	close(wt.rxDone)
+	go wt.statsLoop()
+	conn := newConn(wt, true)
+	defer conn.Close()
+
+	// 打开一条流并发数据（模拟服务端重建后客户端发起新请求，数据包石沉大海）。
+	st, err := conn.OpenStream("example.com:443")
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	if _, err := st.Write([]byte("GET / HTTP/1.1\r\n\r\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	select {
+	case <-conn.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("服务端无响应后客户端未在超时内自动关闭旧连接")
+	}
+}

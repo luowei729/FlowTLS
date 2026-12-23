@@ -72,10 +72,21 @@ const (
 	// 2 分钟空闲超时避免浏览/健康检查间歇频繁拆建连接；仅客户端发 20s Keepalive。
 	defaultIdleTimeout     = 2 * time.Minute
 	defaultClientKeepalive = 20 * time.Second
+
+	// clientDeadPeerTimeout 是客户端「已发包但连续无任何回包」的断连上限。
+	//
+	// 当服务端（如 V2bX 容器）重启/重建后，旧四元组会话在服务端内存消失，
+	// 后续数据包会被静默丢弃；stream.Conn 本身仅靠 2 分钟 IdleTimeout 退出。
+	// 仅在客户端侧记录「自上次收到对端合法包以来首次发包」的时刻：
+	//   - 空闲不发包时计时为 0，绝不误杀长连接；
+	//   - 只要发出请求/数据且连续 10 秒未收到服务端任何回包，立即关闭僵尸连接，
+	//     由上层 Outbound.channel() 秒级重建新隧道。
+	clientDeadPeerTimeout = 10 * time.Second
 )
 
 // wireTransport 把 *flowtls.Session 与 *cc.Estimator、*rstream.Conn 绑定为一条通道。
 type wireTransport struct {
+	client  bool
 	session *flowtls.Session
 	est     *cc.Estimator
 	sc      *rstream.Conn
@@ -90,6 +101,11 @@ type wireTransport struct {
 	rxPkts        uint64
 	rxBytes       uint64
 	reportPending bool
+
+	// unansweredSinceNano 记录「发包后尚未收到对端任何回包」的起始纳秒时间戳（0=正常）。
+	// 仅用于客户端快速感知服务端重启/NAT 失效，不干预任何流控与拥塞控制逻辑。
+	unansweredSinceNano atomic.Int64
+	deadPeerTimeout     time.Duration
 
 	onStats   func(PathStats)
 	connsFn   func() int
@@ -115,14 +131,16 @@ func newWireTransport(opts wireTransportOptions) *wireTransport {
 	est.Sizes(innerMTUBudget + outerWireOverhead)
 
 	wt := &wireTransport{
-		session:   opts.Session,
-		est:       est,
-		epoch:     now,
-		onStats:   opts.OnStats,
-		connsFn:   opts.ConnsFn,
-		stopCh:    make(chan struct{}),
-		rxDone:    make(chan struct{}),
-		statsDone: make(chan struct{}),
+		client:          opts.Client,
+		session:         opts.Session,
+		est:             est,
+		epoch:           now,
+		deadPeerTimeout: clientDeadPeerTimeout,
+		onStats:         opts.OnStats,
+		connsFn:         opts.ConnsFn,
+		stopCh:          make(chan struct{}),
+		rxDone:          make(chan struct{}),
+		statsDone:       make(chan struct{}),
 	}
 
 	var reserve func(int) time.Time
@@ -264,6 +282,9 @@ func (wt *wireTransport) buildWirePacket(payload []byte, filler bool) []byte {
 	}
 
 	wt.est.OnSend(ctr, len(pkt)+outerWireOverhead, now, filler)
+	if wt.client && !filler {
+		wt.unansweredSinceNano.CompareAndSwap(0, now.UnixNano())
+	}
 	return pkt
 }
 
@@ -319,6 +340,8 @@ func (wt *wireTransport) handleIncomingPacket(pkt []byte, now time.Time) {
 	if ctr == 0 {
 		return
 	}
+	// 收到通过 AEAD 与 "TS" 魔数校验的合法回包：重置客户端无应答计时。
+	wt.unansweredSinceNano.Store(0)
 
 	bodyEnd := len(pkt)
 	if flags&flagHasReport != 0 {
@@ -382,19 +405,34 @@ func (wt *wireTransport) rxLoop() {
 	}
 }
 
-// statsLoop 每 2 秒采样一次路径指标并回调给上层（仅当配置了 OnStats 时生效）。
+// statsLoop 每 2 秒执行一次路径采样（若配置了 OnStats）以及客户端无应答健康检查。
 func (wt *wireTransport) statsLoop() {
 	defer close(wt.statsDone)
-	if wt.onStats == nil {
+	if wt.onStats == nil && !wt.client {
 		return
 	}
-	ticker := time.NewTicker(2 * time.Second)
+	interval := 2 * time.Second
+	if wt.client && wt.deadPeerTimeout > 0 && wt.deadPeerTimeout/4 < interval {
+		interval = max(wt.deadPeerTimeout/4, 20*time.Millisecond)
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-wt.stopCh:
 			return
 		case <-ticker.C:
+			if wt.client && wt.deadPeerTimeout > 0 {
+				if since := wt.unansweredSinceNano.Load(); since > 0 &&
+					time.Since(time.Unix(0, since)) >= wt.deadPeerTimeout {
+					// 服务端已无响应（如容器重建丢弃旧会话）：关闭当前通道触发上层自动重连。
+					go wt.Close()
+					return
+				}
+			}
+			if wt.onStats == nil {
+				continue
+			}
 			st := wt.sc.Stats()
 			view := wt.est.View()
 			lossPct := int(wt.sc.PacketLoss()*100 + 0.5)
