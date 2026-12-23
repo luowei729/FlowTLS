@@ -62,21 +62,16 @@ const (
 	outerWireOverhead = 85
 
 	// defaultConnWindow 与 flowtls.RxQueueCapacity()（19.6MB）对齐：
-	// 接收窗口 16MB 小于收包队列容量，避免收包队列满导致死锁。
+	// 接收窗口 16MB 小于收包队列容量，避免收包队列满导致死锁；
+	// 单流窗口与发送缓冲对齐 tsubasa 原版默认（8MB）。
 	defaultConnWindow   = 16 << 20
-	defaultStreamWindow = 4 << 20
+	defaultStreamWindow = 8 << 20
+	defaultSendBuffer   = 8 << 20
 
 	// defaultIdleTimeout / defaultClientKeepalive 对齐 tsubasa 原版 relay/streams.go：
 	// 2 分钟空闲超时避免浏览/健康检查间歇频繁拆建连接；仅客户端发 20s Keepalive。
 	defaultIdleTimeout     = 2 * time.Minute
 	defaultClientKeepalive = 20 * time.Second
-
-	// reportFallbackInterval / reportFallbackPkts 是纯单向接收时的兜底回报阈值：
-	// 正常情况下 stream.Conn 会调用 Reporting() 顺路捎带 report；
-	// 当对端只发不收（或本端长时间无下行包）时，靠兜底定时发出纯 report 包，
-	// 确保发送端的 cc.Estimator 持续收到新鲜样本。
-	reportFallbackInterval = 50 * time.Millisecond
-	reportFallbackPkts     = 16
 )
 
 // wireTransport 把 *flowtls.Session 与 *cc.Estimator、*rstream.Conn 绑定为一条通道。
@@ -89,14 +84,12 @@ type wireTransport struct {
 	txMu  sync.Mutex
 	txCtr uint64
 
-	rxMu           sync.Mutex
-	rxHighCtr      uint64
-	rxHighAt       time.Time
-	rxPkts         uint64
-	rxBytes        uint64
-	rxReportedPkts uint64
-	reportPending  bool
-	lastReportSent time.Time
+	rxMu          sync.Mutex
+	rxHighCtr     uint64
+	rxHighAt      time.Time
+	rxPkts        uint64
+	rxBytes       uint64
+	reportPending bool
 
 	onStats   func(PathStats)
 	connsFn   func() int
@@ -152,7 +145,7 @@ func newWireTransport(opts wireTransportOptions) *wireTransport {
 		MaxPacket:    wt.maxStreamPacket,
 		StreamWindow: defaultStreamWindow,
 		ConnWindow:   defaultConnWindow,
-		SendBuffer:   4 << 20,
+		SendBuffer:   defaultSendBuffer,
 		MaxStreams:   1024,
 		Reserve:      reserve,
 		TailRepair:   opts.TailRepair,
@@ -195,16 +188,11 @@ func (wt *wireTransport) maxStreamPacket() int {
 }
 
 // takeReportLocked 在已持有 rxMu 时尝试取出待捎带的路径报告。
-func (wt *wireTransport) takeReportLocked(now time.Time, force bool) (highCtr, pkts, bytes uint64, recvAtUs uint64, heldUs uint32, ok bool) {
-	if wt.rxPkts == 0 {
-		return 0, 0, 0, 0, 0, false
-	}
-	if !wt.reportPending && !force {
+func (wt *wireTransport) takeReportLocked(now time.Time) (highCtr, pkts, bytes uint64, recvAtUs uint64, heldUs uint32, ok bool) {
+	if wt.rxPkts == 0 || !wt.reportPending {
 		return 0, 0, 0, 0, 0, false
 	}
 	wt.reportPending = false
-	wt.rxReportedPkts = wt.rxPkts
-	wt.lastReportSent = now
 	highCtr = wt.rxHighCtr
 	pkts = wt.rxPkts
 	bytes = wt.rxBytes
@@ -224,7 +212,8 @@ func (wt *wireTransport) takeReportLocked(now time.Time, force bool) (highCtr, p
 }
 
 // buildWirePacket 组装单个内层数据报并登记到 cc.Estimator。
-func (wt *wireTransport) buildWirePacket(payload []byte, filler bool, forceReport bool) []byte {
+// 所有发包均由 stream.Conn 事件循环单通道驱动，不再由 rxLoop 并发插队发包。
+func (wt *wireTransport) buildWirePacket(payload []byte, filler bool) []byte {
 	now := time.Now()
 
 	var (
@@ -235,10 +224,10 @@ func (wt *wireTransport) buildWirePacket(payload []byte, filler bool, forceRepor
 		recvAtUs uint64
 		heldUs   uint32
 	)
-	// 若 payload 留得下 36B report，就顺路捎带。
+	// 若 payload 留得下 36B report，就顺路捎带（与 stream.Conn 的 Reporting -> MaxPacket 配合）。
 	if len(payload) == 0 || wireHeaderLen+len(payload)+wireReportLen <= innerMTUBudget {
 		wt.rxMu.Lock()
-		highCtr, pkts, bytes, recvAtUs, heldUs, hasRep = wt.takeReportLocked(now, forceReport)
+		highCtr, pkts, bytes, recvAtUs, heldUs, hasRep = wt.takeReportLocked(now)
 		wt.rxMu.Unlock()
 	}
 
@@ -280,7 +269,7 @@ func (wt *wireTransport) buildWirePacket(payload []byte, filler bool, forceRepor
 
 // sendOne 发送单个 stream 包。
 func (wt *wireTransport) sendOne(p []byte, filler bool) error {
-	pkt := wt.buildWirePacket(p, filler, false)
+	pkt := wt.buildWirePacket(p, filler)
 	_, err := wt.session.WriteTo(pkt, wt.session.RemoteAddr())
 	return err
 }
@@ -296,15 +285,9 @@ func (wt *wireTransport) sendBatch(pkts [][]byte, filler []bool) error {
 		if i < len(filler) {
 			f = filler[i]
 		}
-		out[i] = wt.buildWirePacket(p, f, false)
+		out[i] = wt.buildWirePacket(p, f)
 	}
 	return wt.session.WriteBatch(out)
-}
-
-// sendPureReport 发送一个纯路径报告包（不含 stream 载荷，filler=true）。
-func (wt *wireTransport) sendPureReport() {
-	pkt := wt.buildWirePacket(nil, true, true)
-	_, _ = wt.session.WriteTo(pkt, wt.session.RemoteAddr())
 }
 
 // currentTxCtr 返回本端当前已发出的最大包序号，用于校验对端回报的合法性。
@@ -321,26 +304,26 @@ func (wt *wireTransport) currentTxCtr() uint64 {
 // （<= 本端已发出的 txCtr）：如果未升级的旧版 QUIC 客户端连上同密码服务端，
 // 其 QUIC Initial 包密文若被误解析为 report，会让 cc.Estimator.fated 变成
 // 64 位随机数，进而触发 stream.lossShare.fates 无限循环打满 CPU。
-func (wt *wireTransport) handleIncomingPacket(pkt []byte, now time.Time) (needFallbackReport bool) {
+func (wt *wireTransport) handleIncomingPacket(pkt []byte, now time.Time) {
 	if len(pkt) < wireHeaderLen {
-		return false
+		return
 	}
 	if pkt[0] != wireMagic0 || pkt[1] != wireMagic1 {
-		return false
+		return
 	}
 	flags := pkt[2]
 	if flags&^flagValidMask != 0 {
-		return false
+		return
 	}
 	ctr := binary.BigEndian.Uint64(pkt[3:11])
 	if ctr == 0 {
-		return false
+		return
 	}
 
 	bodyEnd := len(pkt)
 	if flags&flagHasReport != 0 {
 		if bodyEnd < wireHeaderLen+wireReportLen {
-			return false
+			return
 		}
 		repOff := bodyEnd - wireReportLen
 		highCtr := binary.BigEndian.Uint64(pkt[repOff : repOff+8])
@@ -374,18 +357,6 @@ func (wt *wireTransport) handleIncomingPacket(pkt []byte, now time.Time) (needFa
 		wt.rxHighCtr = ctr
 		wt.rxHighAt = now
 	}
-	// 只有携带实际载荷的包才触发兜底回报，避免两端互相发纯报告包形成死循环。
-	if flags&flagHasPayload != 0 {
-		unreported := wt.rxPkts - wt.rxReportedPkts
-		if unreported >= reportFallbackPkts ||
-			(!wt.lastReportSent.IsZero() && now.Sub(wt.lastReportSent) >= reportFallbackInterval) ||
-			wt.lastReportSent.IsZero() {
-			wt.reportPending = true
-			if now.Sub(wt.lastReportSent) >= reportFallbackInterval {
-				needFallbackReport = true
-			}
-		}
-	}
 	wt.rxMu.Unlock()
 
 	if flags&flagHasPayload != 0 && bodyEnd > wireHeaderLen {
@@ -394,7 +365,6 @@ func (wt *wireTransport) handleIncomingPacket(pkt []byte, now time.Time) (needFa
 		copy(payload, pkt[wireHeaderLen:bodyEnd])
 		wt.sc.Receive(payload)
 	}
-	return needFallbackReport
 }
 
 // rxLoop 持续从 flowtls.Session 读取解密后的内层包，喂给 cc.Estimator 与 stream.Conn。
@@ -408,9 +378,7 @@ func (wt *wireTransport) rxLoop() {
 		if err != nil {
 			return
 		}
-		if wt.handleIncomingPacket(buf[:n], time.Now()) {
-			wt.sendPureReport()
-		}
+		wt.handleIncomingPacket(buf[:n], time.Now())
 	}
 }
 

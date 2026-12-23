@@ -125,11 +125,11 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 		}
 		wt.sc = rstream.New(rstream.Config{
 			Client: isClient,
-			Send:   func(p []byte, filler bool) error { return ep.send(wt.buildWirePacket(p, filler, false)) },
+			Send:   func(p []byte, filler bool) error { return ep.send(wt.buildWirePacket(p, filler)) },
 			SendBatch: func(pkts [][]byte, filler []bool) error {
 				for i, p := range pkts {
 					f := i < len(filler) && filler[i]
-					if err := ep.send(wt.buildWirePacket(p, f, false)); err != nil {
+					if err := ep.send(wt.buildWirePacket(p, f)); err != nil {
 						return err
 					}
 				}
@@ -141,7 +141,7 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 			MaxPacket:    wt.maxStreamPacket,
 			StreamWindow: defaultStreamWindow,
 			ConnWindow:   defaultConnWindow,
-			SendBuffer:   4 << 20,
+			SendBuffer:   defaultSendBuffer,
 			MaxStreams:   1024,
 			TailRepair:   true,
 			IdleTimeout:  defaultIdleTimeout,
@@ -157,9 +157,7 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 				if err != nil {
 					return
 				}
-				if wt.handleIncomingPacket(pkt, time.Now()) {
-					_ = ep.send(wt.buildWirePacket(nil, true, true))
-				}
+				wt.handleIncomingPacket(pkt, time.Now())
 			}
 		}()
 		close(wt.statsDone)

@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-23 (北京时间) — 1.14.4-rev.31
+
+### 优化：移除 `wire.go` 自造兜底纯报告发包，100% 对齐 `tsubasa` 原版单通道流控驱动
+
+- **`flowtls/tsubasa/wire.go`**：移除 `rxLoop` 自行触发的 `sendPureReport()` / `reportFallbackInterval`
+  兜底发包机制，完全交由 `stream.Conn` 的 `Config.Reporting` 单通道顺路捎带路径报告，
+  消除并发争抢 `txCtr` 与 `est.OnSend` 的隐患；`StreamWindow` 与 `SendBuffer` 恢复为
+  `tsubasa` 原版默认 `8MB`。
+- **`v2board`**：`resources/views/admin.blade.php` 为 `umi.js` 增加 `filemtime` 破缓存后缀，
+  彻底解决 CDN/浏览器缓存旧后台页面导致仍显示已删除带宽表单项的问题。
+
 ## 2026-12-23 (北京时间) — 1.14.4-rev.30
 
 ### 修复：tsubasa 内层包头魔数校验与 `highCtr` 防线（根治旧版 QUIC 客户端触发服务端 CPU 100% 死循环）
