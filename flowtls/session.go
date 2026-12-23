@@ -383,13 +383,46 @@ func (s *Session) WriteTo(p []byte, addr net.Addr) (int, error) {
 	s.mu.Unlock()
 
 	// 与 Rust `drain_transmits` 一致：发送失败只记日志，不打断连接。
-	// 返回错误会让 quic-go 的 sendQueue.Run 退出（整条连接失效），
+	// 返回错误会让上层发送循环退出（整条连接失效），
 	// 而伪 TCP 层的一次 send 失败往往是瞬时的。
 	if !s.enqueueTx(pkt) {
 		s.putTxBuf(pkt)
 		return len(p), nil
 	}
 	return len(p), nil
+}
+
+// WriteBatch 批量发送多个明文数据报（供 tsubasa stream.Config.SendBatch 使用）。
+//
+// 与循环调 WriteTo 的区别：整批报文在一次持锁内连续推进 seq/ipid 并完成 AEAD
+// 加密封装，减少高吞吐下的互斥锁竞争；随后依次推入 txCh，由 txLoop 一次
+// sendmmsg 批量发出。
+func (s *Session) WriteBatch(pkts [][]byte) error {
+	if len(pkts) == 0 {
+		return nil
+	}
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	built := make([][]byte, 0, len(pkts))
+	s.mu.Lock()
+	for _, p := range pkts {
+		buf := s.getTxBuf()
+		s.wRecord = s.codec.SealInto(s.wRecord[:0], p)
+		pkt := s.appendSegmentLocked(buf, s.wRecord, TCPPSH|TCPACK)
+		built = append(built, pkt)
+	}
+	s.mu.Unlock()
+
+	for i, pkt := range built {
+		if !s.enqueueTx(pkt) {
+			for j := i; j < len(built); j++ {
+				s.putTxBuf(built[j])
+			}
+			return net.ErrClosed
+		}
+	}
+	return nil
 }
 
 // getTxBuf / putTxBuf 复用发送缓冲。

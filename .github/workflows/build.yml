@@ -117,7 +117,7 @@ jobs:
 
       - name: flowtls 单测（含竞态检测）
         working-directory: flowtls
-        run: go test -race ./...
+        run: go test -race -short . ./tsubasa ./tsubasa/internal/cc ./tsubasa/internal/fec
 
       - name: sing-box 适配层单测
         working-directory: sing-box

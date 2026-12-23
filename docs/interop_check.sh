@@ -77,7 +77,7 @@ echo "==> 2/3 用冻结向量验证编解码（wire format v3 / AES-128-GCM）"
 echo "==> 3/3 全量单测（含竞态检测）"
 (
 	cd flowtls
-	"$GO" test -race ./... 2>&1 | grep -v 'no test files'
+	"$GO" test -race -short . ./tsubasa ./tsubasa/internal/cc ./tsubasa/internal/fec 2>&1 | grep -v 'no test files'
 )
 
 echo

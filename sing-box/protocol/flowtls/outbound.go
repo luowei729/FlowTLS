@@ -38,7 +38,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	ft "github.com/luowei729/flowtls"
-	ftquic "github.com/luowei729/flowtls/quic"
+	fttsubasa "github.com/luowei729/flowtls/tsubasa"
 )
 
 // RegisterOutbound 把 flowtls 出站注册进 registry。
@@ -72,7 +72,7 @@ type Outbound struct {
 
 	// mu 保护 client 的懒加载、断线重建、关闭状态与在途拨号取消。
 	mu         sync.Mutex
-	client     *ftquic.Client
+	client     *fttsubasa.Client
 	closed     bool
 	gen        uint64
 	dialCancel context.CancelFunc
@@ -112,9 +112,6 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.ISNMark == 0 {
 		options.ISNMark = ft.DeriveISNMark(options.Password)
 	}
-	// 没配带宽时明确告警：本包会静默按 1 Gbps 兑底，而它在高 RTT 公网
-	// 链路上会让 loss_pct 虚高（详见 warnIfNoBandwidth 的注释）。
-	warnIfNoBandwidth(logger, options.UpMbps, options.DownMbps)
 	// 握手参数在这里就解析：拼错时要报错，而不是拖到建连时才变成
 	// 一句「握手超时」。Rust 的 config 校验同样在建连前。
 	if _, err := ft.ParseHandshake(options.Handshake); err != nil {
@@ -151,33 +148,6 @@ func udpOn(v *bool) bool {
 		return true
 	}
 	return *v
-}
-
-// warnIfNoBandwidth 在没配 up_mbps/down_mbps 时发出**明确告警**。
-//
-// 为什么必须告警而不是默默兑底：本包（flowtls/quic）在 bps == 0 时
-// 静默用 1 Gbps（见 defaultBrutalRate）。这在本地回环或局域网完全没问题，
-// 但在**高 RTT 的公网链路上会出事**：
-//
-//	1 Gbps 的目标速率下，在途字节 = 速率 × RTT ≈ 125MB/s × 0.08s = 10MB，
-//	远超链路的实际缓冲区，于是包在中间设备排队；
-//	排队延迟抖动让后发的包先到，quic-go 的丢包判定阀值
-//	packetThreshold = 3（internal/ackhandler，const 不可调）会把乱序当丢包，
-//	loss_pct 于是被高估。
-//
-// 真实案例（2026-11-28）：Windows 客户端经跳板机到 sg1，跳板机 nft 内核
-// 计数显示转发 255,968/255,984 包（丢 0.006%），网卡 dropped=0，
-// 但服务端报 loss_pct=35，inflight 堆到 3.8MB。配上 down_mbps 后恢复正常。
-//
-// 不报错（不学 hysteria2 的 E.New("missing upload speed")）是因为：
-// 现有部署的配置里全都没这个字段，改成报错会让它们升级后直接启动不了。
-func warnIfNoBandwidth(logger log.ContextLogger, upMbps, downMbps int) {
-	if upMbps > 0 && downMbps > 0 {
-		return
-	}
-	logger.Warn("flowtls: 未配置带宽（up_mbps / down_mbps），按 1000 Mbps 兜底。",
-		"高 RTT 公网链路上这会超发，使在途字节堆积、乱序被判为丢包（loss_pct 虚高），",
-		"请按实际线路带宽填写 up_mbps / down_mbps（例如 30 / 150）")
 }
 
 // Start 在 StartStateStart 阶段建立通道。
@@ -273,7 +243,7 @@ func allowInsecureFromOptions(opts option.FlowTLSOutboundOptions) bool {
 }
 
 // connect 建立一条新通道。调用方必须保证同一时刻只有一处在建连。
-func (o *Outbound) connect(ctx context.Context) (*ftquic.Client, error) {
+func (o *Outbound) connect(ctx context.Context) (*fttsubasa.Client, error) {
 	server, err := o.resolveServer(ctx)
 	if err != nil {
 		return nil, err
@@ -286,22 +256,21 @@ func (o *Outbound) connect(ctx context.Context) (*ftquic.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 内层 QUIC TLS 校验策略与 anytls 的 insecure 同定义：
-	//   insecure=true（面板「允许不安全=是」）→ 不校验证书；
-	//   insecure=false（面板「否」）→ 用 sni 作为 ServerName 校验证书。
-	// 未配置（nil）保持历史默认不校验，兼容旧配置。
-	tlsConf := ftquic.ClientTLSConfigFor(sni, allowInsecureFromOptions(o.opts))
+	// tsubasa 内层不再使用 TLS（外层 AEAD 已提供完整加密鉴权），
+	// 仍保留 options.Insecure 解析兼容性。
+	_ = allowInsecureFromOptions(o.opts)
 
-	onStats := func(s ftquic.PathStats) {
-		o.logger.Debug("flowtls: QUIC 路径统计 peer=", s.Remote,
+	onStats := func(s fttsubasa.PathStats) {
+		o.logger.Debug("flowtls: tsubasa 路径统计 peer=", s.Remote,
 			" rtt=", s.RTT.Round(time.Millisecond),
-			" srtt=", s.SmoothedRTT.Round(time.Millisecond),
-			" cwnd=", s.Cwnd, " inflight=", s.InFlight,
+			" min_rtt=", s.SmoothedRTT.Round(time.Millisecond),
+			" btlbw=", s.BtlBw, " inflight=", s.InFlight,
 			" sent=", s.SentPackets, " lost=", s.LostPackets,
-			" loss_pct=", s.LossPct, " win_cap=", s.WinCap)
+			" loss_pct=", s.LossPct,
+			" repairs=", s.RepairsSent, " rebuilt=", s.Rebuilt)
 	}
 
-	c, err := ftquic.NewClient(ctx, ftquic.ClientOptions{
+	c, err := fttsubasa.NewClient(ctx, fttsubasa.ClientOptions{
 		FlowTLS: ft.ClientConfig{
 			Server:     server,
 			Password:   o.opts.Password,
@@ -311,32 +280,24 @@ func (o *Outbound) connect(ctx context.Context) (*ftquic.Client, error) {
 			Handshake:  handshake,
 			// 防火墙规则由 flowtls 库强制写入（没有开关）：SYN-ACK 一回，
 			// 内核就会发现没有对应 socket 并回 RST，中间设备会立即拆掉 NAT 映射。
-			// 注入 sing-box logger：分工与入站侧相同，
-			// 传输层日志从此全部由 `log.level` 控制。
+			// 注入 sing-box logger：传输层日志全部由 `log.level` 控制。
 			Logger: o.logger,
 		},
-		TLSConfig:   tlsConf,
 		DialTimeout: 15 * time.Second,
-		// 与 hysteria2 同一对：up 限本端上传，down 告诉服务端限它发往本端的速率。
-		// 真正发出去的是 min(本端 up, 服务端回的 down)。
-		SendBPS:    mbpsToBPS(o.opts.UpMbps),
-		ReceiveBPS: mbpsToBPS(o.opts.DownMbps),
-		OnStats:    onStats,
+		// up_mbps 作为可选发送速率上限；0 表示完全交由 cc.Estimator 自动探测。
+		SendBPS: mbpsToBPS(o.opts.UpMbps),
+		OnStats: onStats,
 	})
 	if err != nil {
 		return nil, err
 	}
 	// 发送路径与源地址：出向链路出问题时这行是第一个要看的信息。
-	o.logger.Info("flowtls 通道已建立; 发送路径: ", c.SendMode())
+	o.logger.Info("flowtls (tsubasa) 通道已建立; 发送路径: ", c.SendMode())
 	return c, nil
 }
 
-// channel 返回可用的 QUIC 通道，必要时建连。**这是唯一的获取入口。**
-//
-// 只做两件事（与 Rust 事件循环的等价物）：
-//  1. 通道已关闭 → 丢弃重建（Rust 在 run() 里检测到会话结束就重连）；
-//  2. 没有通道 → 建连，并发请求共享同一次握手。
-func (o *Outbound) channel(ctx context.Context) (*ftquic.Client, error) {
+// channel 返回可用的 tsubasa 通道，必要时建连。**这是唯一的获取入口。**
+func (o *Outbound) channel(ctx context.Context) (*fttsubasa.Client, error) {
 	for {
 		o.mu.Lock()
 		if o.closed {
@@ -376,7 +337,7 @@ func (o *Outbound) channel(ctx context.Context) (*ftquic.Client, error) {
 		newClient, err := o.connect(dialCtx)
 		dialCancel()
 
-		var stale *ftquic.Client
+		var stale *fttsubasa.Client
 		o.mu.Lock()
 		o.dialing = nil
 		o.dialCancel = nil
@@ -411,7 +372,7 @@ func (o *Outbound) channel(ctx context.Context) (*ftquic.Client, error) {
 }
 
 // drop 丢弃通道（只在它仍是当前通道时才关，避免误关别人刚建好的）。
-func (o *Outbound) drop(c *ftquic.Client) {
+func (o *Outbound) drop(c *fttsubasa.Client) {
 	o.mu.Lock()
 	if o.client == c {
 		o.client = nil

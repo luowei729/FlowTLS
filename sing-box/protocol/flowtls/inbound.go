@@ -16,8 +16,6 @@ package flowtls
 
 import (
 	"context"
-	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -39,10 +37,8 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
 
-	quicgo "github.com/sagernet/quic-go"
-
 	ft "github.com/luowei729/flowtls"
-	ftquic "github.com/luowei729/flowtls/quic"
+	fttsubasa "github.com/luowei729/flowtls/tsubasa"
 )
 
 // RegisterInbound 把 flowtls 入站注册进 registry。
@@ -60,7 +56,7 @@ type Inbound struct {
 	logger log.ContextLogger
 	opts   option.FlowTLSInboundOptions
 
-	server *ftquic.Server
+	server *fttsubasa.Server
 	masq   *ft.Masquerade
 
 	// udpOn 对应 Rust `udp.enabled`；udpIdleTimeout / udpMaxSessions 对应
@@ -126,10 +122,6 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if _, err := ft.ParseHandshake(options.Handshake); err != nil {
 		return nil, err
 	}
-	// 同客户端：没配带宽时明确告警（服务端 1 Gbps 兑底同样会让 loss_pct 虚高）。
-	// 服务端这一侧尤其重要 —— 它上报的 loss_pct 被运维用来判断链路质量，
-	// 而兑底超发造成的假丢包会把人引向错误的方向（排查过一整天）。
-	warnIfNoBandwidth(logger, options.UpMbps, options.DownMbps)
 	if options.Masquerade != nil {
 		if options.Masquerade.CertificatePath == "" || options.Masquerade.KeyPath == "" {
 			return nil, E.New("flowtls: masquerade 需要 certificate_path 与 key_path（必须是真证书）")
@@ -221,37 +213,22 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		cfg.LocalIP = a.Unmap()
 	}
 
-	// 内层 QUIC 证书：有同端口伪装站的真证书就复用它，让客户端
-	// 「允许不安全=否」能真正完成证书校验；没有则用库内的运行时自签证书
-	// （只能配合客户端「允许不安全=是」，与之前行为一致）。
-	var quicTLS *tls.Config
-	if h.opts.Masquerade != nil &&
-		h.opts.Masquerade.CertificatePath != "" && h.opts.Masquerade.KeyPath != "" {
-		tc, terr := ftquic.LoadServerTLSConfig(h.opts.Masquerade.CertificatePath, h.opts.Masquerade.KeyPath)
-		if terr != nil {
-			return E.Cause(terr, "flowtls: 加载内层 QUIC 证书失败")
-		}
-		quicTLS = tc
-	}
-
-	onStats := func(s ftquic.PathStats) {
-		h.logger.Debug("flowtls: QUIC 路径统计 peer=", s.Remote,
+	onStats := func(s fttsubasa.PathStats) {
+		h.logger.Debug("flowtls: tsubasa 路径统计 peer=", s.Remote,
 			" rtt=", s.RTT.Round(time.Millisecond),
-			" srtt=", s.SmoothedRTT.Round(time.Millisecond),
-			" cwnd=", s.Cwnd, " inflight=", s.InFlight,
+			" min_rtt=", s.SmoothedRTT.Round(time.Millisecond),
+			" btlbw=", s.BtlBw, " inflight=", s.InFlight,
 			" sent=", s.SentPackets, " lost=", s.LostPackets,
-			" loss_pct=", s.LossPct, " win_cap=", s.WinCap,
+			" loss_pct=", s.LossPct,
+			" repairs=", s.RepairsSent, " rebuilt=", s.Rebuilt,
 			" conns=", s.Conns)
 	}
 
-	srv, err := ftquic.NewServer(ftquic.ServerOptions{
+	srv, err := fttsubasa.NewServer(fttsubasa.ServerOptions{
 		FlowTLS: cfg,
-		TLS:     quicTLS,
-		// 与 hysteria2 同一对：up 限本端发送，down 回给客户端限它的发送。
-		// 真正发出去的是 min(本端 up, 客户端报的 down)。
-		SendBPS:    mbpsToBPS(h.opts.UpMbps),
-		ReceiveBPS: mbpsToBPS(h.opts.DownMbps),
-		OnStats:    onStats,
+		// up_mbps 作为可选发送速率上限；0 表示交由 cc.Estimator 自动探测。
+		SendBPS: mbpsToBPS(h.opts.UpMbps),
+		OnStats: onStats,
 	})
 	if err != nil {
 		return E.Cause(err, "flowtls: start server on ", listenAddr)
@@ -439,12 +416,9 @@ func (h *Inbound) acceptLoop(ctx context.Context) {
 	}
 }
 
-// serveConn 在一条 QUIC 连接上同时处理 TCP 流与 UDP 数据报。
-//
-// 两条通路必须并行：TCP 走双向流，UDP 走 RFC 9221 DATAGRAM，
-// 在 QUIC 层它们是不同机制，串行会互相阻塞。
-func (h *Inbound) serveConn(ctx context.Context, conn *quicgo.Conn) {
-	defer func() { _ = conn.CloseWithError(0, "") }()
+// serveConn 在一条 tsubasa 连接上同时处理 TCP 流与 UDP 数据报。
+func (h *Inbound) serveConn(ctx context.Context, conn *fttsubasa.Conn) {
+	defer func() { _ = conn.Close() }()
 	h.logger.DebugContext(ctx, "flowtls: connection from ", conn.RemoteAddr())
 
 	var wg sync.WaitGroup
@@ -461,7 +435,7 @@ func (h *Inbound) serveConn(ctx context.Context, conn *quicgo.Conn) {
 }
 
 // serveStreams 接受流并把每条流交给 router。
-func (h *Inbound) serveStreams(ctx context.Context, conn *quicgo.Conn) {
+func (h *Inbound) serveStreams(ctx context.Context, conn *fttsubasa.Conn) {
 	for {
 		stream, err := conn.AcceptStream(ctx)
 		if err != nil {
@@ -471,23 +445,18 @@ func (h *Inbound) serveStreams(ctx context.Context, conn *quicgo.Conn) {
 	}
 }
 
-// handleStream 解析目标地址帧，然后交给 router。
+// handleStream 直接从 tsubasa 流元数据读取目标地址并交给 router。
 //
-// 每条流的首帧是目标地址：[len u16][ATYP][ADDR][PORT]。
-// **必须由本层读掉这一帧才能路由**——这是本协议与 vless/trojan 的关键差别：
-// 那里目标地址在协议握手头里，这里它在流内的第一帧，
-// router 不知道这个约定，所以不能把裸流直接丢过去。
-func (h *Inbound) handleStream(ctx context.Context, conn *quicgo.Conn, stream *quicgo.Stream) {
-	// 首帧长度是 u16，正常只有几十字节。
-	// 给 8 秒上限：连地址帧都读不出来，说明对端不是本协议或链路已断。
-	_ = stream.SetReadDeadline(time.Now().Add(8 * time.Second))
-	destination, err := readAddressFrame(stream)
-	_ = stream.SetReadDeadline(time.Time{})
-	if err != nil {
-		// **只关这条流，绝不关整条连接**：一条 QUIC 连接上同时有几十条流
-		// （浏览器并发请求），关连接会把其他正在传输的流一起杀掉。
-		h.logger.DebugContext(ctx, "flowtls: read address frame: ", err)
-		stream.CancelRead(0)
+// tsubasa 流在客户端 Open(addr) 时已携带目标地址，无需再在流内读首帧地址。
+func (h *Inbound) handleStream(ctx context.Context, conn *fttsubasa.Conn, stream *fttsubasa.StreamConn) {
+	addr := stream.Addr()
+	if addr == "" {
+		_ = stream.Close()
+		return
+	}
+	destination := M.ParseSocksaddr(addr)
+	if !destination.IsValid() {
+		h.logger.DebugContext(ctx, "flowtls: invalid stream target addr: ", addr)
 		_ = stream.Close()
 		return
 	}
@@ -497,55 +466,15 @@ func (h *Inbound) handleStream(ctx context.Context, conn *quicgo.Conn, stream *q
 	metadata.InboundType = h.Type()
 	metadata.Source = M.SocksaddrFromNet(conn.RemoteAddr())
 	metadata.Destination = destination
-	// 用户标识 = 这条连接使用的凭据明文。
-	//
-	// 为什么要填：V2bX / v2board 把「用户 uuid」当作 flowtls 密码下发，
-	// 于是凭据明文就是那个 uuid —— 路由层的流量统计与限速全都按
-	// metadata.User 归集（见 V2bX core/sing/hook.go）。不填的话
-	// 每条流量的 user 都是空串，计费与限速整体失效。
-	//
-	// **这个值不进日志**：flowtls 自己的日志用 authID 派生的 uXXXXXXXX，
-	// 适配层也不打印它。
+	// 用户标识 = 这条连接使用的凭据明文（供 V2bX / 路由层计费与限速，不进日志）。
 	metadata.User = h.server.CredentialOf(conn)
 
 	h.logger.InfoContext(ctx, "inbound connection to ", destination)
-	// quic-go 的 Stream 只有 Read/Write/Close/Deadline，
-	// 缺 LocalAddr/RemoteAddr，不满足 net.Conn，补一层薄包装。
-	h.router.RouteConnectionEx(ctx, &streamConn{Stream: stream, conn: conn}, metadata, nil)
-}
-
-// readAddressFrame 从流里读一帧目标地址。
-func readAddressFrame(reader io.Reader) (M.Socksaddr, error) {
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(reader, lenBuf[:]); err != nil {
-		return M.Socksaddr{}, err
-	}
-	frameLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	if frameLen == 0 || frameLen > 300 {
-		return M.Socksaddr{}, E.New("flowtls: invalid address frame length ", frameLen)
-	}
-	frame := make([]byte, frameLen)
-	if _, err := io.ReadFull(reader, frame); err != nil {
-		return M.Socksaddr{}, err
-	}
-	host, port, err := ft.DecodeAddressFrame(frame)
-	if err != nil {
-		return M.Socksaddr{}, err
-	}
-	return M.ParseSocksaddrHostPort(host, port), nil
+	h.router.RouteConnectionEx(ctx, &streamConn{StreamConn: stream, conn: conn}, metadata, nil)
 }
 
 // serveDatagrams 接收 UDP 数据报并按 session 分发。
-//
-// quic-go 的 ReceiveDatagram 是**单消费者**语义：
-// 多个协程同时读会互相抢包，所以这里只有一个循环，
-// 收到后自己按 session 号分发到对应的 PacketConn。
-//
-// **UDP 会话必须有回收，否则会拖垮整机**：每个会话在服务端占一个出站
-// UDP socket，而 Linux 临时端口只有约 28k 个。这里用 sing-box 标准的
-// `canceler.NewPacketConn` 管生命周期（与 hysteria2 同款），
-// 它靠 SetReadDeadline 驱动空闲回收——所以那个方法必须真生效。
-func (h *Inbound) serveDatagrams(ctx context.Context, conn *quicgo.Conn) {
+func (h *Inbound) serveDatagrams(ctx context.Context, conn *fttsubasa.Conn) {
 	var (
 		mu      sync.Mutex
 		session = make(map[uint32]*inboundPacketConn)
@@ -647,7 +576,7 @@ type inboundPacketConn struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 
-	conn *quicgo.Conn
+	conn *fttsubasa.Conn
 	id   uint32
 	dest M.Socksaddr
 	data chan []byte
@@ -659,7 +588,7 @@ type inboundPacketConn struct {
 	readDeadline pipe.Deadline
 }
 
-func newInboundPacketConn(ctx context.Context, conn *quicgo.Conn, id uint32, dest M.Socksaddr, onDestroy func()) *inboundPacketConn {
+func newInboundPacketConn(ctx context.Context, conn *fttsubasa.Conn, id uint32, dest M.Socksaddr, onDestroy func()) *inboundPacketConn {
 	// 父 ctx 取 Inbound 的 ctx：入站关闭时所有会话一起作废。
 	childCtx, cancel := context.WithCancelCause(ctx)
 	return &inboundPacketConn{
@@ -748,98 +677,43 @@ func (p *inboundPacketConn) SetReadDeadline(t time.Time) error {
 
 var _ N.PacketConn = (*inboundPacketConn)(nil)
 
-// streamConn 把 quic-go 的 Stream 补成 net.Conn。
-//
-// quic-go 的 Stream 只有 Read/Write/Close/SetDeadline，
-// 缺 LocalAddr/RemoteAddr——router 需要一个完整 net.Conn 来做日志与出站绑定。
+// streamConn 把 tsubasa.StreamConn 接入 sing-box 路由层（附带写目标停滞保护）。
 type streamConn struct {
-	*quicgo.Stream
-	conn        *quicgo.Conn
+	*fttsubasa.StreamConn
+	conn        *fttsubasa.Conn
 	writeClosed atomic.Bool
 }
 
 func (c *streamConn) LocalAddr() net.Addr  { return c.conn.LocalAddr() }
 func (c *streamConn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
-// writeStallTimeout 与客户端的 openStreamTimeout 同值。
-// 服务端是上传方向的写端，客户端不再读时同样会把整条连接的发送窗口占死。
-const writeStallTimeout = 8 * time.Second
-
 // targetWriteStallTimeout 是「写 dial 出去的目标连续零进展」的上限。
-//
-// 上传方向 relay 把 QUIC 流写进目标连接。目标停读时这一写堵在内核里，
-// 本流的 Read 不会再被调用，客户端那 4MB 接收窗口就一直被占着。
-// 判据与客户端写本地同一套：一次写入有字节出去就重新计时。
 const targetWriteStallTimeout = 8 * time.Second
 
-// Write 与客户端 StreamConn.Write 同一规则：零进展持续一个超时就放弃，
-// 有进展就当成功返回。服务端没有「整条通道重建」这一层（连接是客户端拨进来的），
-// 所以这里只放弃这一条流：CancelWrite 让对端停掉对应方向并释放窗口。
-func (c *streamConn) Write(p []byte) (int, error) {
-	// 循环写满整段 p：遵循 io.Writer 契约，避免返回 (n < len(p), nil)
-	// 导致 sing-box ExtendedWriterWrapper.WriteBuffer 静默丢弃剩余字节。
-	written := 0
-	for written < len(p) {
-		_ = c.Stream.SetWriteDeadline(time.Now().Add(writeStallTimeout))
-		n, err := c.Stream.Write(p[written:])
-		_ = c.Stream.SetWriteDeadline(time.Time{})
-		written += n
-		if err == nil {
-			if n == 0 {
-				return written, io.ErrShortWrite
-			}
-			continue
-		}
-		if n > 0 && errors.Is(err, os.ErrDeadlineExceeded) && !c.writeClosed.Load() {
-			continue
-		}
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			c.Stream.CancelWrite(0)
-			return written, E.Cause(err, "flowtls: 写方向连续 ", writeStallTimeout, " 零进展，放弃该流")
-		}
-		return written, err
-	}
-	return written, nil
-}
-
-// unblockStuckWrite 唤醒卡在流控窗口上的 Write。
-//
-// quic-go 的 Stream.Close() 不唤醒阻塞中的 Write，只有写超时会。
-// 设一个已经过去的 deadline 只让那次 Write 返回错误，
-// 已写入的数据和 FIN 不受影响。死锁链条见
-// flowtls/quic/client.go 的 StreamConn.unblockStuckWrite。
-func (c *streamConn) unblockStuckWrite() {
-	_ = c.Stream.SetWriteDeadline(time.Now())
-}
-
-// CloseWrite 只关写方向。
-//
-// 必须显式实现：quic-go 的 Stream 有 Close() 但没有 CloseWrite()，
-// 不实现的话 sing-box relay（route/conn.go）的类型断言失败，
-// 一个方向结束就走 Close() 把整条流关掉。
+// CloseWrite 只关写方向（发 FIN）。
 func (c *streamConn) CloseWrite() error {
 	c.writeClosed.Store(true)
-	err := c.Stream.Close()
-	c.unblockStuckWrite()
-	return err
+	if c.StreamConn == nil {
+		return nil
+	}
+	return c.StreamConn.CloseWrite()
 }
 
-// CloseRead 只关读方向，让对端停写这条流。
+// CloseRead 只关读方向。
 func (c *streamConn) CloseRead() error {
-	c.Stream.CancelRead(0)
-	return nil
+	if c.StreamConn == nil {
+		return nil
+	}
+	return c.StreamConn.CloseRead()
 }
 
-// Close 关闭双向。
-//
-// 嵌入的 Stream.Close() 只关写方向，所以必须覆盖：先 CancelRead 让对端停发，
-// 再 Close 发 FIN，最后唤醒卡在流控上的写协程。
+// Close 关闭双向流。
 func (c *streamConn) Close() error {
 	c.writeClosed.Store(true)
-	c.Stream.CancelRead(0)
-	err := c.Stream.Close()
-	c.unblockStuckWrite()
-	return err
+	if c.StreamConn == nil {
+		return nil
+	}
+	return c.StreamConn.Close()
 }
 
 // GuardLocalWrite 包住 relay 写入的另一端。

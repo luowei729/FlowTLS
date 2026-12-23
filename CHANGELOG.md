@@ -1,5 +1,53 @@
 # CHANGELOG
 
+## 2026-12-23 (北京时间) — 1.14.4-rev.29
+
+### 破坏性变更：内层传输核心从 `quic-go + Brutal` 彻底替换为 `tsubasa`（`stream + cc + fec`）
+
+**破坏性变更（不兼容 rev.28 及更早版本）**：外层伪 TCP 与 AES-128-GCM wire format
+不变（`docs/interop_check.sh` 冻结向量仍 PASS），内层承载由 QUIC 切换为
+`tsubasa` 可靠流引擎，客户端与服务端（含 V2bX）须同步升级。
+
+#### 背景与收益
+
+- 放弃 `quic-go + Brutal`：消除高丢包下 ARQ 重传拖死整条流、`packetThreshold=3`
+  把跨国乱序误判为丢包、未配 `up_mbps/down_mbps` 时 1Gbps 兜底超发以及内层
+  TLS 1.3 握手/二次加密开销。
+- 引入 `tsubasa` 核心（`flowtls/tsubasa/internal/{stream,cc,fec}`）：
+  - 条带化前向纠错（Stripe RLNC FEC over GF(256)，含 AVX-512/AVX2/GFNI/NEON
+    汇编加速），丢包原地 0-RTT 重建，小请求按 99.9% 置信度加尾包保护；
+  - `cc.Estimator` 基于接收端时钟与单向延迟（OWD）自动探测真实瓶颈带宽，
+    不再强制配置上下行带宽（`up_mbps` 仅作为可选发送上限，0 表示全自动）；
+  - 0-RTT 内层建连、无二次加密、流打开帧自带目标地址；
+  - UDP 数据报复用 `flowtls/udp.go` 帧格式，经专用控制流 `SendDatagram` /
+    `ReadDatagram` 承载，兼得 sing-box 完整 UDP 语义与尾部 FEC 抗丢包保护。
+
+#### 改动
+
+- **移除 `flowtls/quic/`**，从 `flowtls/go.mod` 移除 `sagernet/quic-go` 与
+  `sagernet/sing-quic` 依赖。
+- **新增 `flowtls/tsubasa/`**：
+  - `internal/{fec,cc,stream}`：迁入 `tsubasa` 核心并适配 Go 1.25.5 全平台编译；
+  - `wire.go`：9B 包号头 + 可选 36B 尾随路径报告，驱动 `cc.Estimator`，对接
+    `flowtls.Session.WriteBatch`（`sendmmsg` 批量发送）；
+  - `conn.go` / `client.go` / `server.go` / `udp.go` / `stats.go` / `tsubasa_test.go`。
+- **`flowtls/session.go`**：新增 `WriteBatch(pkts [][]byte) error` 支撑批量封包发送。
+- **`sing-box/protocol/flowtls/{outbound,inbound}.go`** 与 **`flowtls/cmd/{ftdial,ftserver}/main.go`**：
+  全面切至 `flowtls/tsubasa`。
+- **关联仓库与周边同步适配**：
+  - `passwall-flowtls-patchpackage/` 与 `plugin-node-convert.js`：移除 `up_mbps` / `down_mbps` / `insecure` 界面字段并清理旧配置残留，`make passwall-test` 全部通过；
+  - `/root/V2bX`：`core/flowtls/{node.go,server.go,node_test.go}` 切至 `flowtls/tsubasa`，
+    同步 `flowtls_mod/flowtls`；
+  - `/root/v2board`：`FlowtlsController.php`、`ServerFlowtls.php`、`Singbox.php`、
+    `Helper.php` 同步参数校验与注释语义（`insecure` 改为可选兼容保留，`up_mbps` 为可选上限）。
+
+#### 实测验证
+
+- 跨国真链路（RTT ~76ms）：HTTPS TTFB 171~176ms，单流 25MB 下载 11.32 MB/s，
+  4 路并发 40MB 下载 13.8 MB/s（4 流均分无卡死），单流 10MB 上传 10.12 MB/s，
+  SOCKS5 UDP DNS 20/20（100%）往返成功、平均 RTT 76.2ms（抖动 2.5ms）；
+  期间真实丢包 417 包中 407 包由 Stripe RLNC FEC 0-RTT 原地重建，两端零 ERROR/WARN。
+
 ## 2026-12-16 (北京时间) — 1.14.4-rev.28
 
 ### 修复：放宽客户端 SYN-ACK 的 ISN 标记校验（兼容透明 TCP 代理链路）

@@ -6,6 +6,24 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 189. 替换 QUIC 为 tsubasa 核心时的 `CloseRead` 半关闭陷阱与路径报告闭环（2026-12-23 10:55 北京时间，rev.29）
+
+将内层传输核心从 `quic-go` 彻底替换为 `tsubasa`（`internal/stream + cc + fec`）时，
+有两处与 `quic-go` 截然不同的底层语义必须牢记：
+
+1. **`rstream.Stream.Reset()` 是双向中止，绝不能用作 `CloseRead()`**：
+   `quic-go` 的 `CancelRead(0)` 只停读方向、不影响写方向；而 `tsubasa/internal/stream`
+   的 `Reset(code)` 会同时把读写两端置为 `ErrReset`。如果 `StreamConn.CloseRead()`
+   错误调用 `Reset(0)`，HTTP 请求等半关闭场景（客户端写完请求 `CloseWrite()` →
+   服务端读到 EOF 调 `CloseRead()`）会把正在回传的下行响应直接掐断。正确做法：
+   `CloseRead()` 仅在写方向也已关闭时才整体 `Close()`，否则保持空操作交由后续
+   `Close()` 回收。
+2. **`internal/stream` 自身不测 RTT/带宽，必须由外层驱动 `cc.Estimator`**：
+   保留 FlowTLS 外层 AES-128-GCM 而不引入 `tsubasa/link`（避免双重加密和 Argon2id
+   64MB 内存开销）时，必须在 `wire.go` 里加 9B 包序号头 + 可选 36B 尾随路径报告，
+   通过 `Config.Reporting` 顺路捎带并在纯单向接收时定时兜底发送纯报告包（注意纯报告包
+   `flagHasPayload=0` 不得再次触发回发，避免空闲死循环）。
+
 ## 188. 客户端校验 SYN-ACK 的 ISN 标记，在透明 TCP 代理链路上握手必超时（2026-12-16 05:54 北京时间，rev.28）
 
 198.51.100.47 → hk1（203.0.113.183:4443）的 FlowTLS 隧道升级到 rev.25+ 后持续

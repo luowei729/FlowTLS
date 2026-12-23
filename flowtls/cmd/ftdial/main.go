@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/luowei729/flowtls"
-	ftquic "github.com/luowei729/flowtls/quic"
+	fttsubasa "github.com/luowei729/flowtls/tsubasa"
 )
 
 func main() {
@@ -37,10 +37,10 @@ func main() {
 		doTLS    = flag.Bool("tls", true, "在流上再做一次 TLS（访问 https 站点）")
 		insecure = flag.Bool("insecure", true, "跳过目标证书校验（自签站点测试用）")
 		request  = flag.String("request", "", "直接发送的原始请求（为空则用默认 HTTP GET）")
-		streams  = flag.Int("streams", 1, "在同一 QUIC 连接上并发打开的流数")
-		upMbps   = flag.Int("up", 0, "上传速率上限 Mbps（0=1000）")
-		downMbps = flag.Int("down", 0, "下载速率上限 Mbps（0=1000）")
-		verbose  = flag.Bool("v", false, "打印 QUIC 统计")
+		streams  = flag.Int("streams", 1, "在同一 tsubasa 连接上并发打开的流数")
+		upMbps   = flag.Int("up", 0, "上传速率上限 Mbps（0=自动探测）")
+		downMbps = flag.Int("down", 0, "兼容保留参数（tsubasa 自动探测接收速率）")
+		verbose  = flag.Bool("v", false, "打印 tsubasa 路径统计")
 	)
 	flag.Parse()
 
@@ -65,13 +65,14 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
 
+	_ = *downMbps
 	fmt.Printf("→ 建立 flowtls 通道 %s（源端口 %d）\n", serverAddr, *srcPort)
 	start := time.Now()
-	var onStats func(ftquic.PathStats)
+	var onStats func(fttsubasa.PathStats)
 	if *verbose {
-		onStats = func(s ftquic.PathStats) { ftquic.LogStats(s) }
+		onStats = func(s fttsubasa.PathStats) { fttsubasa.LogStats(s) }
 	}
-	client, err := ftquic.NewClient(ctx, ftquic.ClientOptions{
+	client, err := fttsubasa.NewClient(ctx, fttsubasa.ClientOptions{
 		FlowTLS: flowtls.ClientConfig{
 			Server:     serverAddr,
 			Password:   *password,
@@ -86,7 +87,6 @@ func main() {
 		},
 		DialTimeout: *timeout,
 		SendBPS:     mbpsFlag(*upMbps),
-		ReceiveBPS:  mbpsFlag(*downMbps),
 		OnStats:     onStats,
 	})
 	if err != nil {
@@ -158,7 +158,7 @@ func main() {
 // runOneStream 在既有连接上开一条流、完成一次请求并读满响应。
 func runOneStream(
 	ctx context.Context,
-	client *ftquic.Client,
+	client *fttsubasa.Client,
 	host string,
 	port uint16,
 	sni string,

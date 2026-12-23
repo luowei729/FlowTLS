@@ -204,6 +204,20 @@ git show legacy-rust:src/client.rs | grep -oE '^(pub )?(async )?fn [a-z_0-9]+' |
 | P9 | 第二轮核心传输层修复 + 「允许不安全」对齐 anytls | **完成**（rev.25，见 §9.3） |
 | P10 | 服务端地址族语义对齐 anytls（`0.0.0.0` 仅 v4、`::` 双栈） | **完成**（rev.26，见 §9.4） |
 | P11 | QUIC 载荷 MTU 统一降为 1200（IPv6 路径 MTU 黑洞修复） | **完成**（rev.27，见 §9.5） |
+| P12 | 内层核心从 `quic-go + Brutal` 彻底替换为 `tsubasa`（`stream + cc + fec`），并同步 V2bX 与 v2board | **完成**（rev.29，见 §9.6） |
+
+### 9.6 rev.29 内层传输核心替换为 tsubasa（2026-12-23）
+
+放弃原有 `quic-go + Brutal`，彻底替换为 `AFK-in-RL/tsubasa` 的 `internal/stream + cc + fec`
+核心（不保留 QUIC 共存，允许与 rev.28 及更早版本不兼容）：
+
+- 保留 FlowTLS 外层全部能力（FakeTCP、ISN 标记分流、AES-128-GCM、同端口真证书伪装站、
+  双栈 IPv4/IPv6、nftables/WinDivert、动态多用户）；
+- 在 `flowtls/tsubasa/wire.go` 实现 9B 包号 + 36B 尾随路径报告的轻量反馈闭环，0-RTT 建连、
+  零二次加密，驱动 `cc.Estimator` 自动探测真实路径带宽与 Stripe RLNC FEC 自适应修复；
+- UDP 复用 `flowtls/udp.go` 帧格式，经专用控制流 `SendDatagram/ReadDatagram` 承载并享尾部 FEC；
+- 同步改造 `sing-box/protocol/flowtls`、`flowtls/cmd/{ftdial,ftserver}`、`/root/V2bX`
+  与 `/root/v2board`。
 
 ### 9.5 rev.27 QUIC 载荷 MTU 统一降为 1200（2026-12-15）
 

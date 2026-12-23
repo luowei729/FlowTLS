@@ -21,10 +21,8 @@ import (
 	"sync"
 	"time"
 
-	quicgo "github.com/sagernet/quic-go"
-
 	"github.com/luowei729/flowtls"
-	ftquic "github.com/luowei729/flowtls/quic"
+	fttsubasa "github.com/luowei729/flowtls/tsubasa"
 )
 
 // passwordList 让 -password 可以重复给出（flag.Var）。
@@ -51,8 +49,8 @@ func main() {
 		localIP   = flag.String("local-ip", "", "回包源 IP（NAT 云主机填内网地址；留空按路由探测）")
 		isnMark   = flag.Uint("isn-mark", 0, "TCP ISN 分流标记（0=从 password 派生）")
 
-		upMbps   = flag.Int("up", 0, "发往客户端的速率上限 Mbps（0=1000）")
-		downMbps = flag.Int("down", 0, "从客户端接收的速率上限 Mbps（0=1000）")
+		upMbps   = flag.Int("up", 0, "发往客户端的速率上限 Mbps（0=自动探测）")
+		downMbps = flag.Int("down", 0, "兼容保留参数（tsubasa 自动探测接收速率）")
 		verbose  = flag.Bool("v", false, "打印每 2 秒的路径统计")
 	)
 	flag.Var(&passwords, "password", "密码（可重复，每次一条凭据）")
@@ -79,15 +77,15 @@ func main() {
 		Logger: flowtls.StdLogger(),
 	}
 
-	var onStats func(ftquic.PathStats)
+	_ = *downMbps
+	var onStats func(fttsubasa.PathStats)
 	if *verbose {
-		onStats = func(s ftquic.PathStats) { ftquic.LogStats(s) }
+		onStats = func(s fttsubasa.PathStats) { fttsubasa.LogStats(s) }
 	}
-	srv, err := ftquic.NewServer(ftquic.ServerOptions{
-		FlowTLS:    cfg,
-		SendBPS:    mbpsFlag(*upMbps),
-		ReceiveBPS: mbpsFlag(*downMbps),
-		OnStats:    onStats,
+	srv, err := fttsubasa.NewServer(fttsubasa.ServerOptions{
+		FlowTLS: cfg,
+		SendBPS: mbpsFlag(*upMbps),
+		OnStats: onStats,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "启动失败: %v\n", err)
@@ -108,12 +106,9 @@ func main() {
 	}
 }
 
-// serveConn 在一条 QUIC 连接上同时处理 TCP 流与 UDP 数据报。
-//
-// 两条通路必须并行：TCP 走双向流，UDP 走 RFC 9221 DATAGRAM，
-// 在 QUIC 层它们是不同机制，串行会互相阻塞。
-func serveConn(conn *quicgo.Conn, verbose bool) {
-	defer func() { _ = conn.CloseWithError(0, "") }()
+// serveConn 在一条 tsubasa 连接上同时处理 TCP 流与 UDP 数据报。
+func serveConn(conn *fttsubasa.Conn, verbose bool) {
+	defer func() { _ = conn.Close() }()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -129,7 +124,7 @@ func serveConn(conn *quicgo.Conn, verbose bool) {
 }
 
 // serveStreams 接受流并把每条流交给拨号+转发逻辑。
-func serveStreams(conn *quicgo.Conn, verbose bool) {
+func serveStreams(conn *fttsubasa.Conn, verbose bool) {
 	for {
 		stream, err := conn.AcceptStream(context.Background())
 		if err != nil {
@@ -139,32 +134,19 @@ func serveStreams(conn *quicgo.Conn, verbose bool) {
 	}
 }
 
-// handleStream 解析目标地址帧，然后建立出站 TCP 并双向拷贝。
-//
-// 每条流的首帧是目标地址：[len u16][ATYP][ADDR][PORT]。
-// **必须由本层读掉这一帧才能路由**——这是本协议与 vless/trojan 的关键差别：
-// 那里目标地址在协议握手头里，这里它在流内的第一帧。
-func handleStream(stream *quicgo.Stream, verbose bool) {
-	// 首帧长度是 u16，正常只有几十字节。
-	// 给 8 秒上限：连地址帧都读不出来，说明对端不是本协议或链路已断。
-	_ = stream.SetReadDeadline(time.Now().Add(8 * time.Second))
-	host, port, err := readAddressFrame(stream)
-	_ = stream.SetReadDeadline(time.Time{})
-	if err != nil {
-		// **只关这条流，绝不关整条连接**：一条 QUIC 连接上同时有几十条流
-		// （浏览器并发请求），关连接会把其他正在传输的流一起杀掉。
-		stream.CancelRead(0)
+// handleStream 从流元数据直接取出目标地址，建立出站 TCP 并双向拷贝。
+// tsubasa 流在 Open(addr) 时已随流打开帧携带目标地址，无需再读首帧地址。
+func handleStream(stream *fttsubasa.StreamConn, verbose bool) {
+	target := stream.Addr()
+	if target == "" {
 		_ = stream.Close()
 		return
 	}
-
-	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 	out, err := net.DialTimeout("tcp", target, 10*time.Second)
 	if err != nil {
 		if verbose {
 			fmt.Printf("  出站连接失败 %s: %v\n", target, err)
 		}
-		stream.CancelRead(0)
 		_ = stream.Close()
 		return
 	}
@@ -174,7 +156,6 @@ func handleStream(stream *quicgo.Stream, verbose bool) {
 	closeBoth := func() {
 		once.Do(func() {
 			_ = out.Close()
-			stream.CancelRead(0)
 			_ = stream.Close()
 		})
 	}
@@ -189,32 +170,8 @@ func handleStream(stream *quicgo.Stream, verbose bool) {
 	closeBoth()
 }
 
-// readAddressFrame 从流里读一帧目标地址。
-func readAddressFrame(r io.Reader) (string, uint16, error) {
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return "", 0, err
-	}
-	frameLen := int(uint16(lenBuf[0])<<8 | uint16(lenBuf[1]))
-	if frameLen == 0 || frameLen > 300 {
-		return "", 0, fmt.Errorf("非法地址帧长度 %d", frameLen)
-	}
-	frame := make([]byte, frameLen)
-	if _, err := io.ReadFull(r, frame); err != nil {
-		return "", 0, err
-	}
-	return flowtls.DecodeAddressFrame(frame)
-}
-
 // serveDatagrams 接收 UDP 数据报并按 session 分发到出站 UDP socket。
-//
-// quic-go 的 ReceiveDatagram 是**单消费者**语义：多个协程同时读会互相抢包，
-// 所以这里只有一个循环。
-//
-// 会话必须有回收，否则会拖垮整机：每个会话占一个出站 UDP socket，
-// 而 Linux 临时端口只有约 28k 个。Rust 的回收在 udp_outbound 任务里
-// 靠「主循环 remove + sender drop」自然退出，这里用空闲时间判断。
-func serveDatagrams(conn *quicgo.Conn) {
+func serveDatagrams(conn *fttsubasa.Conn) {
 	type session struct {
 		pc       *net.UDPConn
 		lastUsed time.Time

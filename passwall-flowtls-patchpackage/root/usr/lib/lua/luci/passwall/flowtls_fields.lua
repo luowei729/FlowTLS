@@ -156,19 +156,7 @@ local function build(m, s, s1)
 
 	-- SNI ------------------------------------------------------------------
 	o = opt(Value, "sni", tr("SNI"),
-		tr("伪 ClientHello 的 SNI，同时也是内层 QUIC 校验证书时的 ServerName（允许不安全=否时需要匹配证书域名）。"))
-
-	-- 允许不安全 ----------------------------------------------------------
-	-- 与 anytls 同一定义：是＝不校验证书，否＝校验证书。
-	-- 留空不写 UCI 键，出站也不写 insecure 字段，由核心沿用历史默认（不校验）。
-	o = opt(ListValue, "insecure", tr("允许不安全"),
-		tr("与 anytls 定义一致：是＝不校验服务端证书（自签名证书需选是）；否＝要求校验证书。留空＝跟随核心默认（是）。"))
-	if o then
-		o.default = ""
-		o:value("", tr("跟随核心默认（是）"))
-		o:value("1", tr("是（不校验证书）"))
-		o:value("0", tr("否（校验证书）"))
-	end
+		tr("伪 ClientHello 的 SNI（外层外观）。"))
 
 	-- 握手方式 --------------------------------------------------------------
 	o = opt(ListValue, "handshake", tr("握手方式"),
@@ -179,31 +167,10 @@ local function build(m, s, s1)
 		o:value("none", "None")
 	end
 
-
-	-- 带宽 ---------------------------------------------------------------
-	-- 与 hysteria2 的 up / down 同一含义，单位 Mbps。
-	-- 留空用核心默认（1000，千兆）。
-	-- 建连时和服务端取较小值：上传 = min(这里的 up, 服务端的 down)，
-	-- 下载 = min(服务端的 up, 这里的 down)。不必和另一端填同一个数。
-	o = opt(Value, "up_mbps", tr("上传带宽"),
-		tr("Mbps。本端上传上限。留空＝1000（千兆）。实际速率还要和服务端的下载上限取较小值。"))
-	if o then
-		o.datatype = "uinteger"
-		o.default = ""
-	end
-	o = opt(Value, "down_mbps", tr("下载带宽"),
-		tr("Mbps。本端下载上限。留空＝1000（千兆）。实际速率还要和服务端的上传上限取较小值。"))
-	if o then
-		o.datatype = "uinteger"
-		o.default = ""
-	end
-
 	-- UDP 三态 --------------------------------------------------------------
-	-- 留空＝跟随核心默认（开启）。刻意不写成 Flag：
-	-- Flag 的「关」会写 0，而「没配过」是空——两者语义不同，
-	-- 混在一起会让默认值的变化被静默继承。
+	-- 留空＝跟随核心默认（开启）。tsubasa 核心将 UDP 走隧道数据报流并带尾部 FEC 保护。
 	o = opt(ListValue, "udp_enabled", tr("UDP"),
-		tr("留空＝跟随核心默认（开启）。关闭后 QUIC/UDP 流量无法通过隧道。"))
+		tr("留空＝跟随核心默认（开启）。开启后 UDP/游戏流量经 tsubasa 隧道传输并享尾部 FEC 抗丢包。"))
 	if o then
 		o.default = ""
 		o:value("", tr("跟随核心默认（开启）"))

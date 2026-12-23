@@ -222,10 +222,8 @@ for _, v in ipairs(sec.fields["protocol"].keylist or {}) do
 end
 ok(found, "协议下拉框里已加入 FlowTLS")
 
--- 自定义字段里已经没有 source_port / ip_id_mark / iptables_mode
--- （三者都改为核心自动处理），剩下的字段都要挂 flowtls 依赖，
--- 否则选其它协议时会全部露出
-local mine = { "sni", "insecure", "handshake", "up_mbps", "down_mbps", "udp_enabled" }
+-- 自定义字段：sni / handshake / udp_enabled（源端口、ISN 标记、防火墙、带宽全部自动处理）
+local mine = { "sni", "handshake", "udp_enabled" }
 for _, n in ipairs(mine) do
 	local o = sec.fields[n]
 	ok(o ~= nil and o.option == "singbox_" .. n,
@@ -243,6 +241,8 @@ print("== 已删除字段 ==")
 -- 钉住它们不被重新加回来，否则就是又增加配置项。
 ok(sec.fields["auth_mode"] == nil, "认证方式字段已删除（不再让用户选单/多用户）")
 ok(sec.fields["auth_user"] == nil, "用户名字段已删除（服务端没有用户概念）")
+ok(sec.fields["up_mbps"] == nil and sec.fields["down_mbps"] == nil, "up_mbps/down_mbps 字段已删除（tsubasa 自动探测带宽）")
+ok(sec.fields["insecure"] == nil, "insecure 字段已删除（tsubasa 无内层 QUIC/TLS）")
 
 -- 密码提示必须是 **FlowTLS 专属** 的提示行，不能去改共享的 password 控件：
 -- 那个控件被 hysteria2 / vless / trojan 等协议共用，改它的说明会连带
@@ -316,8 +316,9 @@ ok(flow.source_port == nil, "source_port 不再输出（交给内核自动分配
 ok(flow.ip_id_mark == nil, "ip_id_mark 不再输出（从 password 派生）")
 ok(flow.sni == "example.com" and flow.handshake == "symbolic", "sni/handshake 已带出")
 ok(flow.iptables_mode == nil, "iptables_mode 不再输出（核心已强制写入规则）")
-ok(flow.up_mbps == 200 and flow.down_mbps == 1000, "带宽已转成数字")
-ok(flow.max_cwnd == nil, "max_cwnd 不再输出（Brutal 不读它）")
+ok(flow.up_mbps == nil and flow.down_mbps == nil, "up_mbps/down_mbps 已清除（tsubasa 自动探测带宽）")
+ok(flow.max_cwnd == nil, "max_cwnd 不再输出")
+ok(flow.insecure == nil, "insecure 已清除（tsubasa 无内层 QUIC/TLS）")
 ok(flow.udp_enabled == nil, "udp_enabled 留空 → 不出字段（跟随核心默认）")
 ok(flow.tls == nil and flow.multiplex == nil, "已清掉 tls/multiplex（flowtls 不认）")
 
@@ -326,22 +327,11 @@ local flow2 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "84
 ok(flow2.udp_enabled == false, "udp_enabled=0 → 显式关闭")
 local flow3 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "8443",
 	password = "pw", udp_enabled = "1",
-	-- 旧配置里可能还留着 source_port，包装器必须把它丢掉
-	source_port = "44312", up_mbps = "" }, "n3")
+	-- 旧配置里可能还留着 source_port / up_mbps / insecure，包装器必须清掉
+	source_port = "44312", up_mbps = "200", insecure = "1" }, "n3")
 ok(flow3.udp_enabled == true, "udp_enabled=1 → 显式开启")
 ok(flow3.source_port == nil, "旧配置里的 source_port 已被清除")
-ok(flow3.up_mbps == nil, "空串不产生 0 值字段")
-
--- 允许不安全：与 anytls 语义一致，1=不校验证书，0=校验证书，留空不写字段
-local flow4 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "8443",
-        password = "pw", insecure = "1" }, "n4")
-ok(flow4.insecure == true, "insecure=1 → true（不校验证书）")
-local flow5 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "8443",
-        password = "pw", insecure = "0" }, "n5")
-ok(flow5.insecure == false, "insecure=0 → false（要求校验证书）")
-local flow6 = gen(nil, { protocol = "flowtls", address = "192.0.2.1", port = "8443",
-        password = "pw" }, "n6")
-ok(flow6.insecure == nil, "insecure 留空 → 不输出字段（继承核心默认）")
+ok(flow3.up_mbps == nil and flow3.insecure == nil, "旧配置里的 up_mbps / insecure 已被清除")
 
 -- 非 flowtls 必须逐字节等价
 local other = gen(nil, { protocol = "hysteria2", address = "198.51.100.1", port = "443" }, "n4")

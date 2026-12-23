@@ -40,8 +40,8 @@ sing-box 路由（route.rules / DNS / rule_set）
 protocol/flowtls 适配层（adapter.Outbound / adapter.Inbound）
         │
         ▼
-flowtls/quic（quic-go：单连接多流，Brutal，与 hysteria2 同一实现）
-        │  QUIC 数据报（TCP 走双向流，UDP 走 RFC 9221 DATAGRAM）
+flowtls/tsubasa（rev.29 起取代 quic-go：单连接多流 + Stripe RLNC FEC + OWD 拥塞控制）
+        │  内层数据报（TCP 走有序可靠流，UDP 走专用控制流 DATAGRAM + 尾部 FEC）
         ▼
 flowtls 传输层
   - 伪 TLS 记录外观：17 03 03 len + nonce + AES-128-GCM(QUIC)
@@ -123,8 +123,12 @@ flowtls/                    独立 Go 模块 github.com/luowei729/flowtls
   listener.go               服务端：共享 raw socket + 单收包协程 + 四元组分发
   rules.go                  iptables 规则构造（u32 匹配 IP ID 标记）+ auto/none
   rules_linux.go            Linux 上执行 iptables / 非 Linux 为 rules_stub.go
-  quic/client.go            quic-go 客户端
-  quic/server.go            quic-go 服务端
+  tsubasa/wire.go           轻量路径计量与 Report 反馈帧（0-RTT、无二次加密）
+  tsubasa/conn.go           多路复用 Conn / StreamConn / UDP 控制流路由
+  tsubasa/client.go         tsubasa 客户端
+  tsubasa/server.go         tsubasa 服务端
+  tsubasa/udp.go            客户端 UDP PacketConn（复用 flowtls/udp.go 帧）
+  tsubasa/internal/         迁入的 tsubasa 核心（stream / cc / fec）
   cmd/ftdial/               联调：TCP（-streams N）
   cmd/ftudp/                联调：UDP（-sessions N -rounds N）
   cmd/ftserver/             联调：服务端

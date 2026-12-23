@@ -82,30 +82,22 @@ return function(orig)
 		-- 一个固定值，失去上面两个好处。
 		result.ip_id_mark = nil
 
-		-- 伪 ClientHello 的 SNI；允许不安全=否时也是证书校验的 ServerName
+		-- 伪 ClientHello 的 SNI（外层外观）
 		result.sni = str(node.sni)
 
-		-- 允许不安全：与 anytls 的 insecure 同义，1=不校验证书，0=校验证书。
-		-- 留空不写字段：核心沿用历史默认（不校验），兼容旧配置。
-		if node.insecure == "1" then
-			result.insecure = true
-		elseif node.insecure == "0" then
-			result.insecure = false
-		end
+		-- tsubasa 内层不再使用 QUIC/TLS，清掉旧配置里的 insecure。
+		result.insecure = nil
 
 		-- 三次握手：symbolic（默认）/ none
 		result.handshake = str(node.handshake)
 
-		-- 防火墙规则：**刻意不写**。核心库已改为强制写入（没有开关），
-		-- 因为那两条规则（notrack + RST 抑制）不是可选优化，而是协议
-		-- 能工作的前提。写个 iptables_mode=none 只会让隧道静默不通。
-		-- 旧配置里若还留着这个字段，一并清掉。
+		-- 防火墙规则：**刻意不写**。核心库已改为强制写入（没有开关）。
 		result.iptables_mode = nil
-		-- 带宽：留空不写字段，核心用默认 1000 Mbps。
-		-- 旧配置里的 max_cwnd 清掉，Brutal 不读它。
+		-- tsubasa 核心通过 cc.Estimator 自动探测真实路径带宽，不再需要手动填带宽。
+		-- 清掉旧配置残留的 max_cwnd / up_mbps / down_mbps，避免人为限死速率。
 		result.max_cwnd = nil
-		result.up_mbps = num(node.up_mbps)
-		result.down_mbps = num(node.down_mbps)
+		result.up_mbps = nil
+		result.down_mbps = nil
 
 		-- UDP 三态：留空＝跟随核心默认（开启），1＝开，0＝关。
 		-- 用三态是因为「没填」和「显式关闭」语义不同：

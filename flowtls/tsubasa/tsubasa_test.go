@@ -1,0 +1,409 @@
+package tsubasa
+
+// 本文件在不依赖 root / raw socket 的环境下，通过内存有损双工信道
+// 端到端测试 flowtls/tsubasa 传输核心：
+//   1. 路径计量与 Report 闭环（cc.Estimator 正确测出 RTT 与交付率）；
+//   2. 15% 双向随机丢包下通过 Stripe RLNC FEC 完整无损传输 1MB 数据；
+//   3. 并发多流与半关闭（CloseWrite）语义；
+//   4. 专用控制流承载的 UDP 数据报双向收发与 SetReadDeadline 超时。
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"io"
+	mrand "math/rand/v2"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luowei729/flowtls/tsubasa/internal/cc"
+	rstream "github.com/luowei729/flowtls/tsubasa/internal/stream"
+)
+
+// memPipeEndpoint 模拟一段带固定延迟与随机丢包的双工数据报信道，
+// 用于在单元测试中替代 *flowtls.Session 的收发能力。
+type memPipeEndpoint struct {
+	peer    *memPipeEndpoint
+	rx      chan []byte
+	closeCh chan struct{}
+	closed  atomic.Bool
+	once    sync.Once
+
+	lossRate float64
+	delay    time.Duration
+	rngMu    sync.Mutex
+	rng      *mrand.Rand
+}
+
+func newMemPipePair(lossRate float64, delay time.Duration) (*memPipeEndpoint, *memPipeEndpoint) {
+	a := &memPipeEndpoint{
+		rx:       make(chan []byte, 4096),
+		closeCh:  make(chan struct{}),
+		lossRate: lossRate,
+		delay:    delay,
+		rng:      mrand.New(mrand.NewPCG(1, 2)),
+	}
+	b := &memPipeEndpoint{
+		rx:       make(chan []byte, 4096),
+		closeCh:  make(chan struct{}),
+		lossRate: lossRate,
+		delay:    delay,
+		rng:      mrand.New(mrand.NewPCG(3, 4)),
+	}
+	a.peer = b
+	b.peer = a
+	return a, b
+}
+
+func (e *memPipeEndpoint) send(p []byte) error {
+	if e.closed.Load() {
+		return net.ErrClosed
+	}
+	if e.lossRate > 0 {
+		e.rngMu.Lock()
+		drop := e.rng.Float64() < e.lossRate
+		e.rngMu.Unlock()
+		if drop {
+			return nil
+		}
+	}
+	cp := append([]byte(nil), p...)
+	deliver := func() {
+		select {
+		case e.peer.rx <- cp:
+		case <-e.peer.closeCh:
+		default:
+		}
+	}
+	if e.delay > 0 {
+		time.AfterFunc(e.delay, deliver)
+	} else {
+		deliver()
+	}
+	return nil
+}
+
+func (e *memPipeEndpoint) recv() ([]byte, error) {
+	select {
+	case p := <-e.rx:
+		return p, nil
+	case <-e.closeCh:
+		return nil, net.ErrClosed
+	}
+}
+
+func (e *memPipeEndpoint) close() error {
+	e.once.Do(func() {
+		e.closed.Store(true)
+		close(e.closeCh)
+	})
+	return nil
+}
+
+// newTestConnPair 用内存有损信道构造一对互通的客户端/服务端 *Conn，
+// 复用与生产完全一致的 wireTransport 帧编解码与 cc.Estimator 反馈闭环。
+func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn, *Conn) {
+	t.Helper()
+	epC, epS := newMemPipePair(lossRate, delay)
+
+	build := func(isClient bool, ep *memPipeEndpoint) *Conn {
+		now := time.Now()
+		est := cc.NewAt(now)
+		est.Sizes(innerMTUBudget + outerWireOverhead)
+
+		wt := &wireTransport{
+			est:       est,
+			epoch:     now,
+			stopCh:    make(chan struct{}),
+			rxDone:    make(chan struct{}),
+			statsDone: make(chan struct{}),
+		}
+		wt.sc = rstream.New(rstream.Config{
+			Client:       isClient,
+			Send:         func(p []byte, filler bool) error { return ep.send(wt.buildWirePacket(p, filler, false)) },
+			SendBatch:    func(pkts [][]byte, filler []bool) error {
+				for i, p := range pkts {
+					f := i < len(filler) && filler[i]
+					if err := ep.send(wt.buildWirePacket(p, f, false)); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			Overhead:     wireHeaderLen + outerWireOverhead,
+			Path:         func() *cc.Estimator { return wt.est },
+			Reporting:    wt.requestReport,
+			MaxPacket:    wt.maxStreamPacket,
+			StreamWindow: defaultStreamWindow,
+			ConnWindow:   defaultConnWindow,
+			SendBuffer:   4 << 20,
+			MaxStreams:   1024,
+			TailRepair:   true,
+			IdleTimeout:  defaultIdleTimeout,
+			Keepalive:    defaultKeepalive,
+		})
+
+		// 用内存信道驱动与生产一致的解包与回报逻辑。
+		go func() {
+			defer close(wt.rxDone)
+			defer wt.sc.Close()
+			for {
+				pkt, err := ep.recv()
+				if err != nil {
+					return
+				}
+				if len(pkt) < wireHeaderLen {
+					continue
+				}
+				now := time.Now()
+				flags := pkt[0]
+				ctr := uint64(pkt[1])<<56 | uint64(pkt[2])<<48 | uint64(pkt[3])<<40 | uint64(pkt[4])<<32 |
+					uint64(pkt[5])<<24 | uint64(pkt[6])<<16 | uint64(pkt[7])<<8 | uint64(pkt[8])
+				bodyEnd := len(pkt)
+				if flags&flagHasReport != 0 && bodyEnd >= wireHeaderLen+wireReportLen {
+					repOff := bodyEnd - wireReportLen
+					ack := cc.Ack{
+						Ctr:     be64(pkt[repOff : repOff+8]),
+						Number:  be64(pkt[repOff : repOff+8]),
+						Packets: be64(pkt[repOff+8 : repOff+16]),
+						Bytes:   be64(pkt[repOff+16 : repOff+24]),
+						RecvAt:  time.Duration(be64(pkt[repOff+24:repOff+32])) * time.Microsecond,
+						Hold:    time.Duration(be32(pkt[repOff+32:repOff+36])) * time.Microsecond,
+					}
+					wt.est.OnAck(ack, now)
+					bodyEnd = repOff
+				}
+				var needFallback bool
+				wt.rxMu.Lock()
+				wt.rxPkts++
+				wt.rxBytes += uint64(len(pkt) + outerWireOverhead)
+				if ctr > wt.rxHighCtr {
+					wt.rxHighCtr = ctr
+					wt.rxHighAt = now
+				}
+				if flags&flagHasPayload != 0 {
+					unreported := wt.rxPkts - wt.rxReportedPkts
+					if unreported >= reportFallbackPkts || wt.lastReportSent.IsZero() || now.Sub(wt.lastReportSent) >= reportFallbackInterval {
+						wt.reportPending = true
+						if now.Sub(wt.lastReportSent) >= reportFallbackInterval {
+							needFallback = true
+						}
+					}
+				}
+				wt.rxMu.Unlock()
+				if flags&flagHasPayload != 0 && bodyEnd > wireHeaderLen {
+					wt.sc.Receive(pkt[wireHeaderLen:bodyEnd])
+				}
+				if needFallback {
+					_ = ep.send(wt.buildWirePacket(nil, true, true))
+				}
+			}
+		}()
+		close(wt.statsDone)
+
+		c := newConn(wt, isClient)
+		t.Cleanup(func() {
+			_ = c.Close()
+			_ = ep.close()
+		})
+		return c
+	}
+
+	return build(true, epC), build(false, epS)
+}
+
+func be64(b []byte) uint64 {
+	return uint64(b[0])<<56 | uint64(b[1])<<48 | uint64(b[2])<<40 | uint64(b[3])<<32 |
+		uint64(b[4])<<24 | uint64(b[5])<<16 | uint64(b[6])<<8 | uint64(b[7])
+}
+
+func be32(b []byte) uint32 {
+	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+}
+
+// TestStreamLossyTransferAndHalfClose 验证在 15% 双向丢包 + 15ms 单向延迟下，
+// tsubasa 流核心可以通过 FEC 完整传输 512KB 数据并正确传递半关闭 EOF。
+func TestStreamLossyTransferAndHalfClose(t *testing.T) {
+	cli, srv := newTestConnPair(t, 0.15, 15*time.Millisecond)
+
+	payload := make([]byte, 512*1024)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		st, err := srv.AcceptStream(ctx)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		defer st.Close()
+		if st.Addr() != "example.com:443" {
+			srvErr <- errors.New("unexpected addr: " + st.Addr())
+			return
+		}
+		got, err := io.ReadAll(st)
+		if err != nil {
+			srvErr <- err
+			return
+		}
+		if !bytes.Equal(got, payload) {
+			srvErr <- errors.New("server received corrupted payload")
+			return
+		}
+		if _, err := st.Write(got); err != nil {
+			srvErr <- err
+			return
+		}
+		srvErr <- st.CloseWrite()
+	}()
+
+	st, err := cli.OpenStream("example.com:443")
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := st.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := st.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	echo, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(echo, payload) {
+		t.Fatalf("echo mismatch: got %d bytes, want %d", len(echo), len(payload))
+	}
+	if err := <-srvErr; err != nil {
+		t.Fatalf("server err: %v", err)
+	}
+
+	// 验证 cc.Estimator 已收到路径报告并测出有效 RTT 与 FEC 统计。
+	if rtt := cli.wt.est.LastRTT(); rtt <= 0 {
+		t.Fatalf("expected positive RTT from report loop, got %v", rtt)
+	}
+	stats := cli.wt.sc.Stats()
+	t.Logf("15%% 双向丢包 512KB 往返通过: rtt=%v repairs=%d rebuilt=%d",
+		cli.wt.est.LastRTT().Round(time.Millisecond), stats.Repairs, stats.Rebuilt)
+}
+
+// TestDatagramMuxAndDeadline 验证专用流承载的 UDP 数据报双向收发与读超时。
+func TestDatagramMuxAndDeadline(t *testing.T) {
+	cli, srv := newTestConnPair(t, 0, 2*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 服务端回显 UDP 数据报。
+	go func() {
+		for {
+			pkt, err := srv.ReceiveDatagram(ctx)
+			if err != nil {
+				return
+			}
+			_ = srv.SendDatagram(pkt)
+		}
+	}()
+
+	want := []byte("hello-tsubasa-udp-datagram")
+	if err := cli.SendDatagram(want); err != nil {
+		t.Fatalf("SendDatagram: %v", err)
+	}
+	got, err := cli.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatalf("ReceiveDatagram: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("datagram mismatch: got %q want %q", got, want)
+	}
+
+	// 验证读超时能正常唤醒。
+	st, err := cli.OpenStream("example.com:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	var b [8]byte
+	_, err = st.Read(b[:])
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
+
+// TestGameUDPLossyRecovery 模拟 15% 双向随机丢包（裸 UDP 往返丢包 ~27.8%）+ 40ms RTT
+// 下的高频游戏小包（60Hz，每包 120B），实测通过 tsubasa 隧道 + 尾部 FEC 保护后的
+// 实际往返到达率与重建效果。
+func TestGameUDPLossyRecovery(t *testing.T) {
+	cli, srv := newTestConnPair(t, 0.15, 20*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 服务端回显游戏 UDP 包。
+	go func() {
+		for {
+			pkt, err := srv.ReceiveDatagram(ctx)
+			if err != nil {
+				return
+			}
+			_ = srv.SendDatagram(pkt)
+		}
+	}()
+
+	const totalPkts = 120
+	var gotCount atomic.Int32
+	recvDone := make(chan struct{})
+	go func() {
+		defer close(recvDone)
+		for {
+			_, err := cli.ReceiveDatagram(ctx)
+			if err != nil {
+				return
+			}
+			if gotCount.Add(1) >= totalPkts {
+				return
+			}
+		}
+	}()
+
+	// 按 60Hz（每 16ms 一帧）发送 120 字节游戏状态包。
+	pkt := make([]byte, 120)
+	for i := 0; i < totalPkts; i++ {
+		pkt[0] = byte(i)
+		if err := cli.SendDatagram(pkt); err != nil {
+			t.Fatalf("SendDatagram #%d: %v", i, err)
+		}
+		time.Sleep(16 * time.Millisecond)
+	}
+	// 等待最后几帧在途包及尾部修复包到达。
+	select {
+	case <-recvDone:
+	case <-time.After(400 * time.Millisecond):
+	}
+	cancel()
+	<-recvDone
+
+	got := int(gotCount.Load())
+	residualLoss := float64(totalPkts-got) / float64(totalPkts) * 100
+	cliStats := cli.wt.sc.Stats()
+	srvStats := srv.wt.sc.Stats()
+	t.Logf("15%% 双向丢包游戏 UDP(60Hz×120B): 发送=%d 往返收到=%d 残余丢包=%.2f%% (裸UDP期望~27.8%%) | cli_repairs=%d cli_rebuilt=%d srv_repairs=%d srv_rebuilt=%d",
+		totalPkts, got, residualLoss, cliStats.Repairs, cliStats.Rebuilt, srvStats.Repairs, srvStats.Rebuilt)
+	if got < int(float64(totalPkts)*0.90) {
+		t.Fatalf("游戏 UDP 抗丢包到达率偏低: %d/%d (残余丢包 %.2f%%)", got, totalPkts, residualLoss)
+	}
+}
