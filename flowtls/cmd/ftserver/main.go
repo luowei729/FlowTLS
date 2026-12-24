@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -202,6 +203,7 @@ func serveDatagrams(conn *fttsubasa.Conn) {
 		}
 	}()
 
+	defrag := flowtls.NewUDPDefragger()
 	for {
 		data, err := conn.ReceiveDatagram(context.Background())
 		if err != nil {
@@ -213,8 +215,8 @@ func serveDatagrams(conn *fttsubasa.Conn) {
 			mu.Unlock()
 			return
 		}
-		id, targetFrame, payload, ok := flowtls.ParseClientDatagram(data)
-		if !ok {
+		id, targetFrame, payload, ready := defrag.Feed(data)
+		if !ready {
 			continue
 		}
 		host, port, err := flowtls.DecodeAddressFrame(targetFrame)
@@ -229,32 +231,39 @@ func serveDatagrams(conn *fttsubasa.Conn) {
 		mu.Lock()
 		s, exists := sessions[id]
 		if !exists {
-			// 服务端完全无状态：每个上行包都带目标地址，第一个包即可建会话。
-			pc, derr := net.DialUDP("udp", nil, raddr)
+			// 使用未连接 UDP socket 实现单会话多目标与 FullCone 回包透传。
+			pc, derr := net.ListenUDP("udp", nil)
 			if derr != nil {
-				mu.Unlock()
-				continue
+				pc, derr = net.ListenUDP("udp4", nil)
+				if derr != nil {
+					mu.Unlock()
+					continue
+				}
 			}
 			s = &session{pc: pc}
 			sessions[id] = s
-			// 下行：从出站 socket 读，编码成服务端帧回客户端。
+			// 下行：从出站 socket 读，携带真实源地址并按需分片发回客户端。
 			go func(id uint32, pc *net.UDPConn) {
-				buf := make([]byte, 2048)
+				buf := make([]byte, 65535)
 				for {
-					n, rerr := pc.Read(buf)
+					n, src, rerr := pc.ReadFromUDPAddrPort(buf)
 					if rerr != nil {
 						return
 					}
-					out := flowtls.EncodeServerDatagram(nil, id, buf[:n])
-					// 超 MTU / 连接已断：按 UDP 语义直接丢，不关闭会话。
-					_ = conn.SendDatagram(out)
+					srcFrame, ferr := flowtls.EncodeAddressFrame(netip.AddrPortFrom(src.Addr().Unmap(), src.Port()))
+					if ferr != nil {
+						continue
+					}
+					if serr := conn.SendUDP(id, srcFrame, buf[:n]); serr != nil && !errors.Is(serr, fttsubasa.ErrDatagramTooLarge) {
+						return
+					}
 				}
 			}(id, pc)
 		}
 		s.lastUsed = time.Now()
 		mu.Unlock()
 
-		_, _ = s.pc.Write(payload)
+		_, _ = s.pc.WriteToUDP(payload, raddr)
 	}
 }
 

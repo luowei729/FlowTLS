@@ -493,6 +493,7 @@ func (h *Inbound) serveDatagrams(ctx context.Context, conn *fttsubasa.Conn) {
 		}
 	}()
 
+	defrag := ft.NewUDPDefragger()
 	for {
 		data, err := conn.ReceiveDatagram(ctx)
 		if err != nil {
@@ -502,8 +503,8 @@ func (h *Inbound) serveDatagrams(ctx context.Context, conn *fttsubasa.Conn) {
 			// Rust 行为：关掉时不留在缓冲里（否则接收队列一直满），读出即丢。
 			continue
 		}
-		id, targetFrame, payload, ok := ft.ParseClientDatagram(data)
-		if !ok {
+		id, targetFrame, payload, ready := defrag.Feed(data)
+		if !ready {
 			continue
 		}
 		host, port, derr := ft.DecodeAddressFrame(targetFrame)
@@ -540,7 +541,7 @@ func (h *Inbound) serveDatagrams(ctx context.Context, conn *fttsubasa.Conn) {
 			mu.Unlock()
 
 			// 新会话：交给 router 决定出站。
-			// target 取自客户端首帧，该会话后续包的地址与它相同。
+			// metadata.Destination 供路由匹配，实际每包目标由 ReadPacket 透传以支持多目标 FullCone。
 			var metadata adapter.InboundContext
 			metadata.Inbound = h.Tag()
 			metadata.InboundType = h.Type()
@@ -555,9 +556,14 @@ func (h *Inbound) serveDatagrams(ctx context.Context, conn *fttsubasa.Conn) {
 		} else {
 			mu.Unlock()
 		}
-		// 投递载荷。队列满说明应用侧消费不过来，按 UDP 语义直接丢。
-		pc.push(payload)
+		// 投递载荷及本包真实目标地址。队列满说明应用侧消费不过来，按 UDP 语义直接丢。
+		pc.push(target, payload)
 	}
+}
+
+type inboundUDPPacket struct {
+	dest    M.Socksaddr
+	payload []byte
 }
 
 // inboundPacketConn 把一条 UDP session 包装成 network.PacketConn。
@@ -579,7 +585,7 @@ type inboundPacketConn struct {
 	conn *fttsubasa.Conn
 	id   uint32
 	dest M.Socksaddr
-	data chan []byte
+	data chan inboundUDPPacket
 
 	closeOnce sync.Once
 	onDestroy func()
@@ -599,19 +605,19 @@ func newInboundPacketConn(ctx context.Context, conn *fttsubasa.Conn, id uint32, 
 		dest:   dest,
 		// 队列深度按「一次往返可能堆多少包」估：
 		// 64 × 1200B ≈ 77KB，与 hy2 取值一致。
-		data:         make(chan []byte, 64),
+		data:         make(chan inboundUDPPacket, 64),
 		onDestroy:    onDestroy,
 		readDeadline: pipe.MakeDeadline(),
 	}
 }
 
-// push 投递一个上行载荷。满则丢。
+// push 投递一个上行载荷及其真实目的地址。满则丢。
 //
 // **不能返回错误也不能阻塞**：UDP 不重传，阻塞会让一条慢会话拖死
-// 整条 QUIC 连接的 DATAGRAM 接收循环（所有会话一起受影响）。
-func (p *inboundPacketConn) push(payload []byte) {
+// 整条连接的 DATAGRAM 接收循环（所有会话一起受影响）。
+func (p *inboundPacketConn) push(dest M.Socksaddr, payload []byte) {
 	select {
-	case p.data <- append([]byte(nil), payload...):
+	case p.data <- inboundUDPPacket{dest: dest, payload: append([]byte(nil), payload...)}:
 	case <-p.ctx.Done():
 		// 会话已回收：丢弃（UDP 语义）
 	default:
@@ -621,16 +627,15 @@ func (p *inboundPacketConn) push(payload []byte) {
 
 // ReadPacket 实现 network.PacketReader。
 //
-// 目标地址固定为会话建立时的 dest：同一 session 的所有包都发往同一个目标
-// （由客户端首帧决定）。
+// 按包返回客户端携带的真实目的地址，支持单会话向多个目标发包（FullCone / 透明代理）。
 func (p *inboundPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 	select {
-	case payload := <-p.data:
-		_, err := buffer.Write(payload)
+	case pkt := <-p.data:
+		_, err := buffer.Write(pkt.payload)
 		if err != nil {
 			return M.Socksaddr{}, err
 		}
-		return p.dest, nil
+		return pkt.dest, nil
 	case <-p.ctx.Done():
 		return M.Socksaddr{}, io.ErrClosedPipe
 	case <-p.readDeadline.Wait():
@@ -638,15 +643,31 @@ func (p *inboundPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) 
 	}
 }
 
-// WritePacket 把下行载荷封装成 DATAGRAM 发回客户端。
-func (p *inboundPacketConn) WritePacket(buffer *buf.Buffer, _ M.Socksaddr) error {
-	out := ft.EncodeServerDatagram(nil, p.id, buffer.Bytes())
-	buffer.Release()
-	// 超 MTU / 连接已断：按 UDP 语义直接丢，**不返回错误**。
-	// 返回错误会让 router 的双向拷贝退出并关闭整个会话——
-	// 一个过大的包不该杀掉一条健康的会话。
-	_ = p.conn.SendDatagram(out)
-	return nil
+// WritePacket 把下行载荷及真实源地址封装成 DATAGRAM（超长自动透明分片）发回客户端。
+func (p *inboundPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer buffer.Release()
+	if !destination.IsValid() {
+		destination = p.dest
+	}
+	var (
+		addrFrame []byte
+		err       error
+	)
+	if destination.IsIP() {
+		addrFrame, err = ft.EncodeAddressFrame(netip.AddrPortFrom(destination.Addr.Unmap(), destination.Port))
+	} else {
+		addrFrame, err = ft.EncodeDomainFrame(destination.Fqdn, destination.Port)
+	}
+	if err != nil {
+		return nil
+	}
+	err = p.conn.SendUDP(p.id, addrFrame, buffer.Bytes())
+	// 仅在超出最大分片上限时按 UDP 语义忽略，避免单个超大包杀掉健康会话；
+	// 若底层连接已关闭则正常返回错误，让 router 立即退出拷贝并释放出站 socket。
+	if errors.Is(err, fttsubasa.ErrDatagramTooLarge) {
+		return nil
+	}
+	return err
 }
 
 // Close 关闭会话。

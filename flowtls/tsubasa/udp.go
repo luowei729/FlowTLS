@@ -2,13 +2,13 @@ package tsubasa
 
 // 本文件实现客户端侧的 UDP 代理会话（net.PacketConn + sing N.NetPacketConn）。
 //
-// 复用 flowtls/udp.go 的数据报帧格式：
-//   客户端 → 服务端：[session u32][addrFrame][payload]
-//   服务端 → 客户端：[session u32][payload]
+// 复用 flowtls/udp.go 的双向对称数据报帧格式（带源/目的地址与透明分片）：
+//   客户端 → 服务端：[session u32][pktID u16][fragID u8][fragCount u8][addrFrame][payload]
+//   服务端 → 客户端：[session u32][pktID u16][fragID u8][fragCount u8][srcAddrFrame][payload]
 //
-// 承载层换成 tsubasa 的 Conn.SendDatagram / ReceiveDatagram（经专用控制流），
-// 既 100% 保持 sing-box 的完整 UDP 语义（支持域名目标、多会话复用），
-// 又让 UDP 报文获得 tsubasa 的尾部 FEC 保护与统一拥塞控制。
+// 承载层换成 tsubasa 的 Conn.SendUDP / ReceiveDatagram（经专用控制流），
+// 既 100% 保持 sing-box 的完整 FullCone UDP 语义（支持域名目标、单会话多目标不串包、
+// 1200B+ QUIC/游戏大包自动分片重组），又让 UDP 报文获得 tsubasa 的尾部 FEC 保护与统一拥塞控制。
 
 import (
 	"context"
@@ -77,8 +77,12 @@ func (c *Client) ListenPacket(ctx context.Context, target string, port uint16) (
 	return s, nil
 }
 
-// udpDispatchLoop 单协程读取全部下行 UDP 数据报，按 sessionID 分发。
+// udpDispatchLoop 单协程读取全部下行 UDP 数据报，经分片重组后按 sessionID 分发。
 func (c *Client) udpDispatchLoop() {
+	defrag := c.udpDefrag
+	if defrag == nil {
+		defrag = flowtls.NewUDPDefragger()
+	}
 	for {
 		data, err := c.conn.ReceiveDatagram(c.conn.Context())
 		if err != nil {
@@ -91,16 +95,20 @@ func (c *Client) udpDispatchLoop() {
 			})
 			return
 		}
-		id, payload, ok := flowtls.ParseServerDatagram(data)
-		if !ok {
+		id, srcFrame, payload, ready := defrag.Feed(data)
+		if !ready {
 			continue
 		}
 		v, ok := c.udpRoutes.Load(id)
 		if !ok {
 			continue
 		}
+		var srcDest M.Socksaddr
+		if host, port, derr := flowtls.DecodeAddressFrame(srcFrame); derr == nil {
+			srcDest = M.ParseSocksaddrHostPort(host, port)
+		}
 		s := v.(*udpSession)
-		s.deliver(payload)
+		s.deliver(payload, srcDest)
 	}
 }
 
@@ -120,10 +128,6 @@ type udpSession struct {
 	closed  atomic.Bool
 	once    sync.Once
 
-	// lastDest 记录最近一次发送的目标，用于 ReadFrom/ReadPacket 返回来源地址。
-	destMu   sync.RWMutex
-	lastDest M.Socksaddr
-
 	// deadlineMu 保护可唤醒的读超时控制器。
 	deadlineMu   sync.Mutex
 	readDeadline time.Time
@@ -131,16 +135,15 @@ type udpSession struct {
 	deadlineTmr  *time.Timer
 }
 
-func (s *udpSession) deliver(payload []byte) {
-	s.destMu.RLock()
-	dest := s.lastDest
-	s.destMu.RUnlock()
-	if !dest.IsValid() {
-		dest = s.defaultDest
+// deliver 投递一条下行回包，直接使用服务端回传的真实源地址 src，
+// 避免单会话多目标场景下用 lastDest 伪造来源地址造成串包。
+func (s *udpSession) deliver(payload []byte, src M.Socksaddr) {
+	if !src.IsValid() {
+		src = s.defaultDest
 	}
 	pkt := udpPacket{
 		data: append([]byte(nil), payload...),
-		dest: dest,
+		dest: src,
 	}
 	select {
 	case s.recvCh <- pkt:
@@ -157,6 +160,10 @@ func (s *udpSession) ReadFrom(p []byte) (int, net.Addr, error) {
 		return 0, nil, err
 	}
 	n := copy(p, pkt.data)
+	// 若来源为域名，直接返回实现了 net.Addr 的 Socksaddr，避免返回 IP==nil 的非法 *net.UDPAddr。
+	if pkt.dest.IsFqdn() {
+		return n, pkt.dest, nil
+	}
 	return n, pkt.dest.UDPAddr(), nil
 }
 
@@ -207,21 +214,19 @@ func (s *udpSession) sendTo(payload []byte, dest M.Socksaddr) error {
 			return err
 		}
 		frame = f
-		s.destMu.Lock()
-		s.lastDest = dest
-		s.destMu.Unlock()
 	} else if len(s.defaultFrame) > 0 {
 		frame = s.defaultFrame
 	} else {
 		return errors.New("tsubasa: UDP 目标地址无效")
 	}
 
-	out := flowtls.EncodeClientDatagram(nil, s.id, frame, payload)
-	// 超出当前最大数据报长度时按 UDP 语义静默丢弃，避免报错打断整个会话。
-	if maxD := s.client.conn.MaxDatagram(); maxD > 0 && len(out) > maxD {
+	err := s.client.conn.SendUDP(s.id, frame, payload)
+	// 仅在超出最大分片上限时按 UDP 语义静默丢弃，避免报错打断健康会话；
+	// 若底层连接已关闭则正常返回错误，让上层尽快退出。
+	if errors.Is(err, ErrDatagramTooLarge) {
 		return nil
 	}
-	return s.client.conn.SendDatagram(out)
+	return err
 }
 
 func (s *udpSession) recv() (udpPacket, error) {
@@ -267,6 +272,10 @@ func (s *udpSession) SetWriteDeadline(t time.Time) error { return nil }
 func (s *udpSession) SetReadDeadline(t time.Time) error {
 	s.deadlineMu.Lock()
 	defer s.deadlineMu.Unlock()
+	// 会话已关闭时直接返回，防止外部 canceler 竞态重置 deadline 泄漏 time.AfterFunc 定时器。
+	if s.closed.Load() {
+		return nil
+	}
 	if s.deadlineTmr != nil {
 		s.deadlineTmr.Stop()
 		s.deadlineTmr = nil

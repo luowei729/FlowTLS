@@ -1,5 +1,22 @@
 # CHANGELOG
 
+## 2026-12-24 (北京时间) — 1.14.4-rev.33
+
+### 修复：UDP 代理全面升级（FullCone 多目标源地址透传 + 超长 UDP 透明分片重组 + 边界修复）
+
+- **`flowtls/udp.go`（破坏性变更，需客户端与服务端同步升级至 rev.33）**：
+  - 上下行 UDP 数据报帧统一为双向对称格式：`[sessionID u32][packetID u16][fragID u8][fragCount u8]`，第 0 片携带 `[addrLen u16][addrFrame]`（上行=目的地址，下行=真实源地址），彻底消除单会话多目标串包并支持 FullCone NAT；
+  - 新增 `EncodeUDPFragments` / `ParseUDPFragment` / `UDPDefragger`（单包无锁直通、超长包按保守 MTU 自动拆分为最多 16 片，支持乱序到达、重复分片去重、2 秒超时与 256 槽位上限防泄漏），使 1200B HTTP/3 QUIC Initial 与 1472B 游戏满载 UDP 包仅需 2 片即可完整送达，不再被静默黑洞丢弃。
+- **`flowtls/tsubasa/conn.go`、`client.go`、`udp.go`**：
+  - 导出 `ErrDatagramTooLarge`、`SafeMaxDatagram()`（固定预留 36B 尾随路径报告空间，消除 `reportPending` 抖动导致的入队后打包丢弃竞态）与统一分片发送入口 `SendUDP()`；
+  - 客户端下行经 `UDPDefragger` 重组后直接还原服务端回传的真实源地址（删除会串包的 `lastDest` 伪造逻辑）；
+  - 修复 `udpSession.SetReadDeadline` 在 `Close()` 后仍创建残留定时器的泄漏；
+  - 修复 `udpSession.ReadFrom` 遇到域名目标时返回 `IP == nil` 非法 `*net.UDPAddr` 的问题。
+- **`sing-box/protocol/flowtls/inbound.go`、`flowtls/cmd/ftserver/main.go`、`V2bX/core/flowtls/server.go`**：
+  - `sing-box` 服务端 `inboundPacketConn` 按包保存真实目标地址，`WritePacket` 编码真实回包源地址并经 `SendUDP` 透明分片发送，且仅忽略 `ErrDatagramTooLarge`，底层连接关闭时正常返回错误释放会话与出站 socket；
+  - `V2bX` 与 `ftserver` 改用未连接 `ListenUDP` + `WriteToUDP` / `ReadFromUDPAddrPort`，实现单会话多目标与 FullCone 回包透传。
+- **回归测试**：新增 `flowtls/udp_test.go`（`TestUDPFragmentsSingleAndMulti`、`TestUDPDefraggerTimeoutAndLimit`）与 `flowtls/tsubasa/tsubasa_test.go`（`TestUDPFullConeMultiTargetAndFragmentation`）。
+
 ## 2026-12-23 (北京时间) — 1.14.4-rev.32
 
 ### 修复：服务端容器重建后客户端 10 秒内自动感知断链并重连恢复

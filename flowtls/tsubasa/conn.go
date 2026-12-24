@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/luowei729/flowtls"
 	rstream "github.com/luowei729/flowtls/tsubasa/internal/stream"
 )
 
@@ -26,6 +27,14 @@ import (
 // 普通代理流的地址格式为 "host:port"（必定含冒号），因此本保留名不会与任何
 // 合法目标地址冲突。
 const udpMuxStreamAddr = "__flowtls_udp__"
+
+// ErrDatagramTooLarge 透出底层 stream 层的单包超长错误，供上层区分「超 MTU 静默丢弃」与「连接已关闭」。
+var ErrDatagramTooLarge = rstream.ErrDatagramTooLarge
+
+// safeDatagramBudget 是扣除 wireHeaderLen、wireReportLen 与 stream 层 datagramOverhead(64B)
+// 后的最保守单包数据报上限（1200 - 11 - 36 - 64 = 1089B）。
+// 按此阈值做 UDP 分片，可保证即使发送瞬间恰好捎带 36B 路径报告，也不会在 fillDatagrams 中被丢弃。
+const safeDatagramBudget = innerMTUBudget - wireHeaderLen - wireReportLen - 64
 
 // Conn 是一条基于 tsubasa 核心的多路复用隧道连接。
 type Conn struct {
@@ -45,6 +54,8 @@ type Conn struct {
 	// udpMu 保护客户端/服务端侧的 UDP 专用流引用。
 	udpMu     sync.Mutex
 	udpStream *rstream.Stream
+	// udpPktSeq 为需要透明分片的 UDP 报文生成单调递增的非零 packetID。
+	udpPktSeq atomic.Uint32
 }
 
 func newConn(wt *wireTransport, client bool) *Conn {
@@ -210,6 +221,38 @@ func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 // MaxDatagram 返回当前单条 UDP 数据报载荷的最大字节数。
 func (c *Conn) MaxDatagram() int {
 	return c.wt.sc.MaxDatagram()
+}
+
+// SafeMaxDatagram 返回最保守的单条 UDP 数据报上限（始终预留 36B 路径报告空间）。
+// 分片编码必须使用此值，避免入队时无报告、打包瞬间有报告导致分片被静默丢弃。
+func (c *Conn) SafeMaxDatagram() int {
+	maxD := c.wt.sc.MaxDatagram()
+	if maxD <= 0 || maxD > safeDatagramBudget {
+		return safeDatagramBudget
+	}
+	return maxD
+}
+
+// SendUDP 将一条完整 UDP 报文（地址帧 + 载荷）按 SafeMaxDatagram 透明分片并逐片发出。
+//   - 小包单片直发，零分片开销；
+//   - 1200B QUIC / 1472B 游戏大包自动拆为 2 片发出，接收端经 UDPDefragger 重组；
+//   - 若总片数超出 UDPMaxFrags 返回 ErrDatagramTooLarge（上层可按 UDP 语义忽略而不杀会话）；
+//   - 若底层连接已关闭则返回底层关闭错误。
+func (c *Conn) SendUDP(session uint32, addrFrame, payload []byte) error {
+	pktID := uint16(c.udpPktSeq.Add(1))
+	if pktID == 0 {
+		pktID = uint16(c.udpPktSeq.Add(1))
+	}
+	frags, ok := flowtls.EncodeUDPFragments(session, pktID, addrFrame, payload, c.SafeMaxDatagram())
+	if !ok {
+		return ErrDatagramTooLarge
+	}
+	for _, frag := range frags {
+		if err := c.SendDatagram(frag); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Context 返回随连接关闭而取消的上下文。

@@ -6,6 +6,16 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 191. UDP 代理单会话多目标串包与 1076B MTU 截断黑洞的根治（2026-12-24 08:05 北京时间，rev.33）
+
+审查 `sing-box` + `tsubasa` + `V2bX` 的 UDP 代理全链路时发现两处直接影响游戏与 HTTP/3 的结构性缺陷：
+
+1. **单会话多目标串包 & 非 FullCone**：旧版下行帧 `[sid u32][payload]` 不带源地址，客户端靠 `lastDest` 伪造来源，服务端 `inboundPacketConn` 与 `V2bX` 也绑死首包目标。一旦同一 `PacketConn`（游戏 STUN/P2P/语音、SOCKS5 `UDP ASSOCIATE`、透明代理）向目标 A、B 发包，发往 B 的包会被错发给 A，A 的回包又会被标成来自 B。
+   - **修法**：上下行统一改用带地址帧的对称格式；`sing-box` 服务端按包透传 `dest` 与回包源地址；`V2bX` 服务端改用未连接双栈 `ListenUDP` + `WriteToUDP`/`ReadFromUDPAddrPort` 原生支持 FullCone。
+2. **1076B 单包上限与 `reportPending` 动态抖动黑洞**：外层内层预算 `1200B` 扣除 `11B wireHeader + 36B wireReport + 64B datagramOverhead` 后仅剩 `1089B`，再扣地址帧后 IPv4 载荷仅 `1076B`，导致所有 1200B QUIC Initial 与 1200~1472B 游戏大包静默丢弃；且 `MaxDatagram()` 随 `reportPending` 瞬时抖动，会出现「入队时通过检查、打包瞬间因捎带报告超长被 `fillDatagrams` 丢弃」的竞态。
+   - **修法**：引入固定保守上限 `SafeMaxDatagram()`（始终预留 36B 报告位 = `1089B`）并在 `flowtls/udp.go` 实现透明分片与重组（`EncodeUDPFragments` + `UDPDefragger`），单包零锁直通、1200B~1472B 大包仅需 2 片即可无损往返且享受尾部 FEC 保护。
+3. **顺手修复的边界隐患**：服务端 `inboundPacketConn.WritePacket` 不再吞掉底层连接关闭错误（仅忽略 `ErrDatagramTooLarge`）；`udpSession.SetReadDeadline` 在 `Close()` 后直接返回防止泄漏 `time.AfterFunc` 定时器；`ReadFrom` 遇到域名目标时直接返回 `M.Socksaddr`（合法 `net.Addr`）。
+
 ## 190. 旧版 QUIC 客户端首包误触发 `lossShare.fates` 64 位死循环打满服务端 CPU（2026-12-23 11:53 北京时间，rev.30）
 
 `rev.29` 上线后，单核服务端在几乎空载（90 KB/s）下 `vb` 用户态 CPU 飙到 70%~100%，

@@ -1119,6 +1119,8 @@ curl -k https://<server>:8443/
 | rev.26 | 服务端监听语义对齐 anytls：`0.0.0.0` 仅 IPv4、`::` 同时建 raw4+raw6 双栈；每 raw 独立读协程与按族回包；iptables 回落按实际启用族写入 | 功能/正确性修复；无 wire format 变更（2026-12-15） |
 | rev.27 | QUIC 载荷 MTU 统一 1332→1200（修复 IPv6 路径 MTU 黑洞导致的 QUIC 握手超时）；IPv4/IPv6 统一；SYN/SYN-ACK 按地址族 MSS（IPv4 1460 / IPv6 1440） | 正确性修复；无 wire format 变更；rev.26↔rev.27 可互通（2026-12-15） |
 | rev.28 | 放宽客户端 SYN-ACK 的 ISN 标记校验（兼容透明 TCP 代理改写的链路）；只判 SYN+ACK，安全由首包 AEAD 保证 | 正确性修复；无 wire format 变更；rev.27↔rev.28 可互通（2026-12-16） |
+| rev.29~32 | 内层核心由 `quic-go` 替换为 `AFK-in-RL/tsubasa`（`internal/stream + cc + fec`）；加 `"TS"` 魔数与 `highCtr` 防线、对齐单通道路径报告与 10s 断连感知 | 破坏性升级（不与 QUIC 旧版互通）（2026-12-23） |
+| rev.33 | UDP 代理全面升级：双向对称带地址帧实现 FullCone 多目标不串包 + 透明分片重组突破 1076B 上限支持 1200B QUIC/1472B 游戏大包 + 修复 `WritePacket` 吞错与 `SetReadDeadline` 定时器泄漏 | UDP 帧格式升级，需两端同步至 rev.33（2026-12-24） |
 
 ### 已确立的诊断判据（下次直接照用）
 

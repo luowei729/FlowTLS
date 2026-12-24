@@ -44,6 +44,8 @@ type Client struct {
 	udpNext atomic.Uint32
 	// udpRoutes 保存下行路由表：sessionID → *udpSession。
 	udpRoutes sync.Map
+	// udpDefrag 重组服务端下发的分片 UDP 数据报（单包零锁直通）。
+	udpDefrag *flowtls.UDPDefragger
 	// dispatcherOnce 保证下行 UDP 分发协程只启动一次。
 	dispatcherOnce sync.Once
 }
@@ -77,8 +79,9 @@ func NewClient(ctx context.Context, opts ClientOptions) (*Client, error) {
 	conn := newConn(wt, true)
 
 	c := &Client{
-		session: session,
-		conn:    conn,
+		session:   session,
+		conn:      conn,
+		udpDefrag: flowtls.NewUDPDefragger(),
 	}
 	c.udpNext.Store(mrand.Uint32())
 	return c, nil

@@ -15,12 +15,17 @@ import (
 	"io"
 	mrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
+
+	"github.com/luowei729/flowtls"
 	"github.com/luowei729/flowtls/tsubasa/internal/cc"
 	rstream "github.com/luowei729/flowtls/tsubasa/internal/stream"
 )
@@ -455,5 +460,127 @@ func TestClientAutoClosesWhenPeerGone(t *testing.T) {
 	case <-conn.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("服务端无响应后客户端未在超时内自动关闭旧连接")
+	}
+}
+
+// TestUDPFullConeMultiTargetAndFragmentation 验证：
+//  1. 客户端同一条 udpSession 向不同目标 A/B 发送数据包时，服务端收到的目标地址准确不串包；
+//  2. 1472B 大包（模拟 QUIC Initial / 游戏满载 UDP）自动透明分片并无损重组往返；
+//  3. FullCone：服务端由第三方源地址 C 回包时，客户端 ReadPacket 准确还原源地址 C；
+//  4. udpSession.Close() 后调用 SetReadDeadline 不再创建残留定时器。
+func TestUDPFullConeMultiTargetAndFragmentation(t *testing.T) {
+	cliConn, srvConn := newTestConnPair(t, 0, 2*time.Millisecond)
+	client := &Client{
+		conn:      cliConn,
+		udpDefrag: flowtls.NewUDPDefragger(),
+	}
+	client.udpNext.Store(100)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	destA := M.ParseSocksaddrHostPort("203.0.113.10", 40001)
+	destB := M.ParseSocksaddrHostPort("198.51.100.20", 40002)
+	srcC := netip.MustParseAddrPort("192.0.2.30:40003")
+
+	type rxRecord struct {
+		target  string
+		payload []byte
+	}
+	srvGot := make(chan rxRecord, 8)
+	// 服务端模拟 FullCone：重组上行包并记录真实目标地址，随后用真实目标或第三方源地址 C 回包。
+	go func() {
+		defrag := flowtls.NewUDPDefragger()
+		for {
+			data, err := srvConn.ReceiveDatagram(ctx)
+			if err != nil {
+				return
+			}
+			sid, addrFrame, payload, ready := defrag.Feed(data)
+			if !ready {
+				continue
+			}
+			host, port, err := flowtls.DecodeAddressFrame(addrFrame)
+			if err != nil {
+				continue
+			}
+			target := M.ParseSocksaddrHostPort(host, port).String()
+			srvGot <- rxRecord{target: target, payload: append([]byte(nil), payload...)}
+
+			// 模拟 FullCone：若收到发往 destB 的大包，改由第三方地址 srcC 回传同样 1472B 大包。
+			replyFrame := addrFrame
+			if host == "198.51.100.20" {
+				replyFrame, _ = flowtls.EncodeAddressFrame(srcC)
+			}
+			_ = srvConn.SendUDP(sid, replyFrame, payload)
+		}
+	}()
+
+	pktConn, err := client.ListenPacket(ctx, destA.AddrString(), destA.Port)
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	sess := pktConn.(*udpSession)
+
+	// 1. 发送小包到 destA。
+	msgA := []byte("hello-target-A")
+	bA := buf.NewSize(len(msgA))
+	_, _ = bA.Write(msgA)
+	if err := sess.WritePacket(bA, destA); err != nil {
+		t.Fatalf("WritePacket A: %v", err)
+	}
+
+	// 2. 同一条会话发送 1472B 大包到不同目标 destB（触发 2 片透明分片）。
+	msgB := make([]byte, 1472)
+	for i := range msgB {
+		msgB[i] = byte(i*17 + 3)
+	}
+	bB := buf.NewSize(len(msgB))
+	_, _ = bB.Write(msgB)
+	if err := sess.WritePacket(bB, destB); err != nil {
+		t.Fatalf("WritePacket B: %v", err)
+	}
+
+	// 校验服务端收到的两条包目标地址完全准确，没有串包。
+	r1 := <-srvGot
+	r2 := <-srvGot
+	if r1.target != "203.0.113.10:40001" || !bytes.Equal(r1.payload, msgA) {
+		t.Fatalf("server pkt1 mismatch: target=%s len=%d", r1.target, len(r1.payload))
+	}
+	if r2.target != "198.51.100.20:40002" || !bytes.Equal(r2.payload, msgB) {
+		t.Fatalf("server pkt2 mismatch: target=%s len=%d", r2.target, len(r2.payload))
+	}
+
+	// 校验客户端收到的第一条回包（来自 destA）和第二条 FullCone 大包回包（来自第三方 srcC）。
+	readBuf1 := buf.NewSize(2048)
+	defer readBuf1.Release()
+	gotSrc1, err := sess.ReadPacket(readBuf1)
+	if err != nil {
+		t.Fatalf("ReadPacket 1: %v", err)
+	}
+	if gotSrc1.String() != destA.String() || !bytes.Equal(readBuf1.Bytes(), msgA) {
+		t.Fatalf("client pkt1 mismatch: src=%s len=%d", gotSrc1, readBuf1.Len())
+	}
+
+	readBuf2 := buf.NewSize(2048)
+	defer readBuf2.Release()
+	gotSrc2, err := sess.ReadPacket(readBuf2)
+	if err != nil {
+		t.Fatalf("ReadPacket 2: %v", err)
+	}
+	if gotSrc2.String() != srcC.String() || !bytes.Equal(readBuf2.Bytes(), msgB) {
+		t.Fatalf("client FullCone pkt2 mismatch: src=%s want=%s len=%d", gotSrc2, srcC, readBuf2.Len())
+	}
+
+	// 3. 验证 Close() 后 SetReadDeadline 不再创建定时器。
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	_ = sess.SetReadDeadline(time.Now().Add(time.Hour))
+	sess.deadlineMu.Lock()
+	tmr := sess.deadlineTmr
+	sess.deadlineMu.Unlock()
+	if tmr != nil {
+		t.Fatal("Close() 后 SetReadDeadline 不应创建残留定时器")
 	}
 }
