@@ -1138,11 +1138,12 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 	}
 	consider(c.quietDue)
 	consider(c.markDue)
+	consider(c.nextRepairDue())
 	if c.listed > 0 && !c.lastEliciting.IsZero() {
 		consider(c.lastEliciting.Add(c.pto()))
 	}
 	mp := c.cfg.MaxPacket()
-	if c.wantSend() && c.windowOpen(mp) {
+	if c.wantSend(now) && c.windowOpen(mp) {
 		consider(c.paceWake())
 	}
 	d := next.Sub(now)
@@ -1225,8 +1226,8 @@ func (c *Conn) reporting() {
 	}
 }
 
-func (c *Conn) wantSend() bool {
-	if len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue || len(c.supply) > 0 {
+func (c *Conn) wantSend(now time.Time) bool {
+	if len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue || c.hasReadyRepair(now) {
 		return true
 	}
 	c.mu.Lock()
@@ -1285,7 +1286,7 @@ func (c *Conn) sendAll(now time.Time) {
 			if c.ackNow {
 				c.sendPacket(now, mp, false) // a report alone, which neither window nor pacing holds back
 			}
-			if !c.wantSend() {
+			if !c.wantSend(now) {
 				// The last of the data went out just now: nothing will wake the
 				// loop for it until acknowledgements return, a round trip on.
 				c.quiet(now, false)
@@ -1343,7 +1344,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	var seed uint32
 	var sym []byte
 	if withData {
-		if rep = c.stripeOwing(); rep == nil && c.probesDue > 0 {
+		if rep = c.stripeOwing(now); rep == nil && c.probesDue > 0 {
 			rep = c.stripeProbe(now)
 		}
 		if rep != nil {
@@ -1442,6 +1443,15 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		rep.poke = max(rep.poke-1, 0)
 		rep.repFly++
 		c.repairsSent++
+		// 抗突发连丢（Burst Loss）时间交织：
+		// 仅针对含游戏 UDP DATAGRAM 的尾部主动修复，前 2 个修复符号立即发出
+		// （保证普通单包丢包 0ms 额外延迟），从第 3 个符号起每发 1 个错开 2ms，
+		// 将冗余符号分散到 ~10ms 时间窗内以错开 5~8ms 突发丢包黑洞。
+		if rep.hasDatagram && rep.tail && len(rep.reps) >= 2 && c.stripeWants(rep) {
+			rep.nextRepairAt = now.Add(datagramRepairGap)
+		} else {
+			rep.nextRepairAt = time.Time{}
+		}
 	} else if isMember {
 		c.stripeAdd(of, p, b[own:], must, hasDG)
 	}

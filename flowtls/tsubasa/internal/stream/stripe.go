@@ -90,10 +90,11 @@ const (
 	// maxStripeSpan: packet numbers a stripe may spread over (repairs of
 	// others go between its packets); the receiver looks through as
 	// many to gather it.
-	maxStripeSpan = 4 * stripeMax
-	stripeQuiet   = 2 * time.Millisecond // the silence that closes the open stripe
-	sure          = 0.97                 // the chance that the repairs on their way suffice, when it is made sure
-	doubt         = 1 - sure             // the chance below which they are taken not to
+	maxStripeSpan     = 4 * stripeMax
+	stripeQuiet       = 2 * time.Millisecond // the silence that closes the open stripe
+	datagramRepairGap = 2 * time.Millisecond // 含 UDP DATAGRAM 的尾部 FEC 修复包微间隔（错开 5~10ms 突发连丢窗口）
+	sure              = 0.97                 // the chance that the repairs on their way suffice, when it is made sure
+	doubt             = 1 - sure             // the chance below which they are taken not to
 	// A stripe of no more than small bytes -- a request, a keystroke -- is
 	// made certain instead: the repairs that take it from sure to certain
 	// are a few dozen bytes, and what a request lost costs is a timeout
@@ -302,12 +303,13 @@ type stripe struct {
 	// through a limiter had lost -- thousands of packets, at a measured loss
 	// of three in four -- were still going seconds later at four to each
 	// symbol missing, on a path that by then lost one packet in twenty.)
-	aim         float64
-	ahead       bool
-	poke        int  // repairs to go whatever the chances: to prompt the peer, or as probes
-	queued      bool // in the connection's queue of stripes to supply
-	tail        bool // supplied when the sender stopped: its repairs are not held to the window
-	hasDatagram bool // 条带内包含 UDP DATAGRAM：只靠单轮尾部 FEC 保护且不重传，需提升至 certain(0.999) 置信度
+	aim          float64
+	ahead        bool
+	poke         int       // repairs to go whatever the chances: to prompt the peer, or as probes
+	queued       bool      // in the connection's queue of stripes to supply
+	tail         bool      // supplied when the sender stopped: its repairs are not held to the window
+	hasDatagram  bool      // 条带内包含 UDP DATAGRAM：只靠单轮尾部 FEC 保护且不重传，需提升至 certain(0.999) 置信度
+	nextRepairAt time.Time // 时间交织调度：含 DATAGRAM 尾部修复包从第 3 个符号起按 datagramRepairGap 错开发出
 
 	burstRate float64 // the rate of the short burst it went in, if it did: its repairs go as fast
 }
@@ -645,25 +647,59 @@ func (c *Conn) stripeDone(s *stripe) {
 	s.done = true
 	c.live--
 	s.aim, s.poke = 0, 0
+	s.nextRepairAt = time.Time{}
 	for _, p := range s.members {
 		p.b = nil
 	}
 	s.members, s.reps, s.block, s.ready = nil, nil, nil, nil
 }
 
-// stripeOwing is the oldest stripe to be sent a repair now, if any.
-func (c *Conn) stripeOwing() *stripe {
-	for len(c.supply) > 0 {
-		s := c.supply[0]
-		if c.stripeWants(s) {
-			return s
+// stripeOwing 返回当前时刻（now）可立即发送修复包的条带，若没有则返回 nil。
+//
+// 含 UDP DATAGRAM 且处于时间交织等待期（now < s.nextRepairAt）的条带会被跳过，
+// 绝不阻塞后续已就绪的条带、新游戏包或 TCP 流；同时清理已不再需要修复的条目。
+func (c *Conn) stripeOwing(now time.Time) *stripe {
+	var picked *stripe
+	w := 0
+	for i := 0; i < len(c.supply); i++ {
+		s := c.supply[i]
+		if !c.stripeWants(s) {
+			s.queued = false
+			c.touch(s) // supplied: it may have nothing more to wait for
+			continue
 		}
-		s.queued = false
-		c.supply[0] = nil
-		c.supply = c.supply[1:]
-		c.touch(s) // supplied: it may have nothing more to wait for
+		c.supply[w] = s
+		w++
+		if picked == nil && (s.nextRepairAt.IsZero() || !now.Before(s.nextRepairAt)) {
+			picked = s
+		}
 	}
-	return nil
+	for i := w; i < len(c.supply); i++ {
+		c.supply[i] = nil
+	}
+	c.supply = c.supply[:w]
+	return picked
+}
+
+// nextRepairDue 返回 c.supply 中最早到达时间交织发送时刻的 deadline（若无等待中的条带则返回零值）。
+func (c *Conn) nextRepairDue() time.Time {
+	var earliest time.Time
+	for _, s := range c.supply {
+		if !s.nextRepairAt.IsZero() && (earliest.IsZero() || s.nextRepairAt.Before(earliest)) {
+			earliest = s.nextRepairAt
+		}
+	}
+	return earliest
+}
+
+// hasReadyRepair 判断当前时刻（now）是否存在无需等待交织间隔、可立即发修复包的条带。
+func (c *Conn) hasReadyRepair(now time.Time) bool {
+	for _, s := range c.supply {
+		if s.nextRepairAt.IsZero() || !now.Before(s.nextRepairAt) {
+			return true
+		}
+	}
+	return false
 }
 
 // stripeProbe is the oldest stripe with something that has to arrive still

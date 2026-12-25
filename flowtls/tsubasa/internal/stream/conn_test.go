@@ -946,7 +946,7 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		}
 		conn.onTimers(due.Add(-stripeQuiet / 2))
 		conn.stripesReview(now)
-		if conn.stripeOwing() != nil {
+		if conn.stripeOwing(now) != nil {
 			t.Fatalf("loss %v: repairs owed before the sender had been silent for %v", c.loss, stripeQuiet)
 		}
 		conn.onTimers(due)

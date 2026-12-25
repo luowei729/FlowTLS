@@ -6,6 +6,14 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 196. 晚高峰上行突发连丢（Burst Loss）导致游戏输出丢包 3% 的时间交织 FEC 优化（2026-12-25 19:42 北京时间）
+
+rev.35 将游戏 UDP 尾部 FEC 提升到 99.9% 后，在 15%~17% 下行丢包下游戏输入丢包已降为 0%（Ping 82ms），但晚高峰家宽上行方向仍偶见 3% 输出丢包。
+
+- **根因**：晚高峰上行丢包呈 5~10ms 级连续突发全丢（Burst Loss），原包与 `stripeQuiet (2ms)` 后紧挨着在 `<1ms` 内发完的修复包会被同一波突发一起吞掉。
+- **修法**：在 `flowtls/tsubasa/internal/stream/{stripe.go,conn.go}` 中为 `hasDatagram && tail` 条带加入非阻塞时间交织——前 2 个修复符号立即发出（普通单包丢包 0ms 额外延迟），第 3 个起每发 1 个间隔 `2ms`（`datagramRepairGap`），通过 `stripeOwing(now)` + `nextRepairDue()` 融入原生事件循环，绝不阻塞新游戏包与 TCP 流。
+- **验证**：`TestUDPGameBurstLossInterleaving`（15% 随机丢包 + 每 60ms 持续 5ms 的 100% 突发黑洞）实测 **80/80（残余丢包 0.0%）**。
+
 ## 195. 装有 Docker 的中转机 `flowtls-relay` DNAT 计数正常但转发不通（2026-12-25 17:23 北京时间）
 
 中转机上 `flowtls-relay add` 后，`prerouting` 规则命中计数增长但客户端永远超时，目标机完全收不到包。

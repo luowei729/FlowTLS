@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-25 19:45 (北京时间) — 1.14.4-rev.36
+
+### 优化：游戏 UDP（DATAGRAM）尾部 FEC 时间交织抗突发连丢
+
+**wire format 未改动，不引入 UDP 重传，普通单包丢包 0ms 额外延迟，不影响纯 TCP 大流量下载**。
+
+- **`flowtls/tsubasa/internal/stream/{stripe.go,conn.go}`**：
+  - 新增 `datagramRepairGap = 2ms` 与 `stripe.nextRepairAt`：仅对含游戏 UDP DATAGRAM 的尾部主动修复（`hasDatagram && tail`），前 2 个修复符号立即发出（保证普通单包丢包零额外延迟），从第 3 个修复符号起每发 1 个错开 `2ms`，将冗余符号分散到 ~10ms 时间窗以错开晚高峰 5~10ms 连续突发全丢黑洞；
+  - `stripeOwing(now)` 跳过交织等待中的条带（绝不阻塞新游戏包或 TCP 流），`wantSend(now)` / `nextDeadline(now)` 接入 `nextRepairDue()` 实现精准唤醒、零空转。
+- **`flowtls/tsubasa/tsubasa_test.go`**：新增 `TestUDPGameBurstLossInterleaving` 回归测试，在「15% 随机丢包 + 每 60ms 5ms 100% 突发黑洞」下 80 个游戏 UDP 包实测 **80/80 完整到达（残余丢包 0.0%）**。
+
 ## 2026-12-25 17:23 (北京时间) — 优化：`deploy.example/relay.sh` 自动适配 Docker / `FORWARD policy drop` 宿主机
 
 - **`deploy.example/relay.sh`**：

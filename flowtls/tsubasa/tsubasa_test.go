@@ -663,3 +663,143 @@ func TestUDPGameDatagramHighLossFECRecovery(t *testing.T) {
 		t.Fatalf("10%% 物理丢包下游戏 UDP 到达率过低：%d/%d（期望 >= 98）", received, total)
 	}
 }
+
+// TestUDPGameBurstLossInterleaving 模拟晚高峰突发连丢（Burst Loss）：
+// 在 15% 基础随机丢包之上，每 60ms 注入一次持续 5ms 的 100% 全丢黑洞，
+// 验证含 DATAGRAM 条带时间交织尾部 FEC 能错开突发窗口、救回游戏 UDP 包。
+func TestUDPGameBurstLossInterleaving(t *testing.T) {
+	epC, epS := newMemPipePair(0.15, 20*time.Millisecond)
+	start := time.Now()
+	// 注入周期性 5ms 100% 上行黑洞（每 60ms 出现一次，覆盖原包 + 2ms 后紧挨着的修复包）。
+	inBlackout := func() bool {
+		return time.Since(start)%(60*time.Millisecond) < 5*time.Millisecond
+	}
+
+	build := func(isClient bool, ep *memPipeEndpoint, blackout bool) *Conn {
+		now := time.Now()
+		est := cc.NewAt(now)
+		est.Sizes(innerMTUBudget + outerWireOverhead)
+		wt := &wireTransport{
+			est:       est,
+			epoch:     now,
+			stopCh:    make(chan struct{}),
+			rxDone:    make(chan struct{}),
+			statsDone: make(chan struct{}),
+		}
+		sendPkt := func(p []byte, filler bool) error {
+			pkt := wt.buildWirePacket(p, filler)
+			if blackout && inBlackout() {
+				return nil // 模拟 5ms 连续突发全丢
+			}
+			return ep.send(pkt)
+		}
+		wt.sc = rstream.New(rstream.Config{
+			Client: isClient,
+			Send:   sendPkt,
+			SendBatch: func(pkts [][]byte, filler []bool) error {
+				for i, p := range pkts {
+					f := i < len(filler) && filler[i]
+					if err := sendPkt(p, f); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+			Overhead:     wireHeaderLen + outerWireOverhead,
+			Path:         func() *cc.Estimator { return wt.est },
+			Reporting:    wt.requestReport,
+			MaxPacket:    wt.maxStreamPacket,
+			StreamWindow: defaultStreamWindow,
+			ConnWindow:   defaultConnWindow,
+			SendBuffer:   defaultSendBuffer,
+			MaxStreams:   1024,
+			TailRepair:   true,
+			IdleTimeout:  defaultIdleTimeout,
+			Keepalive:    defaultClientKeepalive,
+		})
+		go func() {
+			defer close(wt.rxDone)
+			defer wt.sc.Close()
+			for {
+				pkt, err := ep.recv()
+				if err != nil {
+					return
+				}
+				wt.handleIncomingPacket(pkt, time.Now())
+			}
+		}()
+		close(wt.statsDone)
+		c := newConn(wt, isClient)
+		t.Cleanup(func() {
+			_ = c.Close()
+			_ = ep.close()
+		})
+		return c
+	}
+
+	cli := build(true, epC, true)
+	srv := build(false, epS, false)
+
+	// 预热路径丢包率估计。
+	warmDone := make(chan error, 1)
+	go func() {
+		sc, err := srv.AcceptStream(context.Background())
+		if err != nil {
+			warmDone <- err
+			return
+		}
+		defer sc.Close()
+		_, err = io.Copy(io.Discard, sc)
+		warmDone <- err
+	}()
+	wsc, err := cli.OpenStream("203.0.113.10:443")
+	if err != nil {
+		t.Fatalf("OpenStream warmup: %v", err)
+	}
+	_, _ = wsc.Write(make([]byte, 64*1024))
+	_ = wsc.CloseWrite()
+	if err := <-warmDone; err != nil {
+		t.Fatalf("warmup: %v", err)
+	}
+	_ = wsc.Close()
+
+	const total = 80
+	gotCh := make(chan int, 1)
+	go func() {
+		seen := 0
+		for {
+			_, err := srv.ReceiveDatagram(context.Background())
+			if err != nil {
+				gotCh <- seen
+				return
+			}
+			seen++
+			if seen == total {
+				gotCh <- seen
+				return
+			}
+		}
+	}()
+
+	payload := make([]byte, 300)
+	for i := 0; i < total; i++ {
+		payload[0] = byte(i)
+		if err := cli.SendDatagram(payload); err != nil {
+			t.Fatalf("SendDatagram %d: %v", i, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	var received int
+	select {
+	case received = <-gotCh:
+	case <-time.After(350 * time.Millisecond):
+		_ = srv.Close()
+		received = <-gotCh
+	}
+	lossPct := float64(total-received) / float64(total) * 100
+	t.Logf("15%% 随机丢包 + 每60ms 5ms突发黑洞下 80 个游戏 UDP 包：收到 %d/%d（残余丢包 %.1f%%）", received, total, lossPct)
+	if received < 76 {
+		t.Fatalf("抗突发连丢到达率过低：%d/%d（期望 >= 76）", received, total)
+	}
+}
