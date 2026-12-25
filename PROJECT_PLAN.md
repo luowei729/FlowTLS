@@ -1121,6 +1121,7 @@ curl -k https://<server>:8443/
 | rev.28 | 放宽客户端 SYN-ACK 的 ISN 标记校验（兼容透明 TCP 代理改写的链路）；只判 SYN+ACK，安全由首包 AEAD 保证 | 正确性修复；无 wire format 变更；rev.27↔rev.28 可互通（2026-12-16） |
 | rev.29~32 | 内层核心由 `quic-go` 替换为 `AFK-in-RL/tsubasa`（`internal/stream + cc + fec`）；加 `"TS"` 魔数与 `highCtr` 防线、对齐单通道路径报告与 10s 断连感知 | 破坏性升级（不与 QUIC 旧版互通）（2026-12-23） |
 | rev.33 | UDP 代理全面升级：双向对称带地址帧实现 FullCone 多目标不串包 + 透明分片重组突破 1076B 上限支持 1200B QUIC/1472B 游戏大包 + 修复 `WritePacket` 吞错与 `SetReadDeadline` 定时器泄漏 | UDP 帧格式升级，需两端同步至 rev.33（2026-12-24） |
+| rev.34 | AF_PACKET 内核 cBPF 过滤（`recvFD` 过滤非目标端口与 `PACKET_OUTGOING`，`sendFD` 挂 `RET 0` 消除 32MB `Rmem` 积压）+ 默认开启 `recvmmsg` + 收发零拷贝/对象池 + `txCh` 整批交接 + ACK Piggyback 清零 + `sum16` 8 字节展开（MTU 保持 1200B 不变） | 单核 100MB 实测吞吐 +39.0%（280→389 Mbps）、CPU -28.0%；无 wire format 变更，与 rev.33 完全互通（2026-12-25） |
 
 ### 已确立的诊断判据（下次直接照用）
 

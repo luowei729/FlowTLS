@@ -541,35 +541,36 @@ func TestUDPFullConeMultiTargetAndFragmentation(t *testing.T) {
 		t.Fatalf("WritePacket B: %v", err)
 	}
 
-	// 校验服务端收到的两条包目标地址完全准确，没有串包。
-	r1 := <-srvGot
-	r2 := <-srvGot
-	if r1.target != "203.0.113.10:40001" || !bytes.Equal(r1.payload, msgA) {
-		t.Fatalf("server pkt1 mismatch: target=%s len=%d", r1.target, len(r1.payload))
+	// 校验服务端收到的两条包目标地址完全准确，没有串包（UDP 本身不保序，按目标地址匹配）。
+	srvByTarget := make(map[string][]byte, 2)
+	for i := 0; i < 2; i++ {
+		r := <-srvGot
+		srvByTarget[r.target] = r.payload
 	}
-	if r2.target != "198.51.100.20:40002" || !bytes.Equal(r2.payload, msgB) {
-		t.Fatalf("server pkt2 mismatch: target=%s len=%d", r2.target, len(r2.payload))
+	if !bytes.Equal(srvByTarget["203.0.113.10:40001"], msgA) {
+		t.Fatalf("server pktA mismatch: got len=%d", len(srvByTarget["203.0.113.10:40001"]))
 	}
-
-	// 校验客户端收到的第一条回包（来自 destA）和第二条 FullCone 大包回包（来自第三方 srcC）。
-	readBuf1 := buf.NewSize(2048)
-	defer readBuf1.Release()
-	gotSrc1, err := sess.ReadPacket(readBuf1)
-	if err != nil {
-		t.Fatalf("ReadPacket 1: %v", err)
-	}
-	if gotSrc1.String() != destA.String() || !bytes.Equal(readBuf1.Bytes(), msgA) {
-		t.Fatalf("client pkt1 mismatch: src=%s len=%d", gotSrc1, readBuf1.Len())
+	if !bytes.Equal(srvByTarget["198.51.100.20:40002"], msgB) {
+		t.Fatalf("server pktB mismatch: got len=%d", len(srvByTarget["198.51.100.20:40002"]))
 	}
 
-	readBuf2 := buf.NewSize(2048)
-	defer readBuf2.Release()
-	gotSrc2, err := sess.ReadPacket(readBuf2)
-	if err != nil {
-		t.Fatalf("ReadPacket 2: %v", err)
+	// 校验客户端收到的回包（来自 destA 的小包与来自第三方 srcC 的 FullCone 大包，允许乱序）。
+	cliBySrc := make(map[string][]byte, 2)
+	for i := 0; i < 2; i++ {
+		rb := buf.NewSize(2048)
+		gotSrc, err := sess.ReadPacket(rb)
+		if err != nil {
+			rb.Release()
+			t.Fatalf("ReadPacket %d: %v", i+1, err)
+		}
+		cliBySrc[gotSrc.String()] = append([]byte(nil), rb.Bytes()...)
+		rb.Release()
 	}
-	if gotSrc2.String() != srcC.String() || !bytes.Equal(readBuf2.Bytes(), msgB) {
-		t.Fatalf("client FullCone pkt2 mismatch: src=%s want=%s len=%d", gotSrc2, srcC, readBuf2.Len())
+	if !bytes.Equal(cliBySrc[destA.String()], msgA) {
+		t.Fatalf("client pktA mismatch: src=%s got len=%d", destA, len(cliBySrc[destA.String()]))
+	}
+	if !bytes.Equal(cliBySrc[srcC.String()], msgB) {
+		t.Fatalf("client FullCone pktB mismatch: src=%s got len=%d", srcC, len(cliBySrc[srcC.String()]))
 	}
 
 	// 3. 验证 Close() 后 SetReadDeadline 不再创建定时器。

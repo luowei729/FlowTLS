@@ -113,6 +113,10 @@ type wireTransport struct {
 	closeOnce sync.Once
 	rxDone    chan struct{}
 	statsDone chan struct{}
+
+	// wirePktPool 复用内层发包缓冲，消除高吞吐发包时每包一次 make([]byte, totalLen) 的堆分配。
+	// Session.WriteTo / WriteBatch 在返回前同步完成 AEAD 加密，因此返回后即可安全归还。
+	wirePktPool sync.Pool
 }
 
 // wireTransportOptions 构造底层桥接参数。
@@ -229,6 +233,28 @@ func (wt *wireTransport) takeReportLocked(now time.Time) (highCtr, pkts, bytes u
 	return highCtr, pkts, bytes, recvAtUs, heldUs, true
 }
 
+// wirePktPoolCap 是内层发包缓冲池的标准容量，足以装下整个 innerMTUBudget。
+const wirePktPoolCap = innerMTUBudget + wireHeaderLen + wireReportLen
+
+func (wt *wireTransport) getWireBuf(n int) []byte {
+	if n <= wirePktPoolCap {
+		if v := wt.wirePktPool.Get(); v != nil {
+			b := v.([]byte)
+			if cap(b) >= n {
+				return b[:n]
+			}
+		}
+		return make([]byte, n, wirePktPoolCap)
+	}
+	return make([]byte, n)
+}
+
+func (wt *wireTransport) putWireBuf(b []byte) {
+	if cap(b) == wirePktPoolCap {
+		wt.wirePktPool.Put(b[:wirePktPoolCap]) //nolint:staticcheck // 复用发包缓冲消除热路径 GC
+	}
+}
+
 // buildWirePacket 组装单个内层数据报并登记到 cc.Estimator。
 // 所有发包均由 stream.Conn 事件循环单通道驱动，不再由 rxLoop 并发插队发包。
 func (wt *wireTransport) buildWirePacket(payload []byte, filler bool) []byte {
@@ -264,7 +290,7 @@ func (wt *wireTransport) buildWirePacket(payload []byte, filler bool) []byte {
 	ctr := wt.txCtr
 	wt.txMu.Unlock()
 
-	pkt := make([]byte, totalLen)
+	pkt := wt.getWireBuf(totalLen)
 	pkt[0] = wireMagic0
 	pkt[1] = wireMagic1
 	pkt[2] = flags
@@ -292,6 +318,7 @@ func (wt *wireTransport) buildWirePacket(payload []byte, filler bool) []byte {
 func (wt *wireTransport) sendOne(p []byte, filler bool) error {
 	pkt := wt.buildWirePacket(p, filler)
 	_, err := wt.session.WriteTo(pkt, wt.session.RemoteAddr())
+	wt.putWireBuf(pkt)
 	return err
 }
 
@@ -300,15 +327,24 @@ func (wt *wireTransport) sendBatch(pkts [][]byte, filler []bool) error {
 	if len(pkts) == 0 {
 		return nil
 	}
-	out := make([][]byte, len(pkts))
+	// 常规批量使用栈上切片数组，避免热路径堆分配。
+	var stackOut [64][]byte
+	out := stackOut[:0]
+	if len(pkts) > len(stackOut) {
+		out = make([][]byte, 0, len(pkts))
+	}
 	for i, p := range pkts {
 		f := false
 		if i < len(filler) {
 			f = filler[i]
 		}
-		out[i] = wt.buildWirePacket(p, f)
+		out = append(out, wt.buildWirePacket(p, f))
 	}
-	return wt.session.WriteBatch(out)
+	err := wt.session.WriteBatch(out)
+	for _, pkt := range out {
+		wt.putWireBuf(pkt)
+	}
+	return err
 }
 
 // currentTxCtr 返回本端当前已发出的最大包序号，用于校验对端回报的合法性。
@@ -319,13 +355,19 @@ func (wt *wireTransport) currentTxCtr() uint64 {
 	return c
 }
 
-// handleIncomingPacket 解析并分发单条解密后的内层数据报（供 rxLoop 与单测共用）。
-//
-// 必须先校验 2 字节魔数 "TS" 与 flags 保留位，再对 report.highCtr 做上界检查
-// （<= 本端已发出的 txCtr）：如果未升级的旧版 QUIC 客户端连上同密码服务端，
-// 其 QUIC Initial 包密文若被误解析为 report，会让 cc.Estimator.fated 变成
-// 64 位随机数，进而触发 stream.lossShare.fates 无限循环打满 CPU。
+// handleIncomingPacket 解析并分发单条解密后的内层数据报（供单测与借用缓冲调用方使用）。
+// 会为 stream.Conn.Receive 拷贝独立 payload 切片，保证调用方复用 pkt 缓冲安全。
 func (wt *wireTransport) handleIncomingPacket(pkt []byte, now time.Time) {
+	wt.handleIncomingPacketInternal(pkt, now, false)
+}
+
+// handleIncomingPacketOwned 解析并分发已移交所有权的内层数据报（供 rxLoop 零拷贝热路径使用）。
+// pkt 不再被调用方复用，因此可直接切子切片交给 stream.Conn.Receive，省去每包一次堆分配与拷贝。
+func (wt *wireTransport) handleIncomingPacketOwned(pkt []byte, now time.Time) {
+	wt.handleIncomingPacketInternal(pkt, now, true)
+}
+
+func (wt *wireTransport) handleIncomingPacketInternal(pkt []byte, now time.Time, owned bool) {
 	if len(pkt) < wireHeaderLen {
 		return
 	}
@@ -383,25 +425,30 @@ func (wt *wireTransport) handleIncomingPacket(pkt []byte, now time.Time) {
 	wt.rxMu.Unlock()
 
 	if flags&flagHasPayload != 0 && bodyEnd > wireHeaderLen {
-		// stream.Conn.Receive 可能异步持有切片，必须拷贝独立缓冲。
-		payload := make([]byte, bodyEnd-wireHeaderLen)
-		copy(payload, pkt[wireHeaderLen:bodyEnd])
+		var payload []byte
+		if owned {
+			// 调用方已移交 pkt 独立所有权，直接零拷贝切出净载荷视图。
+			payload = pkt[wireHeaderLen:bodyEnd]
+		} else {
+			// stream.Conn.Receive 可能异步持有切片，借用缓冲必须拷贝独立副本。
+			payload = make([]byte, bodyEnd-wireHeaderLen)
+			copy(payload, pkt[wireHeaderLen:bodyEnd])
+		}
 		wt.sc.Receive(payload)
 	}
 }
 
-// rxLoop 持续从 flowtls.Session 读取解密后的内层包，喂给 cc.Estimator 与 stream.Conn。
+// rxLoop 持续从 flowtls.Session 零拷贝读取解密后的内层包，喂给 cc.Estimator 与 stream.Conn。
 func (wt *wireTransport) rxLoop() {
 	defer close(wt.rxDone)
 	defer wt.sc.Close()
 
-	buf := make([]byte, 4096)
 	for {
-		n, _, err := wt.session.ReadFrom(buf)
+		pkt, err := wt.session.ReadPacket()
 		if err != nil {
 			return
 		}
-		wt.handleIncomingPacket(buf[:n], time.Now())
+		wt.handleIncomingPacketOwned(pkt, time.Now())
 	}
 }
 

@@ -1,5 +1,53 @@
 # CHANGELOG
 
+## 2026-12-25 11:47 (北京时间) — 1.14.4-rev.34
+
+### 优化：AF_PACKET 内核 cBPF 过滤、收发零拷贝、整批发送队列与 ACK Piggyback
+
+**wire format 未改动，MTU 维持 1200B 兼容所有 IPv4/IPv6 路径**（冻结向量门禁 `docs/interop_check.sh` 与 8 平台编译 `make platforms` 全部 PASS），与 rev.33 完全互通。
+
+### 问题背景
+
+单核 ARM64 云主机（支持硬件 `aes+pmull`）上，FlowTLS 实测吞吐受限在 100 多 Mbps，而同机 Hysteria2/1 可跑数百 Mbps。经线上排查（`/proc/net/packet`）与热路径审查确认**并非加解密瓶颈**（1200B AES-128-GCM 硬件加速仅占 ~2.7% CPU），核心瓶颈在于：
+1. `AF_PACKET` `recvFD` 未挂载内核 cBPF 过滤器且默认关闭 `recvmmsg`，全机进出流量被逐包 `recvfrom` 拷贝到用户态并堆分配后才丢弃；
+2. 只发不收的 `AF_PACKET` `sendFD` 未禁收包，内核持续克隆 skb 导致 `Rmem` 长期塞满 32MB；
+3. 收发热路径存在多重整包拷贝与堆分配（`sealIntoWith` 多余 2 次 copy、`deliver` 二次拷贝、`rxLoop` `ReadFrom` 二次拷贝、`ParseRecords` 切片分配、`WriteBatch` 逐包过 `txCh`）；
+4. `WriteTo`/`WriteBatch` 发出数据包（已捎带最新 `Ack`）时未清零 `ackPend`，导致高速发送方向仍多发纯 ACK。
+
+### 改动
+
+- **新增 `flowtls/bpf_filter.go`、`flowtls/bpf_linux.go`、`flowtls/bpf_filter_test.go`**：
+  - 为 `AF_PACKET` `sendFD` 挂载 `RET 0` cBPF 并压缩 `SO_RCVBUF=4096`，阻止内核向发包 socket 克隆 skb；
+  - 为 `AF_PACKET` `recvFD` 挂载按角色区分的 cBPF（过滤 `PACKET_OUTGOING`、非 TCP、IPv4 后续分片及非目标端口，兼容 IPv4/IPv6、变长 IPv4 选项与单层 802.1Q VLAN），保留 `FLOWTLS_BPF=0` 回退开关；
+  - 内置轻量 cBPF 解释器完成全覆盖字节级单测。
+- **`flowtls/socket_linux.go`**：接入 cBPF 挂载并在 `SendMode()` 展示 `+bpf`；将 `FLOWTLS_RECVMMSG` 改为默认开启（`FLOWTLS_RECVMMSG=0` 可关闭）。
+- **`flowtls/codec.go`**：
+  - `sealIntoWith` 直接 `aead.Seal(out[pos:pos], nonce, plaintext, aad)`，消除先拷贝明文再原地加密再拷贝密文的 2 次多余拷贝；
+  - 新增零分配 `ForEachRecord` 与 `IsEstablished()`，稳态收包跳过 `OpenFirst` 分支与切片堆分配。
+- **`flowtls/session.go`、`flowtls/listener.go`、`flowtls/tsubasa/wire.go`**：
+  - 新增 `framePool`（2048B 标准帧池）、`wirePktPool`（内层发包缓冲池）与 `txBatchPool`；
+  - 新增 `deliverOwned` 与零拷贝 `Session.ReadPacket()`，配合 `wireTransport.handleIncomingPacketOwned` 把收包热路径从「3 次堆分配 + 4 次拷贝」压到「1 次堆分配 + 0 次额外拷贝」；
+  - `txCh` 升级为单包/整批混合有序 FIFO 队列，`WriteBatch` 批内仅取 1 次 `TSVal()` 并整批交接；
+  - `WriteTo`/`WriteBatch` 发包时清零 `ackPend` 并更新 `lastAck`（TCP Piggyback 捎带确认），纯接收方向延迟确认阈值调为 `8 包 / 40ms`。
+- **`flowtls/packet.go`**：`sum16` 改为 8 字节循环展开 + `uint64` 累加折叠加速校验和计算。
+- **`flowtls/tsubasa/tsubasa_test.go`**：`TestUDPFullConeMultiTargetAndFragmentation` 按目标/源地址校验，消除 `-race` 下 UDP 乱序导致的偶发测试失败。
+
+### 实测对比（本机单核 `taskset -c 0` 100MB 真链路 5 轮对照压测）
+
+- 原版 rev.33（HEAD）：中位数 **35.0 MB/s（280 Mbps）**，最高 36.4 MB/s，服务端 CPU **25.70 ms/MB**；
+- 完整优化版：中位数 **48.6 MB/s（389 Mbps）**，最高 **50.6 MB/s（405 Mbps）**，服务端 CPU **18.50 ms/MB**；
+- **净提升**：单核吞吐 **+39.0%**，服务端单 MB CPU 耗时 **-28.0%**。
+
+## 2026-12-25 (北京时间) — 运维：hk1 vb 容器启动 panic 与 flowtls 防火墙权限修复
+
+- 香港 `203.0.113.183` 的 `vb` 容器升级最新镜像（rev.33）后启动即 panic
+  （`core/sing/node.go:61` `c.SingOptions` nil）：`/opt/vb-docker/config/config.json`
+  的 `Cores` 只有 `sing` 却新增了 `"Core":"flowtls"` 节点 → `NewCore` 不建 Selector，
+  flowtls 节点被送进 `sing.AddNode`；补 `{"Type":"flowtls","Name":"flowtls"}` 后恢复。
+- 同机 compose 缺 `cap_add: [NET_RAW, NET_ADMIN]` 导致容器内 nft EPERM、
+  flowtls 防火墙规则写不进去；补齐后 `nft list table inet flowtls` 出现 8443 的
+  `chain in_8443` / `set ft_8443`。详见 `DEVTIPS.md` 第 192 条。
+
 ## 2026-12-24 (北京时间) — 1.14.4-rev.33
 
 ### 修复：UDP 代理全面升级（FullCone 多目标源地址透传 + 超长 UDP 透明分片重组 + 边界修复）

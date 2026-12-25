@@ -232,6 +232,9 @@ func deriveCodec(password string) *Codec {
 // 调用）。之后发送不再携带首包头。
 func (c *Codec) MarkEstablished() { c.established.Store(true) }
 
+// IsEstablished 返回本端是否已确认对端可达（稳态收包可跳过 OpenFirst 尝试）。
+func (c *Codec) IsEstablished() bool { return c.established.Load() }
+
 // AuthID 返回该用户的明文身份标识（服务端建表用）。
 func (c *Codec) AuthID() [AuthIDLen]byte { return c.authID }
 
@@ -299,19 +302,14 @@ func (c *Codec) sealIntoWith(out []byte, plaintext []byte, first bool) []byte {
 	copy(out[pos:pos+12], nonce[:])
 	pos += 12
 
-	// 明文填入载荷区，之后**原地**加密：密文覆盖明文，tag 追加在末尾。
-	plainLen := len(plaintext)
-	copy(out[pos:pos+plainLen], plaintext)
+	// 直接把 plaintext 加密输出到 out[pos:]（密文 + 16B tag），
+	// 不必先 copy 进 out 再原地加密，省掉每包 2 次整包内存拷贝。
 	aad := c.aad(first)
 	aadLen := 1
 	if first {
 		aadLen = FirstHeaderLen
 	}
-	// Seal 会把 tag 追加到 dst 末尾，因此先切出"明文区"作为 dst，
-	// 得到「密文 + tag」正好填满 out[pos:]。
-	ct := c.aead.Seal(out[pos:pos], nonce[:], out[pos:pos+plainLen], aad[:aadLen])
-	// ct 的底层数组是 out[pos:] 的剩余容量，长度 = plainLen + 16
-	copy(out[pos:], ct)
+	_ = c.aead.Seal(out[pos:pos], nonce[:], plaintext, aad[:aadLen])
 	return out
 }
 
@@ -403,13 +401,9 @@ func ParseFirstHeader(recordPayload []byte) (ver byte, authID [AuthIDLen]byte, o
 	return recordPayload[0], authID, true
 }
 
-// ParseRecords 解析一个 TCP 段里可能串联的多条 TLS 记录。
-//
-// 首包会同时携带伪 ClientHello 和真实数据记录，因此必须支持多记录。
-// 语义与 Rust 一致：末尾不完整的记录直接丢弃（不报错）。
-func ParseRecords(buf []byte) []TlsRecord {
-	// 上限保护：一条 1400 字节的段里最多也就几百条记录
-	out := make([]TlsRecord, 0, 4)
+// ForEachRecord 零分配遍历一个 TCP 段里串联的所有完整 TLS 记录。
+// 回调函数返回 false 时提前终止；末尾不完整的记录直接忽略（与 ParseRecords 语义一致）。
+func ForEachRecord(buf []byte, fn func(TlsRecord) bool) {
 	for len(buf) >= tlsRecordHeaderLen {
 		typ := buf[0]
 		version := binary.BigEndian.Uint16(buf[1:3])
@@ -417,12 +411,27 @@ func ParseRecords(buf []byte) []TlsRecord {
 		if len(buf) < tlsRecordHeaderLen+length {
 			break
 		}
-		out = append(out, TlsRecord{
+		if !fn(TlsRecord{
 			Type:    typ,
 			Version: version,
 			Payload: buf[tlsRecordHeaderLen : tlsRecordHeaderLen+length],
-		})
+		}) {
+			break
+		}
 		buf = buf[tlsRecordHeaderLen+length:]
 	}
+}
+
+// ParseRecords 解析一个 TCP 段里可能串联的多条 TLS 记录。
+//
+// 首包会同时携带伪 ClientHello 和真实数据记录，因此必须支持多记录。
+// 语义与 Rust 一致：末尾不完整的记录直接丢弃（不报错）。
+func ParseRecords(buf []byte) []TlsRecord {
+	// 上限保护：一条 1400 字节的段里最多也就几百条记录
+	out := make([]TlsRecord, 0, 4)
+	ForEachRecord(buf, func(rec TlsRecord) bool {
+		out = append(out, rec)
+		return true
+	})
 	return out
 }

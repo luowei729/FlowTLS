@@ -100,6 +100,8 @@ type rawSocket struct {
 	// 它只用于 SendMode 的如实报告：这个开关在错误驱动上会静默丢包，
 	// 所以「以为开了/以为没开」是排查时必须能立刻看清的信息。
 	qdiscBypass bool
+	// bpfAttached 表示 recvFD 是否成功挂载了内核 cBPF 过滤器。
+	bpfAttached bool
 	// ifindex 是出口网卡索引，AF_PACKET 发送必须指定
 	ifindex int
 	// nextHopMAC 是下一跳 MAC。
@@ -211,6 +213,8 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 	sendIsPacket := false
 	// qdiscBypass 仅用于向启动日志如实报告实际生效的设置。
 	qdiscBypass := false
+	// bpfAttached 记录 recvFD 是否成功挂载了内核 cBPF 过滤器，供诊断日志展示。
+	bpfAttached := false
 	// 没有下一跳 MAC 时不能用 AF_PACKET：内核补的以太网头目的地址会是全 0。
 	//
 	// 另外**本机/回环目标必须继续走 IPPROTO_RAW**：AF_PACKET 的下一跳是从
@@ -239,6 +243,14 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 				}
 				// 发送缓冲调大，减少突发时的 ENOBUFS
 				_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 8*1024*1024)
+				// 该 AF_PACKET socket 只发不收：挂 RET 0 过滤器并把接收缓冲压到最小，
+				// 阻止内核把整机流量克隆进它的接收队列（否则 Rmem 会持续塞满 32MB 并消耗 CPU）。
+				_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+				if bpfFilterEnabled() {
+					if err := attachBPF(fd, buildDropAllBPF()); err != nil {
+						logger.Warn("AF_PACKET sendFD 挂载丢弃过滤器失败: ", err)
+					}
+				}
 				sendFD = fd
 				sendIsPacket = true
 			} else {
@@ -314,6 +326,17 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 	// 读协程，消除重连时的协程泄漏与 fd 关闭竞态；空闲时仅每秒 10 次极轻量检查。
 	rcvTimeout := syscall.Timeval{Usec: 100 * 1000}
 	_ = syscall.SetsockoptTimeval(recvFD, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &rcvTimeout)
+	// 为 recvFD 挂载内核 cBPF 过滤器：在内核态直接丢弃 PACKET_OUTGOING（本机发出包）、
+	// 非 TCP、非目标端口的全部无关流量，避免单核 CPU 浪费在无效 recvfrom 与堆拷贝上。
+	if bpfFilterEnabled() {
+		if insns := buildRecvBPF(isV6, role); len(insns) > 0 {
+			if err := attachBPF(recvFD, insns); err != nil {
+				logger.Warn("AF_PACKET recvFD 挂载 BPF 过滤器失败（降级用户态过滤）: ", err)
+			} else {
+				bpfAttached = true
+			}
+		}
+	}
 
 	return &rawSocket{
 		sendFD:       sendFD,
@@ -326,6 +349,7 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 		// logger 已在函数开头归一，这里直接复用。
 		logger:      logger,
 		qdiscBypass: qdiscBypass,
+		bpfAttached: bpfAttached,
 	}, nil
 }
 
@@ -362,6 +386,9 @@ func (s *rawSocket) SendMode() string {
 		if s.qdiscBypass {
 			mode += "+qdisc_bypass"
 		}
+	}
+	if s.bpfAttached {
+		mode += "+bpf"
 	}
 	return fmt.Sprintf("%s; 源 IP=%s", mode, s.localIP)
 }
@@ -783,15 +810,18 @@ func (s *rawSocket) recvBatch(r *recvSlots) (int, error) {
 
 // recvBatchEnabled 决定是否使用 recvmmsg 批量收包。
 //
-// 默认**关闭**：批量收包把一轮里 256 次 recvfrom 降到 32 次 recvmmsg，
-// 但收益与风险都要在同端口 A/B 里量过才认（DEVTIPS 125 的教训——
-// 跨端口并行测会被链路两态污染）。
+// 默认开启：挂上内核 cBPF 过滤后，到达 recvFD 的均为本隧道目标端口的 TCP 报文，
+// 开启 recvmmsg 可将单轮 256 帧的系统调用次数降到 1/8，显著降低单核 CPU 开销；
+// 仍保留环境变量作为紧急回退与 A/B 测试旋钮：
 //
-//	FLOWTLS_RECVMMSG=1  开启
-//	FLOWTLS_RECVMMSG=0  关闭（默认）
+//	FLOWTLS_RECVMMSG=1  开启（默认）
+//	FLOWTLS_RECVMMSG=0  关闭（退化为逐帧 recvfrom）
 func recvBatchEnabled() bool {
 	v, ok := os.LookupEnv("FLOWTLS_RECVMMSG")
-	return ok && v != "0" && v != "false"
+	if !ok {
+		return true
+	}
+	return v != "0" && v != "false"
 }
 
 // erestartSys 是内核内部的「系统调用应当被重启」返回码。

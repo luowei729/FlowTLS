@@ -634,6 +634,7 @@ func (l *Listener) recvLoop() {
 			continue
 		}
 		if res.err != nil {
+			recycleFrameBuf(res.frame)
 			budget.release(res.cost)
 			if l.ctx.Err() != nil || errors.Is(res.err, errSocketClosed) {
 				return
@@ -645,6 +646,7 @@ func (l *Listener) recvLoop() {
 			if sess := l.recvFrame(res.frame, res.h, res.source); sess != nil {
 				pendingAck[sess] = struct{}{}
 			}
+			recycleFrameBuf(res.frame)
 		}
 		budget.release(res.cost)
 		l.drainFrames(frames, pendingAck, budget)
@@ -678,8 +680,7 @@ func (l *Listener) readRawFrames(raw *rawSocket, frames chan<- recvResult, budge
 			if !budget.acquire(n, l.ctx.Done()) {
 				return
 			}
-			frame = make([]byte, n)
-			copy(frame, scratch[:n])
+			frame = allocFrameCopy(scratch[:n])
 		}
 		// **必须在这里立刻取句柄**：Recv 一返回，下一次循环就可能把它覆盖。
 		// 因为只有本协程读该 raw，TakeFrameHandle 无并发竞争。
@@ -687,6 +688,7 @@ func (l *Listener) readRawFrames(raw *rawSocket, frames chan<- recvResult, budge
 		select {
 		case frames <- recvResult{frame: frame, h: h, err: err, cost: len(frame), source: raw}:
 		case <-l.ctx.Done():
+			recycleFrameBuf(frame)
 			budget.release(len(frame))
 			return
 		}
@@ -727,11 +729,11 @@ func (l *Listener) readRawFrames(raw *rawSocket, frames chan<- recvResult, budge
 					if !budget.acquire(sz, l.ctx.Done()) {
 						return
 					}
-					f := make([]byte, sz)
-					copy(f, slots.bufs[i][:sz])
+					f := allocFrameCopy(slots.bufs[i][:sz])
 					select {
 					case frames <- recvResult{frame: f, cost: sz, source: raw}:
 					case <-l.ctx.Done():
+						recycleFrameBuf(f)
 						budget.release(sz)
 						return
 					}
@@ -765,6 +767,7 @@ func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session
 		select {
 		case res := <-frames:
 			if res.err != nil {
+				recycleFrameBuf(res.frame)
 				budget.release(res.cost)
 				if l.ctx.Err() == nil && !errors.Is(res.err, errSocketClosed) {
 					l.logger.Error("raw recv 失败: ", res.err)
@@ -775,6 +778,7 @@ func (l *Listener) drainFrames(frames <-chan recvResult, pendingAck map[*Session
 				if sess := l.recvFrame(res.frame, res.h, res.source); sess != nil {
 					pendingAck[sess] = struct{}{}
 				}
+				recycleFrameBuf(res.frame)
 			}
 			budget.release(res.cost)
 		default:
@@ -1253,7 +1257,7 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	sess.lastSeenAt.Store(time.Now().UnixNano())
 	for _, plain := range plains {
 		sess.pktsRecv.Add(1)
-		sess.deliver(plain)
+		sess.deliverOwned(plain)
 	}
 
 	// 非阻塞投递到 acceptCh：recvLoop 是全服唯一的收包协程，若上层 Accept 积压，

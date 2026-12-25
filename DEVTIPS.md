@@ -6,6 +6,73 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 193. 单核 ARM 吞吐卡在 100 多兆排查：不是加密慢，而是无 BPF 的 AF_PACKET 全机抽包（2026-12-25 11:36 北京时间）
+
+同机（1 核 ARM64 Neoverse-N1，支持 `aes+pmull`）上 Hysteria2/1 能跑数百 Mbps，而 FlowTLS（rev.33 tsubasa，已无二次加密）只能跑 100 多 Mbps，实测日志中 `btlbw` 已探到 35.5 MB/s（~284 Mbps）。
+
+### 排查与实锤
+
+1. **排除加密瓶颈**：rev.29 起已移除 QUIC/TLS1.3，仅外层 1 次 AES-128-GCM；ARMv8 硬件加速下 1200B `Seal+Open` 仅 1305ns（~7.3 Gbps/核），200 Mbps 仅占 ~2.7% CPU。
+2. **`/proc/net/packet` 实锤**：
+   - 只发不收的 `AF_PACKET(SOCK_DGRAM, ETH_P_IP)` `sendFD` 没挂过滤，接收队列被内核持续克隆塞满 **32MB (`Rmem=33554432`)**；
+   - `AF_PACKET(SOCK_RAW)` `recvFD` 无内核 cBPF 过滤且默认关闭 `recvmmsg`，下载方向本机发出的伪 TCP 包与回源 TCP 大包全被逐包 `recvfrom` 拷贝到用户态、经 `make([]byte, n)` 堆分配后才按端口丢弃，直接把单核 CPU 和 GC 吃满；
+   - 单核 CPU 饱和引发的延迟抖动还会触发 tsubasa OWD 拥塞控制主动退让。
+
+### 修法与实测收益（2026-12-25 11:47 北京时间，完整两轮优化）
+
+- **内核态过滤与批量收包**：给 `sendFD` 挂 `RET 0` cBPF + `SO_RCVBUF=4096`；给 `recvFD` 挂按角色/端口过滤且丢弃 `PACKET_OUTGOING` 的 cBPF（兼容 IPv4/IPv6、变长 IHL 与单层 802.1Q VLAN），默认开启 `recvmmsg`（保留 `FLOWTLS_BPF=0` / `FLOWTLS_RECVMMSG=0` 回退）；
+- **收发零拷贝与对象池**：`sealIntoWith` 去掉 2 次多余拷贝；`ForEachRecord` + `deliverOwned` + `Session.ReadPacket()` + `handleIncomingPacketOwned` 将收包从「3 次堆分配 + 4 次拷贝」压到「1 次堆分配 + 0 次额外拷贝」；`framePool` / `wirePktPool` / `txBatchPool` 复用热路径缓冲；`sum16` 8 字节循环展开；
+- **整批队列与 ACK Piggyback**：`txCh` 支持单包/整批混合有序交接、`WriteBatch` 批内共享单次 `TSVal()`；发数据包时清零 `ackPend` 消除发送方向多余纯 ACK，纯接收方向延迟确认阈值调为 `8 包 / 40ms`；
+- **保持 MTU = 1200B 不变**：遵循第 187 条实测结论，不冒 IPv6/PPPoE 路径黑洞风险；
+- **单核真链路实测（`taskset -c 0`，100MB × 5 轮）**：原版 rev.33 中位数 **35.0 MB/s（280 Mbps，25.70 ms/MB）** → 完整优化版 **48.6 MB/s（389 Mbps，峰值 405 Mbps，18.50 ms/MB）**，单核吞吐 **+39.0%**、CPU 耗时 **-28.0%**。
+
+## 192. hk1 的 vb 容器升级最新镜像后启动 panic + flowtls 防火墙 EPERM（2026-12-25 08:12 北京时间）
+
+香港 `203.0.113.183`（hk1）的 `vb` 容器（`ghcr.io/luowei729/vb:latest`，镜像 created
+2026-12-24T00:03Z，V2bX `db73c89` rev.33）当天重建后一直 `Restarting (2)`，
+日志每 3 秒一次 panic。**两处配置遗漏，都是「照抄旧配置 + 加 flowtls 节点」时漏的**：
+
+### 1) 启动 panic：`core/sing.(*Sing).AddNode` → `getInboundOptions` nil 指针
+
+栈：`core/sing/node.go:61`（`TCPFastOpen: c.SingOptions.TCPFastOpen`）SIGSEGV，
+tag `[https://www.jiniaovpn.top]-flowtls:9`（长度 0x25）。
+
+- **根因**：`/opt/vb-docker/config/config.json` 的 `Cores` 只有 `sing` 一个条目，
+  但新增了 `"Core": "flowtls"` 的节点 9（端口 8443）。
+  `core.NewCore` 在 `len(Cores)==1` 时**直接返回该 core、不走 Selector**，
+  于是 flowtls 节点也被送进 `sing.AddNode`；而 `conf.Options.UnmarshalJSON`
+  对非 `"sing"` 的 Core 走 `default` 分支（`o.Core=""`、`RawOptions=data`），
+  `SingOptions` 保持 `nil` → 61 行 `c.SingOptions.TCPFastOpen` 空指针解引用。
+- **修法**：在 `Cores` 补一条 `{"Type":"flowtls","Name":"flowtls"}`（与 sg1/tk3
+  一致），`NewCore` 因 `len>1` 改用 `Selector`，按节点 `Core` 分发；
+  之后 flowtls 节点走 `core/flowtls`、sing 节点走 `core/sing`。
+- **判据**：崩溃栈里 `core/sing` 却在处理 flowtls 节点（或 tag 里协议名对不上），
+  先查 `Cores` 数组条目数是否与节点 `Core` 类型种类匹配。
+
+### 2) `flowtls: 服务端缺少可用的防火墙后端（nft 与 iptables 都不可用）`
+
+日志：`exec: "iptables": executable file not found in $PATH`，而镜像里明明装了 nft；
+容器内手工 `nft list ruleset` 报 `Operation not permitted`。
+
+- **根因**：`/opt/vb-docker/docker-compose.yml` 漏了 `cap_add: [NET_RAW, NET_ADMIN]`。
+  容器默认只有 `CAP_NET_RAW`，没有 `CAP_NET_ADMIN`，nft 写 host netns 直接 EPERM；
+  镜像里没装 iptables，于是 fallback 也失败。
+- **修法**：compose 补
+  `cap_add: [NET_RAW, NET_ADMIN]` 后 `docker compose up -d --force-recreate`。
+- **核对**：`docker inspect vb --format "{{.HostConfig.CapAdd}}"` 应为
+  `[CAP_NET_ADMIN CAP_NET_RAW]`；宿主 `nft list table inet flowtls` 应出现
+  节点端口的 `chain in_8443` / `set ft_8443`（ISN 标记 `0x6c19`）。
+
+### 备注
+
+- 修好后日志每约 1 秒一条
+  `ERROR inbound/anytls[[https://example.com]-anytls:14]: process connection from
+  198.51.100.116:...: TLS handshake: EOF`：来自外部 IP 的周期性探测（只发 TCP SYN 不
+  完成 TLS），与本次故障无关，不必处理。
+- 历史：hk1 旧目录 `/root/vb-docker` 已迁到 `/opt/vb-docker`（12-25 07:55 重建、
+  config 07:59 改过）；备份在 `config/config.json.bak.20261225-*` 与
+  `docker-compose.yml.bak.20261225-*`。
+
 ## 191. UDP 代理单会话多目标串包与 1076B MTU 截断黑洞的根治（2026-12-24 08:05 北京时间，rev.33）
 
 审查 `sing-box` + `tsubasa` + `V2bX` 的 UDP 代理全链路时发现两处直接影响游戏与 HTTP/3 的结构性缺陷：

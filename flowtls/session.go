@@ -149,17 +149,17 @@ type Session struct {
 	// 32 个包能把每包降到 20.6µs。Rust 的做法正是把本轮所有要发的报文
 	// 收集到 `PacketBatch`，一次 `send_batch` 发出。
 	//
-	// **深度刻意很小**：它只是 quic-go 发送协程与发送协程之间的交接点，
-	// 不是缓冲队列。发出协程一被唤醒就会把能拿到的一起发掉。
-	// v1 的 4096 深队列把 RTT 从 73ms 抬到 213ms，那是队列自身积压造成的，
-	// 与这里的「立即排空」语义完全不同。
-	txCh   chan []byte
+	// **深度刻意很小**：它只是发送协程与 txLoop 之间的交接点，支持单包与整批
+	// 两种形态（共用同一 FIFO 通道，严格保证 ACK/FIN 不越过数据包乱序）。
+	txCh   chan txItem
 	txStop chan struct{}
 	txDone chan struct{}
 	txOnce sync.Once
 	// txPool 复用发送缓冲：稳态下除 syscall 外零分配。
 	// 容量要能装下 MTU 1500 + 以太网头余量，构包时 BuildPacketInto 会自己扩。
 	txPool sync.Pool
+	// txBatchPool 复用 WriteBatch 交给 txLoop 的切片壳，消除每批堆分配。
+	txBatchPool sync.Pool
 
 	// ---- 三次握手状态（仅客户端使用）----
 	//
@@ -317,6 +317,30 @@ func (d *deadlineSignal) stop() {
 	d.mu.Unlock()
 }
 
+// ReadPacket 零拷贝读取一个已解密的内层数据报，直接移交切片所有权给调用方。
+//
+// 相比 net.PacketConn.ReadFrom(p)，省去了「从 s.rx 拷进临时缓冲 + 上层再次拷贝」
+// 的两轮整包内存拷贝，专供 flowtls/tsubasa rxLoop 热路径使用。
+func (s *Session) ReadPacket() ([]byte, error) {
+	dlCh := s.readDeadline.wait()
+	if isClosedChan(dlCh) {
+		return nil, timeoutError{}
+	}
+	select {
+	case data := <-s.rx:
+		return data, nil
+	default:
+	}
+	select {
+	case data := <-s.rx:
+		return data, nil
+	case <-dlCh:
+		return nil, timeoutError{}
+	case <-s.closeCh:
+		return nil, net.ErrClosed
+	}
+}
+
 // ReadFrom 读取一个 QUIC 数据报。
 //
 // 返回的 addr 恒为对端地址：伪造 TCP 是点对点的。
@@ -367,7 +391,13 @@ const txQueueDepth = 64
 // txBufCap 是一个发送缓冲的初始容量（MTU 上限 + 余量）。
 const txBufCap = 2048
 
-// WriteTo 发送一个 QUIC 数据报（对应 Rust `build_datagram` + `send_batch`）。
+// txItem 是 txCh 里的一条有序发送任务：要么单包，要么已构好的整批。
+type txItem struct {
+	single []byte
+	batch  [][]byte
+}
+
+// WriteTo 发送一个内层数据报（对应 Rust `build_datagram` + `send_batch`）。
 //
 // 构包在锁内完成（要推进 seq/ipid，必须串行），实际发包交给发送协程
 // 批量发出——对应 Rust 的 `drain_transmits` 把报文攒进 `PacketBatch` 再
@@ -377,9 +407,13 @@ func (s *Session) WriteTo(p []byte, addr net.Addr) (int, error) {
 		return 0, net.ErrClosed
 	}
 	buf := s.getTxBuf()
+	now := time.Now()
 	s.mu.Lock()
 	s.wRecord = s.codec.SealInto(s.wRecord[:0], p)
-	pkt := s.appendSegmentLocked(buf, s.wRecord, TCPPSH|TCPACK)
+	// 数据包 TCP 头已携带最新 Ack（Piggyback 捎带确认），清零待确认计数避免多发纯 ACK。
+	s.ackPend = 0
+	s.lastAck = now
+	pkt := s.appendSegmentAtLocked(buf, s.wRecord, TCPPSH|TCPACK, s.clock.TSVal())
 	s.mu.Unlock()
 
 	// 与 Rust `drain_transmits` 一致：发送失败只记日志，不打断连接。
@@ -394,9 +428,9 @@ func (s *Session) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 // WriteBatch 批量发送多个明文数据报（供 tsubasa stream.Config.SendBatch 使用）。
 //
-// 与循环调 WriteTo 的区别：整批报文在一次持锁内连续推进 seq/ipid 并完成 AEAD
-// 加密封装，减少高吞吐下的互斥锁竞争；随后依次推入 txCh，由 txLoop 一次
-// sendmmsg 批量发出。
+// 整批报文在一次持锁内连续推进 seq/ipid、共享单次时间戳并完成 AEAD 加密封装，
+// 同时清零 ackPend（数据包已捎带确认）；随后作为单个 txItem 整批推入 txCh，
+// 把 N 次 channel 通信压缩为 1 次，由 txLoop 直接 sendmmsg 发出。
 func (s *Session) WriteBatch(pkts [][]byte) error {
 	if len(pkts) == 0 {
 		return nil
@@ -404,25 +438,54 @@ func (s *Session) WriteBatch(pkts [][]byte) error {
 	if s.closed.Load() {
 		return net.ErrClosed
 	}
-	built := make([][]byte, 0, len(pkts))
+	if len(pkts) == 1 {
+		_, err := s.WriteTo(pkts[0], nil)
+		return err
+	}
+	built := s.getTxBatch(len(pkts))
+	now := time.Now()
 	s.mu.Lock()
+	tsVal := s.clock.TSVal()
+	// 数据包已捎带最新 Ack，清零待确认计数避免高速发送方向多发纯 ACK。
+	s.ackPend = 0
+	s.lastAck = now
 	for _, p := range pkts {
 		buf := s.getTxBuf()
 		s.wRecord = s.codec.SealInto(s.wRecord[:0], p)
-		pkt := s.appendSegmentLocked(buf, s.wRecord, TCPPSH|TCPACK)
+		pkt := s.appendSegmentAtLocked(buf, s.wRecord, TCPPSH|TCPACK, tsVal)
 		built = append(built, pkt)
 	}
 	s.mu.Unlock()
 
-	for i, pkt := range built {
-		if !s.enqueueTx(pkt) {
-			for j := i; j < len(built); j++ {
-				s.putTxBuf(built[j])
-			}
-			return net.ErrClosed
+	if !s.enqueueTxBatch(built) {
+		for _, pkt := range built {
+			s.putTxBuf(pkt)
 		}
+		s.putTxBatch(built)
+		return net.ErrClosed
 	}
 	return nil
+}
+
+func (s *Session) getTxBatch(n int) [][]byte {
+	if v := s.txBatchPool.Get(); v != nil {
+		b := v.([][]byte)[:0]
+		if cap(b) >= n {
+			return b
+		}
+	}
+	capN := maxSendBatch
+	if n > capN {
+		capN = n
+	}
+	return make([][]byte, 0, capN)
+}
+
+func (s *Session) putTxBatch(b [][]byte) {
+	if cap(b) <= maxSendBatch*2 {
+		clear(b[:cap(b)])
+		s.txBatchPool.Put(b[:0]) //nolint:staticcheck // 复用批切片壳减少热路径分配
+	}
 }
 
 // getTxBuf / putTxBuf 复用发送缓冲。
@@ -443,28 +506,39 @@ func (s *Session) putTxBuf(b []byte) {
 // startTx 启动发送协程（幂等）。
 func (s *Session) startTx() {
 	s.txOnce.Do(func() {
-		s.txCh = make(chan []byte, txQueueDepth)
+		s.txCh = make(chan txItem, txQueueDepth)
 		s.txStop = make(chan struct{})
 		s.txDone = make(chan struct{})
 		go s.txLoop()
 	})
 }
 
-// enqueueTx 把构好的报文交给发送协程。
+// enqueueTx 把单个构好的报文交给发送协程。
 //
 // 返回 false 表示会话正在关闭，调用方负责回收缓冲。
-// 队列满时**阻塞**而不是丢弃：丢弃会让 QUIC 误判为链路丢包。
+// 队列满时**阻塞**而不是丢弃：丢弃会让上层误判为链路丢包。
 func (s *Session) enqueueTx(pkt []byte) bool {
 	s.startTx()
 	select {
-	case s.txCh <- pkt:
+	case s.txCh <- txItem{single: pkt}:
 		return true
 	case <-s.closeCh:
 		return false
 	}
 }
 
-// txLoop 是发送协程：醒来后把队列里已有的报文凑成一批，一次 sendmmsg 发出。
+// enqueueTxBatch 把一整批已构好的报文作为单个元素推入 txCh。
+func (s *Session) enqueueTxBatch(batch [][]byte) bool {
+	s.startTx()
+	select {
+	case s.txCh <- txItem{batch: batch}:
+		return true
+	case <-s.closeCh:
+		return false
+	}
+}
+
+// txLoop 是发送协程：醒来后把队列里已有的单包/整批凑成批次，一次 sendmmsg 发出。
 //
 // 与 Rust `drain_transmits` 一致：每轮最多 maxSendBatch 个，凑不满立即发，
 // 不做任何等待或定时排空——凑批不能引入额外延迟。
@@ -473,34 +547,53 @@ func (s *Session) txLoop() {
 	dst := s.peer.Addr()
 	batch := make([][]byte, 0, maxSendBatch)
 	for {
-		var first []byte
+		var first txItem
 		select {
 		case <-s.txStop:
 			s.flushTx(dst)
 			return
 		case first = <-s.txCh:
 		}
-		batch = append(batch[:0], first)
-		// 非阻塞地再凑一些：队列里有就一起发，没有就立刻发
+		if first.batch != nil {
+			s.sendAndRecycle(first.batch, dst)
+			s.putTxBatch(first.batch)
+			continue
+		}
+		batch = append(batch[:0], first.single)
+		// 非阻塞地再凑一些单包：遇到整批则先发掉手头单包再发整批，严格保序。
 	fill:
 		for len(batch) < maxSendBatch {
 			select {
-			case p := <-s.txCh:
-				batch = append(batch, p)
+			case item := <-s.txCh:
+				if item.batch != nil {
+					s.sendAndRecycle(batch, dst)
+					batch = batch[:0]
+					s.sendAndRecycle(item.batch, dst)
+					s.putTxBatch(item.batch)
+					break fill
+				}
+				batch = append(batch, item.single)
 			default:
 				break fill
 			}
 		}
-		sent, err := s.raw.SendBatch(batch, dst)
-		if sent > 0 {
-			s.pktsSent.Add(uint64(sent))
+		if len(batch) > 0 {
+			s.sendAndRecycle(batch, dst)
+			batch = batch[:0]
 		}
-		if err != nil {
-			s.noteSendError(err)
-		}
-		for _, p := range batch {
-			s.putTxBuf(p)
-		}
+	}
+}
+
+func (s *Session) sendAndRecycle(pkts [][]byte, dst netip.Addr) {
+	sent, err := s.raw.SendBatch(pkts, dst)
+	if sent > 0 {
+		s.pktsSent.Add(uint64(sent))
+	}
+	if err != nil {
+		s.noteSendError(err)
+	}
+	for _, p := range pkts {
+		s.putTxBuf(p)
 	}
 }
 
@@ -509,8 +602,17 @@ func (s *Session) flushTx(dst netip.Addr) {
 	batch := make([][]byte, 0, maxSendBatch)
 	for {
 		select {
-		case p := <-s.txCh:
-			batch = append(batch, p)
+		case item := <-s.txCh:
+			if item.batch != nil {
+				if len(batch) > 0 {
+					s.sendAndRecycle(batch, dst)
+					batch = batch[:0]
+				}
+				s.sendAndRecycle(item.batch, dst)
+				s.putTxBatch(item.batch)
+				continue
+			}
+			batch = append(batch, item.single)
 			if len(batch) < maxSendBatch {
 				continue
 			}
@@ -519,16 +621,7 @@ func (s *Session) flushTx(dst netip.Addr) {
 		if len(batch) == 0 {
 			return
 		}
-		sent, err := s.raw.SendBatch(batch, dst)
-		if sent > 0 {
-			s.pktsSent.Add(uint64(sent))
-		}
-		if err != nil {
-			s.noteSendError(err)
-		}
-		for _, p := range batch {
-			s.putTxBuf(p)
-		}
+		s.sendAndRecycle(batch, dst)
 		batch = batch[:0]
 	}
 }
@@ -549,6 +642,11 @@ func (s *Session) noteSendError(err error) {
 // appendSegmentLocked 把 TLS 记录封装成一个 TCP 段（含 IP 头）。
 // 调用方必须持有 s.mu。对应 Rust `SendCtx::build_datagram` 的报文部分。
 func (s *Session) appendSegmentLocked(dst, payload []byte, flags uint8) []byte {
+	return s.appendSegmentAtLocked(dst, payload, flags, s.clock.TSVal())
+}
+
+// appendSegmentAtLocked 允许调用方在一整批报文内复用同一 tsVal，避免每包调 time.Since。
+func (s *Session) appendSegmentAtLocked(dst, payload []byte, flags uint8, tsVal uint32) []byte {
 	seg := TcpSeg{
 		Seq:   s.seq,
 		Ack:   s.peerSeq,
@@ -558,7 +656,7 @@ func (s *Session) appendSegmentLocked(dst, payload []byte, flags uint8) []byte {
 		// unread 用「已投递但未被 ReadFrom 取走的包数 × 1400」估算，
 		// 与 Rust 事件循环里 `streams.pending + pkt_rx.len()*1400` 同口径。
 		Window:  AdvertisedWindow(len(s.rx) * 1400),
-		TSVal:   s.clock.TSVal(),
+		TSVal:   tsVal,
 		TSecr:   s.clock.PeerTS,
 		Payload: payload,
 	}
@@ -769,6 +867,36 @@ func newRecvSlots() *recvSlots {
 	return r
 }
 
+// framePoolCap 是收包帧缓冲池的固定容量（2048 字节，覆盖标准以太网帧与 802.1Q VLAN）。
+// 超过此长度的偶发 GRO 大帧仍走独立分配且不归还池中，避免把 64KB 缓冲长期滞留在池里。
+const framePoolCap = 2048
+
+var framePool = sync.Pool{
+	New: func() any {
+		return make([]byte, framePoolCap)
+	},
+}
+
+// allocFrameCopy 从对象池取出缓冲并拷贝原始帧；超长帧按需堆分配。
+func allocFrameCopy(src []byte) []byte {
+	n := len(src)
+	if n <= framePoolCap {
+		buf := framePool.Get().([]byte)[:n]
+		copy(buf, src)
+		return buf
+	}
+	buf := make([]byte, n)
+	copy(buf, src)
+	return buf
+}
+
+// recycleFrameBuf 将由 allocFrameCopy 分配的帧缓冲归还对象池（安全忽略 nil 与超长帧）。
+func recycleFrameBuf(b []byte) {
+	if cap(b) == framePoolCap {
+		framePool.Put(b[:framePoolCap]) //nolint:staticcheck // 复用标准帧缓冲减少收包热路径 GC
+	}
+}
+
 // recvResult 是收包协程交给循环的一帧。frame 为 nil 表示这次读取失败。
 //
 // h 是这一帧的注入句柄（见 frameHandle），与 frame 严格配对：
@@ -824,12 +952,12 @@ func (s *Session) recvLoop() {
 				if !budget.acquire(n, s.closeCh) {
 					return
 				}
-				frame = make([]byte, n)
-				copy(frame, scratch[:n])
+				frame = allocFrameCopy(scratch[:n])
 			}
 			select {
 			case frames <- recvResult{frame: frame, err: err, cost: len(frame)}:
 			case <-s.closeCh:
+				recycleFrameBuf(frame)
 				budget.release(len(frame))
 				return
 			}
@@ -872,11 +1000,11 @@ func (s *Session) recvLoop() {
 						if !budget.acquire(sz, s.closeCh) {
 							return
 						}
-						f := make([]byte, sz)
-						copy(f, slots.bufs[i][:sz])
+						f := allocFrameCopy(slots.bufs[i][:sz])
 						select {
 						case frames <- recvResult{frame: f, cost: sz}:
 						case <-s.closeCh:
+							recycleFrameBuf(f)
 							budget.release(sz)
 							return
 						}
@@ -922,6 +1050,7 @@ func (s *Session) recvLoop() {
 		}
 		if len(res.frame) > 0 {
 			s.recvFrame(res.frame)
+			recycleFrameBuf(res.frame)
 		}
 		budget.release(res.cost)
 		// 从 frames 顺序排空已到达的帧（绝不直接读 s.raw，避免乱序）。
@@ -940,6 +1069,7 @@ func (s *Session) drainFrames(frames <-chan recvResult, budget *frameBudget) {
 		select {
 		case res := <-frames:
 			if res.err != nil {
+				recycleFrameBuf(res.frame)
 				budget.release(res.cost)
 				if !s.closed.Load() && !errors.Is(res.err, errSocketClosed) {
 					s.logger.Error("raw recv 失败: ", res.err)
@@ -948,6 +1078,7 @@ func (s *Session) drainFrames(frames <-chan recvResult, budget *frameBudget) {
 			}
 			if len(res.frame) > 0 {
 				s.recvFrame(res.frame)
+				recycleFrameBuf(res.frame)
 			}
 			budget.release(res.cost)
 		default:
@@ -1034,24 +1165,36 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 		return
 	}
 	s.pktsRecv.Add(1)
-	for _, rec := range ParseRecords(p.Payload) {
+	established := s.codec.IsEstablished()
+	ForEachRecord(p.Payload, func(rec TlsRecord) bool {
 		if rec.Type != RecAppData {
-			continue
+			return true
 		}
-		// 首包（服务端方向不会带首包头，但客户端方向会）：
-		// 先尝试 OpenFirst，失败再按后续包解——两个方向的会话共用本函数。
-		plain, ok := s.codec.OpenFirst(rec.Payload)
-		if !ok {
+		var (
+			plain []byte
+			ok    bool
+		)
+		if established {
+			// 稳态直走 Open，避免每包先试一次无意义的 OpenFirst。
 			plain, ok = s.codec.Open(rec.Payload)
+		} else {
+			// 首包阶段（服务端不带首包头，客户端带）：先试 OpenFirst，失败再试 Open。
+			plain, ok = s.codec.OpenFirst(rec.Payload)
+			if !ok {
+				plain, ok = s.codec.Open(rec.Payload)
+			}
+			if ok {
+				s.codec.MarkEstablished()
+				established = true
+			}
 		}
 		if !ok {
-			continue
+			return true
 		}
-		// 能解开对端的包，说明对端已用我们的 authID 找对密钥并鉴权通过。
-		// 由此开始发送不再携带首包头（省 17 字节/包）。
-		s.codec.MarkEstablished()
-		s.deliver(plain)
-	}
+		// Open / OpenFirst 返回的 plain 本身就是独立新分配切片，直接移交所有权免二次拷贝。
+		s.deliverOwned(plain)
+		return true
+	})
 }
 
 // hasPendingACK 返回本会话是否还有尚未确认的数据段（供 Listener 延迟确认集合判定）。
@@ -1062,19 +1205,15 @@ func (s *Session) hasPendingACK() bool {
 	return pending
 }
 
-// flushDelayedACK 在一轮收包结束时判定一次延迟确认（对应 Rust 批末的 `due`）。
+// flushDelayedACK 在一轮收包结束时判定一次延迟确认。
 //
-// 规则与 Rust `client.rs:815` / `server.rs:501` 逐条一致：
-// 累计 2 个数据段立即确认，或距上次确认超过 40ms（真实 Linux 的延迟确认上限）。
-//
-// 第二个分支必须有 `ackPend > 0` 前提：少了它，纯 ACK 帧也会每 40ms
-// 触发一次额外 ACK，抢发送机会并挤占内核队列。
-//
-// 注意判定点：Rust 在「一整批（最多 256 帧）处理完」之后才判一次，
-// 所以高包速率下一批只产生 1 个纯 ACK。逐帧判定会把这 1 个变成 128 个。
+// 规则：累计 8 个数据段立即确认（模拟开启 LRO/GRO 后的现代 Linux 延迟确认），
+// 或距上次确认超过 40ms（真实 Linux 的延迟确认上限）。
+// 当本端正在高速发送数据时，WriteTo/WriteBatch 会清零 ackPend（Piggyback 捎带确认），
+// 这里不会额外发多余纯 ACK；仅在纯接收方向保留双向 ACK 伪装特征。
 func (s *Session) flushDelayedACK() {
 	s.mu.Lock()
-	due := s.ackPend >= 2 ||
+	due := s.ackPend >= 8 ||
 		(s.ackPend > 0 && time.Since(s.lastAck) >= 40*time.Millisecond)
 	s.mu.Unlock()
 	if due {
@@ -1082,17 +1221,18 @@ func (s *Session) flushDelayedACK() {
 	}
 }
 
-// deliver 把解密后的数据报投进 rx（对应 Rust `pkt_tx.blocking_send`）。
-//
-// **阻塞投递，不丢包**：伪造 TCP 之上跑 QUIC，如果在这里丢，quic-go 会以为
-// 包已交付——既不发 ACK 也不重传，只能靠服务端 PTO 盲猜。
-// 队列满时阻塞，背压由内核 socket 缓冲区承担（Rust 完全相同）。
+// deliver 把解密后的数据报拷贝一份投进 rx（保留给外部/借用缓冲调用方）。
 func (s *Session) deliver(payload []byte) {
-	// 必须拷贝：payload 指向接收缓冲，下一轮会被覆盖。
 	buf := make([]byte, len(payload))
 	copy(buf, payload)
+	s.deliverOwned(buf)
+}
+
+// deliverOwned 直接移交独立明文切片的所有权投进 rx，省去每包一次冗余拷贝与堆分配。
+// 调用方必须保证传入后不再读写该切片（Codec.Open / OpenFirst 返回值满足此条件）。
+func (s *Session) deliverOwned(payload []byte) {
 	select {
-	case s.rx <- buf:
+	case s.rx <- payload:
 	case <-s.closeCh:
 		// 会话已关闭：直接丢弃，不阻塞退出
 	}
