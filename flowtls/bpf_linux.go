@@ -4,14 +4,16 @@ package flowtls
 
 // 本文件在 Linux 上通过 SO_ATTACH_FILTER 把经典 BPF 字节码挂载到 AF_PACKET fd。
 //
-// 为什么直接用 syscall.Syscall6(SYS_SETSOCKOPT) + syscall.SockFprog：
-//   - 标准库 syscall 已内置 SockFilter / SockFprog，无需引入 golang.org/x/sys
-//     （AGENTS 约束 10）。
-//   - 挂载失败只记 Warn 不阻断建连：上层仍有完整端口/四元组过滤兜底，保证在
-//     受限容器或极老内核上也能降级正常工作。
+// 为什么用 syscall.SetsockoptString 而不是直接调 syscall.SYS_SETSOCKOPT：
+//   - linux/386 上 Go 标准库 syscall 不导出 SYS_SETSOCKOPT（32 位 x86 走 socketcall），
+//     直接引用会导致 linux/386 与 linux/386/softfloat 交叉编译失败；
+//   - syscall.SetsockoptString 在全部 Linux 架构（含 386/s390x/mips/arm/arm64/amd64）
+//     上统一封装了 setsockopt/socketcall 细节，且不引入 golang.org/x/sys（AGENTS 约束 10）。
+//   - 挂载失败只记 Warn 不阻断建连：上层仍有完整端口/四元组过滤兜底。
 
 import (
 	"os"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -51,17 +53,12 @@ func attachBPF(fd int, insns []bpfInsn) error {
 		Len:    uint16(len(filters)),
 		Filter: &filters[0],
 	}
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_SETSOCKOPT,
-		uintptr(fd),
-		uintptr(syscall.SOL_SOCKET),
-		uintptr(syscall.SO_ATTACH_FILTER),
-		uintptr(unsafe.Pointer(&prog)),
-		unsafe.Sizeof(prog),
-		0,
-	)
-	if errno != 0 {
-		return os.NewSyscallError("setsockopt SO_ATTACH_FILTER", errno)
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(&prog)), unsafe.Sizeof(prog))
+	err := syscall.SetsockoptString(fd, syscall.SOL_SOCKET, syscall.SO_ATTACH_FILTER, string(raw))
+	// 确保 filters 在 setsockopt 内核读取完之前不会被 GC 回收。
+	runtime.KeepAlive(filters)
+	if err != nil {
+		return os.NewSyscallError("setsockopt SO_ATTACH_FILTER", err)
 	}
 	return nil
 }
