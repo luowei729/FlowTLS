@@ -1124,6 +1124,7 @@ curl -k https://<server>:8443/
 | rev.34 | AF_PACKET 内核 cBPF 过滤（`recvFD` 过滤非目标端口与 `PACKET_OUTGOING`，`sendFD` 挂 `RET 0` 消除 32MB `Rmem` 积压）+ 默认开启 `recvmmsg` + 收发零拷贝/对象池 + `txCh` 整批交接 + ACK Piggyback 清零 + `sum16` 8 字节展开（MTU 保持 1200B 不变） | 单核 100MB 实测吞吐 +39.0%（280→389 Mbps）、CPU -28.0%；无 wire format 变更，与 rev.33 完全互通（2026-12-25） |
 | rev.35 | 含 UDP DATAGRAM 条带尾部 FEC 置信度由 `0.97` 提升至 `0.999` 并启用安全余量（纯 TCP 条带不变） | 10%~50% 物理丢包下 700B 游戏 UDP 包实测 99%~100% 到达；无 wire format 变更（2026-12-25） |
 | rev.36 | 游戏 UDP 尾部 FEC 时间交织抗突发连丢（前 2 修复符号立即发，第 3 个起按 2ms 间隔非阻塞错开发出）+ `relay.sh` 自动放行 Docker `DOCKER-USER` | 15% 丢包 + 5ms 突发黑洞实测 80/80 到达（0.0% 残余丢包）；无 wire format 变更（2026-12-25） |
+| rev.37 | 内层核心同步升级至 `AFK-in-RL/tsubasa v312.25`（`cc/fec/near/stream`、`aside.go` 异步批发送流水线、`brief.go` 游戏 UDP/旁路短条带、`haste.go`、新 SIMD FEC） | 启用 `Reads312` 需两端同步升级；外层 wire v3 不变；游戏 10% 丢包与 5ms 突发黑洞均 0.0% 残余丢包（2026-12-26） |
 
 ### 已确立的诊断判据（下次直接照用）
 

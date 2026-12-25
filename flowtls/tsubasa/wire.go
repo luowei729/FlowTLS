@@ -152,9 +152,9 @@ func newWireTransport(opts wireTransportOptions) *wireTransport {
 		reserve = rl.Reserve
 	}
 
-	var keepalive time.Duration
+	var keepalive func() time.Duration
 	if opts.Client {
-		keepalive = defaultClientKeepalive
+		keepalive = func() time.Duration { return defaultClientKeepalive }
 	}
 
 	wt.sc = rstream.New(rstream.Config{
@@ -162,8 +162,10 @@ func newWireTransport(opts wireTransportOptions) *wireTransport {
 		Send:         wt.sendOne,
 		SendBatch:    wt.sendBatch,
 		Overhead:     wireHeaderLen + outerWireOverhead,
-		Path:         func() *cc.Estimator { return wt.est },
+		Paths:        rstream.OnePath(wt.est),
 		Reporting:    wt.requestReport,
+		Reads312:     func() bool { return true },
+		Reads310:     func() bool { return true },
 		MaxPacket:    wt.maxStreamPacket,
 		StreamWindow: defaultStreamWindow,
 		ConnWindow:   defaultConnWindow,
@@ -189,7 +191,7 @@ func newWireTransport(opts wireTransportOptions) *wireTransport {
 }
 
 // requestReport 由 stream.Conn 在即将发 ACK/Report 前调用，标记需要顺路捎带路径报告。
-func (wt *wireTransport) requestReport(_ bool) {
+func (wt *wireTransport) requestReport(_ uint8, _ bool) {
 	wt.rxMu.Lock()
 	if wt.rxPkts > 0 {
 		wt.reportPending = true
@@ -314,8 +316,8 @@ func (wt *wireTransport) buildWirePacket(payload []byte, filler bool) []byte {
 	return pkt
 }
 
-// sendOne 发送单个 stream 包。
-func (wt *wireTransport) sendOne(p []byte, filler bool) error {
+// sendOne 发送单个 stream 包（单路径固定忽略 path）。
+func (wt *wireTransport) sendOne(_ uint8, p []byte, filler bool) error {
 	pkt := wt.buildWirePacket(p, filler)
 	_, err := wt.session.WriteTo(pkt, wt.session.RemoteAddr())
 	wt.putWireBuf(pkt)
@@ -323,7 +325,7 @@ func (wt *wireTransport) sendOne(p []byte, filler bool) error {
 }
 
 // sendBatch 批量发送一组 stream 包，直通 flowtls.Session.WriteBatch -> sendmmsg。
-func (wt *wireTransport) sendBatch(pkts [][]byte, filler []bool) error {
+func (wt *wireTransport) sendBatch(_ uint8, pkts [][]byte, filler []bool) error {
 	if len(pkts) == 0 {
 		return nil
 	}
@@ -482,7 +484,7 @@ func (wt *wireTransport) statsLoop() {
 			}
 			st := wt.sc.Stats()
 			view := wt.est.View()
-			lossPct := int(wt.sc.PacketLoss()*100 + 0.5)
+			lossPct := int(st.PacketLoss*100 + 0.5)
 			if l, ok := wt.est.Loss(); ok && int(l*100+0.5) > lossPct {
 				lossPct = int(l*100 + 0.5)
 			}

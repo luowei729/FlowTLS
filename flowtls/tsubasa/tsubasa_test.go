@@ -130,8 +130,8 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 		}
 		wt.sc = rstream.New(rstream.Config{
 			Client: isClient,
-			Send:   func(p []byte, filler bool) error { return ep.send(wt.buildWirePacket(p, filler)) },
-			SendBatch: func(pkts [][]byte, filler []bool) error {
+			Send:   func(_ uint8, p []byte, filler bool) error { return ep.send(wt.buildWirePacket(p, filler)) },
+			SendBatch: func(_ uint8, pkts [][]byte, filler []bool) error {
 				for i, p := range pkts {
 					f := i < len(filler) && filler[i]
 					if err := ep.send(wt.buildWirePacket(p, f)); err != nil {
@@ -141,8 +141,10 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 				return nil
 			},
 			Overhead:     wireHeaderLen + outerWireOverhead,
-			Path:         func() *cc.Estimator { return wt.est },
+			Paths:        rstream.OnePath(wt.est),
 			Reporting:    wt.requestReport,
+			Reads312:     func() bool { return true },
+			Reads310:     func() bool { return true },
 			MaxPacket:    wt.maxStreamPacket,
 			StreamWindow: defaultStreamWindow,
 			ConnWindow:   defaultConnWindow,
@@ -150,7 +152,7 @@ func newTestConnPair(t *testing.T, lossRate float64, delay time.Duration) (*Conn
 			MaxStreams:   1024,
 			TailRepair:   true,
 			IdleTimeout:  defaultIdleTimeout,
-			Keepalive:    defaultClientKeepalive,
+			Keepalive:    func() time.Duration { return defaultClientKeepalive },
 		})
 
 		// 直接复用生产的 handleIncomingPacket 逻辑，确保测试与生产完全一致。
@@ -429,10 +431,12 @@ func TestClientAutoClosesWhenPeerGone(t *testing.T) {
 	}
 	wt.sc = rstream.New(rstream.Config{
 		Client:       true,
-		Send:         func(p []byte, filler bool) error { _ = wt.buildWirePacket(p, filler); return nil },
+		Send:         func(_ uint8, p []byte, filler bool) error { _ = wt.buildWirePacket(p, filler); return nil },
 		Overhead:     wireHeaderLen + outerWireOverhead,
-		Path:         func() *cc.Estimator { return wt.est },
+		Paths:        rstream.OnePath(wt.est),
 		Reporting:    wt.requestReport,
+		Reads312:     func() bool { return true },
+		Reads310:     func() bool { return true },
 		MaxPacket:    wt.maxStreamPacket,
 		StreamWindow: defaultStreamWindow,
 		ConnWindow:   defaultConnWindow,
@@ -440,7 +444,7 @@ func TestClientAutoClosesWhenPeerGone(t *testing.T) {
 		MaxStreams:   1024,
 		TailRepair:   true,
 		IdleTimeout:  defaultIdleTimeout,
-		Keepalive:    defaultClientKeepalive,
+		Keepalive:    func() time.Duration { return defaultClientKeepalive },
 	})
 	close(wt.rxDone)
 	go wt.statsLoop()
@@ -686,7 +690,7 @@ func TestUDPGameBurstLossInterleaving(t *testing.T) {
 			rxDone:    make(chan struct{}),
 			statsDone: make(chan struct{}),
 		}
-		sendPkt := func(p []byte, filler bool) error {
+		sendPkt := func(_ uint8, p []byte, filler bool) error {
 			pkt := wt.buildWirePacket(p, filler)
 			if blackout && inBlackout() {
 				return nil // 模拟 5ms 连续突发全丢
@@ -696,18 +700,20 @@ func TestUDPGameBurstLossInterleaving(t *testing.T) {
 		wt.sc = rstream.New(rstream.Config{
 			Client: isClient,
 			Send:   sendPkt,
-			SendBatch: func(pkts [][]byte, filler []bool) error {
+			SendBatch: func(path uint8, pkts [][]byte, filler []bool) error {
 				for i, p := range pkts {
 					f := i < len(filler) && filler[i]
-					if err := sendPkt(p, f); err != nil {
+					if err := sendPkt(path, p, f); err != nil {
 						return err
 					}
 				}
 				return nil
 			},
 			Overhead:     wireHeaderLen + outerWireOverhead,
-			Path:         func() *cc.Estimator { return wt.est },
+			Paths:        rstream.OnePath(wt.est),
 			Reporting:    wt.requestReport,
+			Reads312:     func() bool { return true },
+			Reads310:     func() bool { return true },
 			MaxPacket:    wt.maxStreamPacket,
 			StreamWindow: defaultStreamWindow,
 			ConnWindow:   defaultConnWindow,
@@ -715,7 +721,7 @@ func TestUDPGameBurstLossInterleaving(t *testing.T) {
 			MaxStreams:   1024,
 			TailRepair:   true,
 			IdleTimeout:  defaultIdleTimeout,
-			Keepalive:    defaultClientKeepalive,
+			Keepalive:    func() time.Duration { return defaultClientKeepalive },
 		})
 		go func() {
 			defer close(wt.rxDone)

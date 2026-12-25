@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## 2026-12-26 07:36 (北京时间) — 1.14.4-rev.37
+
+### 升级：内层核心适配 `AFK-in-RL/tsubasa v312.25`
+
+**破坏性升级（内层启用 `Reads312` 新帧格式，需客户端与服务端同步升级）**；外层 FakeTCP + AES-128-GCM wire format v3 未变（`docs/interop_check.sh` 冻结向量门禁 PASS）。
+
+### 改动
+
+- **`flowtls/tsubasa/internal/{cc,fec,near,stream}`**：
+  - 完整同步上游 `tsubasa v312.25` 核心引擎，引入纯标准库子包 `internal/near`（不新增外部依赖，兼容 Go 1.25.5 全 9 平台交叉编译）；
+  - 核心提升（上游实测）：高延迟丢包大下载提速至 ~2×、服务端每 GB CPU 耗时降 29%、并发下载旁路网页延迟腰斩（176ms→80ms）、10%/30%/50% 双向丢包下游戏 UDP 延迟稳在 62ms（`brief.go` 独立短条带 + `haste.go` 突发速率学习）、FEC 整包编码与 SIMD 重建（新增 `sum256_amd64.s` / `kernel_ssse3_amd64.s`）提速 2%~18%、以及 `aside.go` 异步批量发送流水线。
+- **`flowtls/tsubasa/wire.go`、`flowtls/tsubasa/tsubasa_test.go`**：
+  - 适配 `stream.Config` 新签名：`Send(path, p, filler)`、`SendBatch(path, pkts, filler)`、`Paths: rstream.OnePath(wt.est)`、`Reporting(path, again)`、`Keepalive: func() time.Duration`，并开启 `Reads312` / `Reads310`；
+  - `statsLoop` 改读 `st.PacketLoss`（替代已移除的 `wt.sc.PacketLoss()`）。
+
+### 验证
+
+- `TestUDPGameDatagramHighLossFECRecovery`（10% 物理丢包 100 包）：**100/100（残余丢包 0.0%）**；
+- `TestUDPGameBurstLossInterleaving`（15% 丢包 + 每 60ms 5ms 突发黑洞 80 包）：**80/80（残余丢包 0.0%）**；
+- `docs/interop_check.sh`、`docs/leak_check.sh`、`make platforms` + `linux/386`（9 平台）：**全部 PASS**；
+- 本机单核（`taskset -c 0`）100MB 0 丢包回环压测：中位数 **45.8 MB/s（367 Mbps）**，服务端 CPU **19.50 ms/MB**。
+
 ## 2026-12-25 19:45 (北京时间) — 1.14.4-rev.36
 
 ### 优化：游戏 UDP（DATAGRAM）尾部 FEC 时间交织抗突发连丢

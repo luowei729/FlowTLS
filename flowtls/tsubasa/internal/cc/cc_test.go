@@ -381,7 +381,7 @@ func TestTheWaysOutOfOneSessionsPathsCanBeCompared(t *testing.T) {
 	a, b := newPath(), newPath()
 	a.e, b.e = NewAt(zero), NewAt(zero)
 	b.base = zero // b begins to send later: its estimator's zero is still the session's
-	if _, ok := a.e.Out(); ok {
+	if _, _, ok := a.e.Out(); ok {
 		t.Fatal("a way out measured before any report")
 	}
 	for i := 1; i <= 5; i++ {
@@ -391,17 +391,54 @@ func TestTheWaysOutOfOneSessionsPathsCanBeCompared(t *testing.T) {
 		b.send(uint64(i), 1000, at+3*time.Second)
 		b.ack(uint64(i), 30*msec, 0, 70*msec)
 	}
-	outA, okA := a.e.Out()
-	outB, okB := b.e.Out()
-	if !okA || !okB || outA-outB != 30*msec {
+	outA, mostA, okA := a.e.Out()
+	outB, mostB, okB := b.e.Out()
+	if !okA || !okB || outA-outB != 30*msec || mostA != outA || mostB != outB {
 		t.Fatalf("the ways out differ by %v (measured %v, %v), want 30ms", outA-outB, okA, okB)
 	}
 	if a.e.MinRTT() != 80*msec || b.e.MinRTT() != 100*msec {
 		t.Fatalf("round trips %v and %v, want 80ms and 100ms", a.e.MinRTT(), b.e.MinRTT())
 	}
+	a.send(6, 1000, 60*msec)
+	a.ack(6, 95*msec, 0, 20*msec)
+	if least, most, _ := a.e.Out(); least != outA || most != outA+35*msec {
+		t.Fatalf("after a packet 35 ms slower the way out is %v to %v past what it was", least-outA, most-outA)
+	}
 	b.e.Reset()
-	if _, ok := b.e.Out(); ok || b.e.MinRTT() != 0 {
+	if _, _, ok := b.e.Out(); ok || b.e.MinRTT() != 0 {
 		t.Fatal("a path whose flow was exchanged still has the old one's measures")
+	}
+}
+
+// What a sender loses by sending more than a path passes, to find its rate, is
+// not the path's to answer for; what it loses with less to send is.
+func TestWhatIsLostFindingTheRateIsNotThePaths(t *testing.T) {
+	p := newPath()
+	p.e.Offer(1<<20, p.base)
+	var every2nd []uint64
+	for i := uint64(1); i <= 200; i++ {
+		p.send(i, 1200, time.Duration(i)*100*time.Microsecond)
+		if i%2 == 0 && i < 200 {
+			every2nd = append(every2nd, i)
+		}
+	}
+	p.ack(200, 30*msec, 0, 30*msec, every2nd...)
+	if loss, _ := p.e.Loss(); loss < 0.45 {
+		t.Fatalf("half was lost, and Loss says %.2f", loss)
+	}
+	if loss, n := p.e.OwnLoss(); n > 1 { // the first went with nothing before it
+		t.Fatalf("%.0f packets of a start count as the path's, %.2f of them lost", n, loss)
+	}
+	for i := uint64(201); i <= 600; i++ {
+		at := time.Duration(i) * 10 * msec
+		p.e.Offer(0, p.base.Add(at))
+		p.send(i, 1200, at)
+		if i%4 != 0 {
+			p.ack(i, 30*msec, 0, 30*msec)
+		}
+	}
+	if loss, n := p.e.OwnLoss(); n < 200 || math.Abs(loss-0.25) > 0.02 {
+		t.Fatalf("a quarter was lost of what had nothing behind it, and OwnLoss says %.2f of %.0f", loss, n)
 	}
 }
 
@@ -468,5 +505,17 @@ func TestLossFromAMarkIsOfWhatWasSentAfterIt(t *testing.T) {
 	p.e.Reset()
 	if _, n := p.e.LossSince(5); n != 0 {
 		t.Errorf("%.0f packets counted since a mark, after Reset", n)
+	}
+}
+
+// The first round trip measured takes the place of the one the account began with, which
+// may have been a lost datagram's.
+func TestAMeasuredRoundTripTakesTheSeedsPlace(t *testing.T) {
+	e, at := New(), time.Now()
+	e.Seed(900 * time.Millisecond)
+	e.OnSend(1, 1000, at, false)
+	e.OnAck(Ack{Ctr: 1, Number: 1, Packets: 1, Bytes: 1000, RecvAt: time.Hour}, at.Add(60*time.Millisecond))
+	if v := e.View(); v.SRTT != 60*time.Millisecond {
+		t.Fatalf("a round trip of 60 ms was measured, and it goes by %v", v.SRTT)
 	}
 }

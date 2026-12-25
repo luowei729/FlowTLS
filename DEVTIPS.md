@@ -6,6 +6,16 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 197. 同步适配 `tsubasa v312.25` 核心的接口变化与兼容说明（2026-12-26 07:35 北京时间）
+
+升级 `flowtls/tsubasa/internal/{cc,fec,near,stream}` 至上游 `v312.25`（上游 `go.mod` 虽写 `go 1.27.5`，但 `cc/fec/near/stream` 四个子包在 Go 1.25.5 下零语法改造即可全平台编译通过）。
+
+- **接口变化**：
+  1. `stream.Config` 为支持多路径，将 `Send` / `SendBatch` / `Reporting` 增加了 `path uint8` 首参，`Path` 改为 `Paths: rstream.OnePath(wt.est)`，`Keepalive` 改为 `func() time.Duration`；
+  2. 新增 `Reads312` / `Reads310` 能力开关；开启 `Reads312` 可启用 312 紧凑帧格式、整包 FEC 编码及 UDP DATAGRAM 独立短条带（`brief.go`），**需客户端与服务端同步升级**；
+  3. `stream.Conn.PacketLoss()` 方法已移除，改为直接读取 `st := wt.sc.Stats(); st.PacketLoss`。
+- **与之前自定义游戏 UDP 改动的收敛**：上游 `v312.25` 原生实现了游戏 UDP 独立短条带（`brief.go`）与突发速率学习（`haste.go`），在原有两个游戏回归测试（10% 丢包与 15% 丢包+5ms 突发黑洞）中均直接跑出 **0.0% 残余丢包**，无需再维护本地分叉补丁。
+
 ## 196. 晚高峰上行突发连丢（Burst Loss）导致游戏输出丢包 3% 的时间交织 FEC 优化（2026-12-25 19:42 北京时间）
 
 rev.35 将游戏 UDP 尾部 FEC 提升到 99.9% 后，在 15%~17% 下行丢包下游戏输入丢包已降为 0%（Ping 82ms），但晚高峰家宽上行方向仍偶见 3% 输出丢包。

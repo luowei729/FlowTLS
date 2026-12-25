@@ -13,16 +13,15 @@ import (
 // Datagrams go on a stream as RFC 9221's do on a QUIC connection, and as
 // RFC 9298 carries UDP: the stream is opened to "udp:host:port" -- its far end
 // keeps a UDP socket to there -- and what goes between them is datagrams on
-// it. A datagram goes in one packet, once. It is not sent again when lost: the
-// application that sent it (a call, a game, QUIC with its own recovery) wants
-// what is new, not what is late. But the packet it went in is one the
-// connection's congestion controller and pacing count, as any other -- the
-// datagrams and the streams share the path rather than fight over it -- and
-// one a round of tail repairs covers, so that one lost at the end of a burst
-// is rebuilt within the round trip. Datagrams wait to go a short while only:
-// past datagramMaxAge, or with the queue full, the oldest are dropped, which
-// tells a sender with congestion control of its own (QUIC) to slow down, as a
-// short queue in a router would.
+// it. A datagram goes in one packet, which the connection's rate control
+// counts as any other: the datagrams and the streams share the path rather
+// than fight over it. One that is lost is rebuilt from repairs, or asked for
+// while it is of use (brief.go); to a peer that does not read stripes of
+// datagrams it goes once, in a stripe with whatever else goes, and is
+// rebuilt from that stripe's repairs or not at all. Datagrams wait to go a
+// short while only: past datagramMaxAge, or with the queue full, the oldest
+// are dropped, which tells a sender with congestion control of its own (QUIC)
+// to slow down, as a short queue in a router would.
 
 // ErrDatagramTooLarge is SendDatagram's for a datagram no packet can hold.
 var ErrDatagramTooLarge = errors.New("stream: datagram too large for a packet")
@@ -71,6 +70,7 @@ func (s *Stream) SendDatagram(p []byte) error {
 		c.dgDropped++
 	}
 	c.dgOut = append(c.dgOut, outDatagram{s, append([]byte(nil), p...), time.Now()})
+	c.dgWait.Store(true)
 	c.mu.Unlock()
 	c.signal()
 	return nil
@@ -124,6 +124,9 @@ func (s *Stream) pushDatagram(p []byte) (overrun bool) {
 // datagramHead is the room the oldest queued datagram takes in a packet, 0
 // with none queued. The caller does not hold c.mu.
 func (c *Conn) datagramHead() int {
+	if !c.dgWait.Load() {
+		return 0
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.dgOut) == 0 {
@@ -146,15 +149,16 @@ func uvLen(v uint64) int {
 // dropping those too old to be of use and any no packet can hold. The caller
 // does not hold c.mu.
 func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
+	if !c.dgWait.Load() {
+		return b, frames // every packet built comes by here
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.dgOut) == 0 {
-		return b, frames // every packet built comes by here: no clock read for none
-	}
 	now := time.Now()
 	for len(c.dgOut) > 0 {
 		d := c.dgOut[0]
 		if now.Sub(d.at) > datagramMaxAge {
+			c.crowded = now
 			c.dgOut[0] = outDatagram{}
 			c.dgOut = c.dgOut[1:]
 			c.dgDropped++
@@ -172,11 +176,15 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 			break // the next packet
 		}
 		b = nb
+		if now.Sub(d.at) > briefSpan {
+			c.crowded = now
+		}
 		frames = append(frames, sentFrame{typ: fDatagram, id: d.s.id})
 		c.dgOut[0] = outDatagram{}
 		c.dgOut = c.dgOut[1:]
 		c.dgSent++
 		c.newData = true
 	}
+	c.dgWait.Store(len(c.dgOut) > 0)
 	return b, frames
 }
