@@ -1386,7 +1386,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	b = binary.AppendUvarint(binary.AppendUvarint(b, pn), pn-mark)
 	var frames []sentFrame
 	var of *stripe // the stripe this packet is of, if it turns out to carry something
-	isMember, must := false, false
+	isMember, must, hasDG := false, false, false
 	if rep != nil {
 		b = appendRepair(b, rep.first, rep.span, rep.k, seed, sym)
 		frames = append(frames, sentFrame{typ: fRepair})
@@ -1396,7 +1396,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 			b = append(b, fPing)
 			frames = append(frames, sentFrame{typ: fPing})
 		}
-		if isMember, must = member(frames); isMember {
+		if isMember, must, hasDG = member(frames); isMember {
 			// It says, last of all, which stripe it is of and where in it.
 			var index int
 			of, index = c.stripeFor(pn, now)
@@ -1443,7 +1443,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		rep.repFly++
 		c.repairsSent++
 	} else if isMember {
-		c.stripeAdd(of, p, b[own:], must)
+		c.stripeAdd(of, p, b[own:], must, hasDG)
 	}
 	c.unacked = append(c.unacked, p)
 	c.listed += len(b)

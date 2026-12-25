@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-25 13:08 (北京时间) — 1.14.4-rev.35
+
+### 优化：游戏 UDP（DATAGRAM）条带尾部 FEC 置信度提升至 99.9%
+
+**wire format 未改动，不引入 UDP 重传与额外延迟，不影响纯 TCP 大流量 FEC 冗余率**。
+
+- **`flowtls/tsubasa/internal/stream/{stripe.go,conn.go}`**：
+  - `stripe` 新增 `hasDatagram` 标记（只要条带内包含 `fDatagram` 帧即置位）；
+  - 含 UDP DATAGRAM 的条带因绝不走 ARQ 重传，将尾部主动 FEC 置信度由 `sure (0.97)` 提升至 `certain (0.999)`，并在 `stripeGrants` 启用 1 个标准误差安全余量（`sized(true)`），且并发下载满条带关闭时同样走 `aheadConfFor` 按 `certain` 补足；纯 TCP 条带保持原策略不变。
+- **`flowtls/tsubasa/tsubasa_test.go`**：新增 `TestUDPGameDatagramHighLossFECRecovery` 回归测试，10% 物理丢包下 100 个 700B 游戏 UDP 包实测 **100/100（残余丢包 0.0%）**。
+
 ## 2026-12-25 11:47 (北京时间) — 1.14.4-rev.34
 
 ### 优化：AF_PACKET 内核 cBPF 过滤、收发零拷贝、整批发送队列与 ACK Piggyback

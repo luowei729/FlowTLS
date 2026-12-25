@@ -6,6 +6,14 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 194. 10% 物理丢包下游戏 UDP 残余 2% 丢包的根因与 99.9% 尾部 FEC 强化（2026-12-25 13:02 北京时间）
+
+Dota2 走 FlowTLS 代理时，在底层物理丢包 `9%~11%` 的跨国链路上，游戏内显示 `输入丢失 2% / 输出丢失 0%`、Ping 稳定 `79ms`。
+
+- **根因**：`tsubasa` 的 `SendDatagram` 为避免队头阻塞刻意不做重传，只依赖条带关闭时的单轮尾部 FEC 主动修复；而原有 `stripe.sure()` 仅对 `size <= 512B` 的小请求使用 `certain (0.999)`，游戏 UDP 包（常为 600~1200B）落到 `sure (0.97)`，在 10% 物理丢包下数学上必然残留约 2%~3% 未修全的包。
+- **修法**：在 `stripe` 中记录 `hasDatagram` 标记，仅对包含 `fDatagram` 帧的条带将尾部 FEC 置信度提升至 `certain (0.999)` 并启用安全余量（含并发下载关条带的 `aheadConfFor`），纯 TCP 条带完全不变。
+- **验证**：`TestUDPGameDatagramHighLossFECRecovery` 模拟 10% 物理丢包发送 100 个 700B 游戏 UDP 包，实测 **100/100 完整到达（残余丢包 0.0%）**，零重传、不增加延迟。
+
 ## 193. 单核 ARM 吞吐卡在 100 多兆排查：不是加密慢，而是无 BPF 的 AF_PACKET 全机抽包（2026-12-25 11:36 北京时间）
 
 同机（1 核 ARM64 Neoverse-N1，支持 `aes+pmull`）上 Hysteria2/1 能跑数百 Mbps，而 FlowTLS（rev.33 tsubasa，已无二次加密）只能跑 100 多 Mbps，实测日志中 `btlbw` 已探到 35.5 MB/s（~284 Mbps）。

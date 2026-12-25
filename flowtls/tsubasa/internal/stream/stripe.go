@@ -302,11 +302,12 @@ type stripe struct {
 	// through a limiter had lost -- thousands of packets, at a measured loss
 	// of three in four -- were still going seconds later at four to each
 	// symbol missing, on a path that by then lost one packet in twenty.)
-	aim    float64
-	ahead  bool
-	poke   int  // repairs to go whatever the chances: to prompt the peer, or as probes
-	queued bool // in the connection's queue of stripes to supply
-	tail   bool // supplied when the sender stopped: its repairs are not held to the window
+	aim         float64
+	ahead       bool
+	poke        int  // repairs to go whatever the chances: to prompt the peer, or as probes
+	queued      bool // in the connection's queue of stripes to supply
+	tail        bool // supplied when the sender stopped: its repairs are not held to the window
+	hasDatagram bool // 条带内包含 UDP DATAGRAM：只靠单轮尾部 FEC 保护且不重传，需提升至 certain(0.999) 置信度
 
 	burstRate float64 // the rate of the short burst it went in, if it did: its repairs go as fast
 }
@@ -374,7 +375,7 @@ func (c *Conn) markTimer(now time.Time) {
 func (c *Conn) stripeFor(pn uint64, now time.Time) (*stripe, int) {
 	s := c.open
 	if s != nil && (pn-s.first >= maxStripeSpan || len(s.members) >= stripeMax) {
-		c.stripeClose(s, now, c.aheadConf())
+		c.stripeClose(s, now, c.aheadConfFor(s))
 		s = nil
 	}
 	if s == nil {
@@ -383,22 +384,26 @@ func (c *Conn) stripeFor(pn uint64, now time.Time) (*stripe, int) {
 	return s, len(s.members)
 }
 
-// member says whether a packet with these frames is of a stripe, and whether
-// something in it has to arrive: one that carries nothing but a ping is of
-// none, and datagrams need not arrive.
-func member(frames []sentFrame) (is, must bool) {
+// member says whether a packet with these frames is of a stripe, whether
+// something in it has to arrive, and whether it carries a UDP datagram:
+// one that carries nothing but a ping is of none, and datagrams need not arrive.
+func member(frames []sentFrame) (is, must, hasDG bool) {
 	for _, f := range frames {
 		if f.typ != fPing {
 			is = true
-			must = must || f.typ != fDatagram
+			if f.typ == fDatagram {
+				hasDG = true
+			} else {
+				must = true
+			}
 		}
 	}
-	return is, must
+	return is, must, hasDG
 }
 
 // stripeAdd puts a packet just built, b, in the stripe stripeFor gave for
 // it, opening one if there was none.
-func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
+func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must, hasDG bool) {
 	if s == nil {
 		s = &stripe{first: p.pn}
 		c.stripes = append(c.stripes, s)
@@ -414,6 +419,10 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
 	s.fly++
 	if must {
 		s.must++
+	}
+	if hasDG {
+		// 标记该条带承载了不可重传的 UDP DATAGRAM，后续尾部 FEC 按 99.9% 置信度保护。
+		s.hasDatagram = true
 	}
 	if c.burstLeft > 0 {
 		s.burstRate = c.burstRate
@@ -432,8 +441,18 @@ func (c *Conn) stripeSize() int {
 // follow its last packet.
 func (c *Conn) stripeFull(now time.Time) {
 	if s := c.open; s != nil && (len(s.members) >= c.stripeSize() || c.pn+1-s.first >= maxStripeSpan) {
-		c.stripeClose(s, now, c.aheadConf())
+		c.stripeClose(s, now, c.aheadConfFor(s))
 	}
+}
+
+// aheadConfFor 返回条带关闭时的主动尾部 FEC 置信度：
+//   - 含 UDP DATAGRAM 的条带因绝不重传，统一采用 certain(0.999) 避免游戏丢包；
+//   - 纯 TCP 条带保持原策略（应用受限时 sure=0.97，大流量满载时 bulk）。
+func (c *Conn) aheadConfFor(s *stripe) float64 {
+	if s != nil && s.hasDatagram {
+		return certain
+	}
+	return c.aheadConf()
 }
 
 // aheadConf is the chance to which a stripe closing now is supplied ahead of
@@ -525,7 +544,7 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 		if s.ahead {
 			srcs = s.fly
 		}
-		p := c.sizing().sized(s.tail || s.size <= small)
+		p := c.sizing().sized(s.tail || s.size <= small || s.hasDatagram)
 		if s.aim < sure && c.pv.LossKnown {
 			// As likely as not, the repairs the path's loss will make
 			// necessary: the loss the path has whatever is sent, as the rate
@@ -606,8 +625,10 @@ func (c *Conn) stripeReview(s *stripe, now time.Time) {
 }
 
 // sure is the chance to which a stripe is supplied when it is made sure of.
+// 含 UDP DATAGRAM 的条带因不走 ARQ 重传，与小请求一样提升到 certain(0.999)，
+// 将 10% 物理丢包下的游戏残余丢包率从 ~2-3% 压低到千分之一量级。
 func (s *stripe) sure() float64 {
-	if s.size <= small {
+	if s.size <= small || s.hasDatagram {
 		return certain
 	}
 	return sure
@@ -738,7 +759,7 @@ func (c *Conn) quietTimer(now time.Time) {
 	}
 	if c.quietHeld {
 		if open != nil {
-			c.stripeAhead(open, c.aheadConf())
+			c.stripeAhead(open, c.aheadConfFor(open))
 			open.tail = true
 		}
 		return

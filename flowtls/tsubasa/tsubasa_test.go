@@ -585,3 +585,81 @@ func TestUDPFullConeMultiTargetAndFragmentation(t *testing.T) {
 		t.Fatal("Close() 后 SetReadDeadline 不应创建残留定时器")
 	}
 }
+
+// TestUDPGameDatagramHighLossFECRecovery 模拟 10% 物理丢包链路上持续发送游戏 UDP 包
+// （每包 700B，大于 small=512B 阈值），验证含 DATAGRAM 条带提升至 certain(0.999) 后，
+// 无需重传即可通过 0-RTT 尾部 FEC 将游戏到达率拉到 >= 98%（残余丢包 <= 2%）。
+func TestUDPGameDatagramHighLossFECRecovery(t *testing.T) {
+	// 10% 随机丢包、20ms 单向延迟（RTT=40ms）。
+	cli, srv := newTestConnPair(t, 0.10, 20*time.Millisecond)
+	defer cli.Close()
+	defer srv.Close()
+
+	// 先通过一条短 TCP 流预热路径丢包率估计（让 cc.Estimator 测出 ~10% 丢包）。
+	warmDone := make(chan error, 1)
+	go func() {
+		sc, err := srv.AcceptStream(context.Background())
+		if err != nil {
+			warmDone <- err
+			return
+		}
+		defer sc.Close()
+		_, err = io.Copy(io.Discard, sc)
+		warmDone <- err
+	}()
+	wsc, err := cli.OpenStream("203.0.113.10:443")
+	if err != nil {
+		t.Fatalf("OpenStream warmup: %v", err)
+	}
+	warmBuf := make([]byte, 64*1024)
+	if _, err := wsc.Write(warmBuf); err != nil {
+		t.Fatalf("warmup write: %v", err)
+	}
+	_ = wsc.CloseWrite()
+	if err := <-warmDone; err != nil {
+		t.Fatalf("warmup server: %v", err)
+	}
+	_ = wsc.Close()
+
+	// 连续发送 100 个 700B 游戏 UDP 包（每 10ms 一帧，模拟 Dota2/FPS 帧率）。
+	const total = 100
+	gotCh := make(chan int, total)
+	go func() {
+		seen := 0
+		for {
+			_, err := srv.ReceiveDatagram(context.Background())
+			if err != nil {
+				gotCh <- seen
+				return
+			}
+			seen++
+			if seen == total {
+				gotCh <- seen
+				return
+			}
+		}
+	}()
+
+	payload := make([]byte, 700)
+	for i := 0; i < total; i++ {
+		payload[0] = byte(i)
+		if err := cli.SendDatagram(payload); err != nil {
+			t.Fatalf("SendDatagram %d: %v", i, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 等最后一个包的尾部 FEC 到达。
+	var received int
+	select {
+	case received = <-gotCh:
+	case <-time.After(300 * time.Millisecond):
+		_ = srv.Close()
+		received = <-gotCh
+	}
+	lossPct := float64(total-received) / float64(total) * 100
+	t.Logf("10%% 物理丢包下 100 个 700B 游戏 UDP 包：收到 %d/%d（残余丢包 %.1f%%）", received, total, lossPct)
+	if received < 98 {
+		t.Fatalf("10%% 物理丢包下游戏 UDP 到达率过低：%d/%d（期望 >= 98）", received, total)
+	}
+}
