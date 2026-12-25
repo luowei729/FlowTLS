@@ -6,6 +6,13 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 195. 装有 Docker 的中转机 `flowtls-relay` DNAT 计数正常但转发不通（2026-12-25 17:23 北京时间）
+
+中转机上 `flowtls-relay add` 后，`prerouting` 规则命中计数增长但客户端永远超时，目标机完全收不到包。
+
+- **根因**：Docker 会把宿主机 `table ip filter / chain FORWARD` 默认策略改为 `policy drop`，且 `DOCKER-FORWARD` 仅放行 `docker0`/`br-*` 网桥流量。Linux netfilter 同 hook 多表会依次执行，独立表 `table ip flowtls_relay` 只做 DNAT/SNAT 无法绕过 `filter/FORWARD` 的默认丢弃。
+- **修法**：[deploy.example/relay.sh](file:///root/FlowTLS/deploy.example/relay.sh) 新增 `ensure_forward_allow()`（优先向 `DOCKER-USER` 链幂等插入 `RELATED,ESTABLISHED` 与 `DNAT` 放行规则；非 Docker 但 `FORWARD DROP` 时写入 `FORWARD`）、`systemd` unit 增加 `After=docker.service`，并在 `status` 体检中增加 `FORWARD` 放行与 `raw notrack` 冲突检查。
+
 ## 194. 10% 物理丢包下游戏 UDP 残余 2% 丢包的根因与 99.9% 尾部 FEC 强化（2026-12-25 13:02 北京时间）
 
 Dota2 走 FlowTLS 代理时，在底层物理丢包 `9%~11%` 的跨国链路上，游戏内显示 `输入丢失 2% / 输出丢失 0%`、Ping 稳定 `79ms`。

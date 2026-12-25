@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 2026-12-25 17:23 (北京时间) — 优化：`deploy.example/relay.sh` 自动适配 Docker / `FORWARD policy drop` 宿主机
+
+- **`deploy.example/relay.sh`**：
+  - 新增 `ensure_forward_allow()` 并在 `apply_runtime` 自动调用：宿主机存在 `DOCKER-USER` 链或 `FORWARD` 默认策略为 `DROP` 时，幂等放行 `--ctstate RELATED,ESTABLISHED` 与 `--ctstate DNAT`，避免装有 Docker 的中转机在 DNAT 之后把转发包全部丢弃；
+  - `systemd` unit 的 `After=` 增加 `docker.service`，确保开机后在 Docker 创建 `DOCKER-USER` 链之后重建规则；
+  - `status` 体检新增 `FORWARD` 链放行状态与 `raw notrack` 冲突检查。
+
 ## 2026-12-25 13:08 (北京时间) — 1.14.4-rev.35
 
 ### 优化：游戏 UDP（DATAGRAM）条带尾部 FEC 置信度提升至 99.9%

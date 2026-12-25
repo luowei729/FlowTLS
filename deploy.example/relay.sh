@@ -187,6 +187,36 @@ render_nft() {
 	printf '}\n'
 }
 
+# ensure_forward_allow 确保宿主机 filter/FORWARD（尤其是 Docker 把默认策略改成
+# DROP 的场景）放行经本脚本 DNAT 后的转发包及其回程。
+#
+# 为什么不能只在 table ip flowtls_relay 里加 chain forward accept：
+#   Linux netfilter 中同 hook 的多张表会依次执行，任意一张表（如 Docker 维护的
+#   table ip filter / chain FORWARD policy drop）丢包即最终丢弃。
+#   因此必须在 DOCKER-USER（Docker 宿主机）或 FORWARD（其他 DROP 策略防火墙）中
+#   精准放行「已做 DNAT 的转发包」与「已建立连接的回程包」，绝不破坏容器隔离。
+ensure_forward_allow() {
+	[ -n "$(conf_mappings)" ] || return 0
+	command -v iptables >/dev/null 2>&1 || return 0
+
+	# 优先写入 Docker 专用的 DOCKER-USER 链（Docker 重载容器规则时不会清空该链）。
+	if iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+		iptables -C DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 ||
+			iptables -I DOCKER-USER 1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+		iptables -C DOCKER-USER -m conntrack --ctstate DNAT -j ACCEPT >/dev/null 2>&1 ||
+			iptables -I DOCKER-USER 2 -m conntrack --ctstate DNAT -j ACCEPT 2>/dev/null || true
+		return 0
+	fi
+
+	# 非 Docker 宿主机：仅当 FORWARD 默认策略为 DROP 时才补放行规则。
+	if iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
+		iptables -C FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 ||
+			iptables -I FORWARD 1 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
+		iptables -C FORWARD -m conntrack --ctstate DNAT -j ACCEPT >/dev/null 2>&1 ||
+			iptables -I FORWARD 2 -m conntrack --ctstate DNAT -j ACCEPT 2>/dev/null || true
+	fi
+}
+
 # apply_runtime 重建规则表（幂等，随时可重复执行）。
 apply_runtime() {
 	need_root
@@ -210,6 +240,8 @@ apply_runtime() {
 	# awk 收到 SIGPIPE，在 pipefail 下整条管道返回 141，被误判成「没有条目」。
 	if [ -z "$(conf_mappings)" ]; then
 		ylw "conf 里没有任何转发条目（$CONF），已清空规则表"
+	else
+		ensure_forward_allow
 	fi
 }
 
@@ -338,18 +370,42 @@ cmd_status() {
 	fi
 
 	info ""
-	info "== 4. 与本机其它转发工具的冲突 =="
+	info "== 4. FORWARD 转发放行与冲突检测 =="
+	if command -v iptables >/dev/null 2>&1 && iptables -S FORWARD 2>/dev/null | grep -q '^-P FORWARD DROP'; then
+		if iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+			if iptables -C DOCKER-USER -m conntrack --ctstate DNAT -j ACCEPT >/dev/null 2>&1 &&
+				iptables -C DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1; then
+				grn "  FORWARD(policy DROP) + DOCKER-USER 已放行 DNAT/回程 ✓"
+			else
+				red "  FORWARD(policy DROP) 未在 DOCKER-USER 放行 DNAT ✗（跑 $0 apply 自动修复）"
+			fi
+		elif iptables -C FORWARD -m conntrack --ctstate DNAT -j ACCEPT >/dev/null 2>&1 &&
+			iptables -C FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1; then
+			grn "  FORWARD(policy DROP) 已放行 DNAT/回程 ✓"
+		else
+			red "  FORWARD(policy DROP) 未放行 DNAT ✗（跑 $0 apply 自动修复）"
+		fi
+	else
+		grn "  FORWARD 链默认放行 ✓"
+	fi
+
 	local found=0 lp
 	while read -r lp _; do
-		local c
+		local c nt
 		c=$(find_conflict "$lp")
 		if [ -n "$c" ]; then
 			found=1
 			ylw "  端口 $lp 有其它表/工具的 DNAT："
 			printf '    %s\n' "$c"
 		fi
+		nt=$(nft list ruleset 2>/dev/null | grep -E "notrack" | grep -E "dport $lp( |$)" || true)
+		if [ -n "$nt" ]; then
+			found=1
+			red "  端口 $lp 存在 raw notrack 规则（会导致 DNAT/SNAT 彻底失效）："
+			printf '    %s\n' "$nt"
+		fi
 	done < <(conf_mappings)
-	[ "$found" = "0" ] && grn "  无冲突 ✓"
+	[ "$found" = "0" ] && grn "  无 DNAT/notrack 冲突 ✓"
 
 	info ""
 	info "== 5. 持久化状态（add 默认自动装）=="
@@ -428,7 +484,7 @@ install_persist() {
 		[Unit]
 		Description=FlowTLS L3 relay (DNAT+SNAT) for fake-TCP tunnels
 		Documentation=file://$SELF_PATH
-		After=network-online.target nftables.service
+		After=network-online.target nftables.service docker.service
 		Wants=network-online.target
 
 		[Service]
