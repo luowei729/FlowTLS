@@ -24,10 +24,10 @@ type bpfInsn struct {
 
 // 经典 BPF 操作码与辅助常量（摘自 linux/filter.h，内核 ABI 永久稳定）。
 const (
-	bpfLD   = 0x00
-	bpfLDX  = 0x01
-	bpfJMP  = 0x05
-	bpfRET  = 0x06
+	bpfLD  = 0x00
+	bpfLDX = 0x01
+	bpfJMP = 0x05
+	bpfRET = 0x06
 
 	bpfW = 0x00 // 32 位字
 	bpfH = 0x08 // 16 位半字
@@ -74,11 +74,11 @@ func buildDropAllBPF() []bpfInsn {
 // buildRecvBPF 按角色与地址族构造 AF_PACKET recvFD 的内核过滤器。
 //
 // 过滤规则（严格不比上层 ParseFrame / matchPeer 更严，绝不误杀合法包）：
-//   1. 丢弃 PACKET_OUTGOING（本机发出去的包；本机回环 lo 的接收副本是 PACKET_HOST，不受影响）；
-//   2. 匹配 EtherType（IPv4=0x0800 / IPv6=0x86dd），同时兼容单层 802.1Q VLAN（0x8100）；
-//   3. 只放行 TCP（IPv4 额外要求非后续分片，且用 MSH 兼容变长 IP 选项头）；
-//   4. 服务端要求 tcp.dstPort == listenPort；
-//      客户端要求 tcp.srcPort == serverPort && tcp.dstPort == sourcePort。
+//  1. 丢弃 PACKET_OUTGOING（本机发出去的包；本机回环 lo 的接收副本是 PACKET_HOST，不受影响）；
+//  2. 匹配 EtherType（IPv4=0x0800 / IPv6=0x86dd），同时兼容单层 802.1Q VLAN（0x8100）；
+//  3. 只放行 TCP（IPv4 额外要求非后续分片，且用 MSH 兼容变长 IP 选项头）；
+//  4. 服务端要求 tcp.dstPort == listenPort；
+//     客户端要求 tcp.srcPort == serverPort && tcp.dstPort == sourcePort。
 //
 // 当端口参数为 0（如单测未指定端口）时返回 nil，调用方跳过挂载。
 func buildRecvBPF(isV6 bool, role socketRole) []bpfInsn {
