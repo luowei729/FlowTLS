@@ -143,10 +143,13 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		// 握手单包缓冲预分配，避免 ClientHello 构包时重复分配。
 		wPkt: make([]byte, 0, txBufCap),
 		// Rust 在 SYN 之前就把 seq 设为 isn+1（SYN 占 1 个序号）
-		seq:     isn + 1,
-		lastAck: time.Now(),
-		rx:      make(chan []byte, rxQueueDepth),
-		closeCh: make(chan struct{}),
+		seq:        isn + 1,
+		peerAck:    isn + 1,
+		peerWScale: 9,
+		peerWinCh:  make(chan struct{}, 1),
+		lastAck:    time.Now(),
+		rx:         make(chan []byte, rxQueueDepth),
+		closeCh:    make(chan struct{}),
 		// 握手门闩与 SNI：漏了这两个会导致 exchangeSYN 永久阻塞
 		// （handshakeDone 为 nil 时 close 会 panic / 接收会永远挂起）。
 		handshakeDone: make(chan struct{}),
@@ -274,6 +277,13 @@ func (s *Session) handleSYNACK(p ParsedPacket) {
 	}
 	s.mu.Lock()
 	s.peerSeq = p.Seq + 1
+	if p.WScale >= 0 && p.WScale <= 14 {
+		s.peerWScale = uint8(p.WScale)
+	}
+	if p.Flags&TCPACK != 0 {
+		s.peerAck = p.Ack
+		s.peerWin = uint32(p.Window) << s.peerWScale
+	}
 	s.clock.Observe(p.TSVal, p.HasTS)
 	s.ackPend = 0
 	s.lastAck = time.Now()

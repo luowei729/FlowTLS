@@ -312,8 +312,9 @@ func TestSessionReassemblesSplitTCPRecords(t *testing.T) {
 	recB := srvCodec.Seal([]byte("packet-B-after-gap"))
 	sess.handleIncoming(ParsedPacket{Seq: seq, Flags: TCPPSH | TCPACK, Payload: recA[:10]})
 	mixed := append([]byte{0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33}, recB...)
-	// 跳过 500 字节模拟丢包
+	// 跳过 500 字节模拟丢包；单个乱序包会暂存至 rxOOO，超过 rxOOOMaxWait(10ms) 自动跳过空洞并重同步解包。
 	sess.handleIncoming(ParsedPacket{Seq: seq + 500, Flags: TCPPSH | TCPACK, Payload: mixed})
+	sess.flushExpiredOOO(time.Now().Add(rxOOOMaxWait + time.Millisecond))
 	select {
 	case got := <-sess.rx:
 		if string(got) != "packet-B-after-gap" {
@@ -321,6 +322,134 @@ func TestSessionReassemblesSplitTCPRecords(t *testing.T) {
 		}
 	default:
 		t.Fatal("丢包跳序号+半截密文开头后未能重同步恢复解包")
+	}
+}
+
+// TestSessionReassemblesOutOfOrderSplitTCP 回归测试：
+// 模拟 Split-TCP 透明代理按 1388B 重切后又经公网 ECMP 产生高频 1~3 包微乱序
+// （按真实抓包序列 [0, 2, 3, 1, 4, 6, 5, ...] 乱序投递），验证 100%（0 丢包）还原全部记录。
+func TestSessionReassemblesOutOfOrderSplitTCP(t *testing.T) {
+	srvCodec, err := NewServerCodec("ooo-repack-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCodec, err := NewClientCodec("ooo-repack-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCodec.MarkEstablished()
+
+	sess := &Session{
+		codec:   cliCodec,
+		clock:   NewTcpClock(),
+		rx:      make(chan []byte, 128),
+		closeCh: make(chan struct{}),
+	}
+
+	const count = 40
+	var stream []byte
+	for i := 0; i < count; i++ {
+		plain := make([]byte, 1164)
+		plain[0] = byte(i)
+		plain[1163] = byte(i ^ 0x5A)
+		stream = append(stream, srvCodec.Seal(plain)...)
+	}
+
+	// 按 1388B 切段
+	type segItem struct {
+		seq  uint32
+		data []byte
+	}
+	var segs []segItem
+	var seq uint32 = 50000
+	for off := 0; off < len(stream); off += 1388 {
+		end := off + 1388
+		if end > len(stream) {
+			end = len(stream)
+		}
+		segs = append(segs, segItem{seq: seq, data: stream[off:end]})
+		seq += uint32(end - off)
+	}
+
+	// 按真实 ECMP 抓包模式打乱顺序：每 4 个包重排为 [0, 2, 3, 1]
+	var order []segItem
+	for i := 0; i < len(segs); i += 4 {
+		if i+3 < len(segs) {
+			order = append(order, segs[i], segs[i+2], segs[i+3], segs[i+1])
+		} else {
+			order = append(order, segs[i:]...)
+		}
+	}
+
+	for _, sg := range order {
+		sess.handleIncoming(ParsedPacket{
+			Seq:     sg.seq,
+			Flags:   TCPPSH | TCPACK,
+			Payload: sg.data,
+		})
+	}
+
+	if got := len(sess.rx); got != count {
+		t.Fatalf("ECMP 乱序 + Split-TCP 切段后应 100%% 解出 %d 条记录，实际 %d 条", count, got)
+	}
+	for i := 0; i < count; i++ {
+		plain := <-sess.rx
+		if len(plain) != 1164 || plain[0] != byte(i) || plain[1163] != byte(i^0x5A) {
+			t.Fatalf("第 %d 条乱序重组后解密内容不匹配", i)
+		}
+	}
+}
+
+// TestSessionPeerWindowThrottle 验证透明代理小初始窗口防超窗护栏：
+//   - 小窗口满载时会等待新 ACK 并在收到 ACK 后立刻唤醒放行；
+//   - 无 ACK 时最多等待 peerWinMaxWait(15ms) 自动放行，绝不死锁；
+//   - 直连大窗口（>= 2MB）直接零延迟放行。
+func TestSessionPeerWindowThrottle(t *testing.T) {
+	sess := &Session{
+		clock:      NewTcpClock(),
+		seq:        100000,
+		peerAck:    34000, // 在途 66000B，已超过 65536B 小窗口
+		peerWScale: 9,
+		peerWin:    128 << 9, // 65536B（模拟 Split-TCP 透明代理初期窗口）
+		peerWinCh:  make(chan struct{}, 1),
+		closeCh:    make(chan struct{}),
+	}
+
+	// 1. 收到 ACK 推进 peerAck 后应立刻唤醒，耗时远小于 peerWinMaxWait
+	go func() {
+		time.Sleep(2 * time.Millisecond)
+		sess.handleIncoming(ParsedPacket{
+			Flags:  TCPACK,
+			Ack:    100000,
+			Window: 256,
+		})
+	}()
+	start := time.Now()
+	sess.waitPeerWindow(1200)
+	if elapsed := time.Since(start); elapsed >= 12*time.Millisecond {
+		t.Fatalf("收到新 ACK 后应立即唤醒，实际耗时 %v", elapsed)
+	}
+
+	// 2. 无 ACK 时最多等待 peerWinMaxWait(15ms) 自动放行，不死锁
+	sess.mu.Lock()
+	sess.seq = 200000
+	sess.peerAck = 100000
+	sess.peerWin = 65536
+	sess.mu.Unlock()
+	start = time.Now()
+	sess.waitPeerWindow(1200)
+	if elapsed := time.Since(start); elapsed < 10*time.Millisecond || elapsed > 80*time.Millisecond {
+		t.Fatalf("无 ACK 时应在 ~15ms 后超时放行，实际耗时 %v", elapsed)
+	}
+
+	// 3. 大窗口（>= 2MB，直连 FakeTCP）直接零等待放行
+	sess.mu.Lock()
+	sess.peerWin = 65535 << 9
+	sess.mu.Unlock()
+	start = time.Now()
+	sess.waitPeerWindow(1200)
+	if elapsed := time.Since(start); elapsed > 2*time.Millisecond {
+		t.Fatalf("直连大窗口应零等待放行，实际耗时 %v", elapsed)
 	}
 }
 

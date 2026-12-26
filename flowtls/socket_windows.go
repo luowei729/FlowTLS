@@ -32,11 +32,9 @@ import (
 
 // wdivRxQueue 是内部收包队列深度。
 //
-// 与 Linux 的 `rxQueueDepth`（8192）不同：这里的队列只是
-// 「WinDivert 读取协程 → recvLoop」的交接点，**不是用来吸收积压的**。
-// 队列满时阻塞而不是丢弃——丢包会让 QUIC 误判为链路丢包（quinn/quic-go 都
-// 认为下层是 UDP，丢掉的包既不会重传也不会被记入 lost）。
-const wdivRxQueue = 512
+// 放大至 4096（约 6MB 突发吸收能力），避免 100Mbps+ 下载突发时单协程 readLoop
+// 来不及交接导致 WinDivert 内核队列积压丢包。
+const wdivRxQueue = 4096
 
 // wdivPacket 是收包队列里的一项。
 //

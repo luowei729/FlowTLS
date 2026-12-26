@@ -1,5 +1,18 @@
 # CHANGELOG
 
+## 2026-12-26 11:58 (北京时间) — 1.14.4-rev.42
+
+### 优化：非阻塞 16 槽位微乱序重组 + 透明代理小初始窗口防超窗保护 + Windows WinDivert 队列扩容
+
+- **`flowtls/session.go`、`flowtls/client.go`、`flowtls/listener.go`**：
+  - **透明代理小初始窗口防超窗护栏（`waitPeerWindow`）**：
+    - 抓包发现 Split-TCP 透明代理刚建连时通告的 TCP 接收窗口仅 `66KB~150KB`（`win=129<<9`），原先发送端忽略 `p.Window` 直接突发灌入数百 KB，导致超窗包被透明代理内核直接静默丢弃（造成 `51%~72%` 假丢包并卡死窗口自动放大，吞吐跌至 `350 KB/s` 甚至断流重连）；
+    - 在 `Session` 中跟踪对端 `peerAck`、`peerWScale` 与 `peerWin`：仅当检测到小窗口（`< 2MB`）且在途字节触及 `peerWin` 时，在 `WriteTo`/`WriteBatch` 构包前短时等待新 ACK 唤醒（最多 `15ms` 绝不死锁，绝不阻塞纯 ACK），帮助透明代理在 1~2 个 RTT 内顺利将接收窗口自动放大至 `8MB+`；直连 FakeTCP 对端窗口恒为 `33.5MB`，快路径零开销跳过。
+  - **非阻塞 16 槽位微乱序重组器（`rxOOO`）**：
+    - 针对 Split-TCP 切段叠加公网 ECMP 产生的高频微秒级 1~3 包乱序，暂存最多 16 槽位 / 64KB / 最长 10ms 的乱序段，缺失段补齐后无缝还原全部跨段 TLS Record；遇真丢包时满槽或超 10ms 自动跳过空洞并借助 `resyncTLSRecord` 重同步，绝不引入队头阻塞。
+- **`flowtls/socket_windows.go`**：将 Windows `WinDivert` 内部收包队列 `wdivRxQueue` 从 `512` 提升至 `4096`（约 6MB 突发吸收），降低 Windows 高速下载时的缓冲溢丢风险。
+- **`flowtls/takeover_test.go`**：新增 `TestSessionReassemblesOutOfOrderSplitTCP` 与 `TestSessionPeerWindowThrottle` 回归单测。
+
 ## 2026-12-26 11:16 (北京时间) — 1.14.4-rev.41
 
 ### 修复：透明代理重传包毒化路径报告导致 `InFlight` 锁死整条隧道（打开 Google 后其他网页全打不开）

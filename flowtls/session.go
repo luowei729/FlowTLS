@@ -116,6 +116,18 @@ type Session struct {
 	mu      sync.Mutex
 	seq     uint32
 	peerSeq uint32
+	// peerAck / peerWin / peerWScale 跟踪对端（或中间 Split-TCP 透明代理）通告的
+	// TCP 接收窗口，受 mu 保护。
+	//
+	// 为什么需要它：Split-TCP 透明代理刚建连时 TCP 接收窗口通常只有 64KB~150KB
+	// （win=129 << 9），若发送端直接突发灌入数百 KB，超窗包会被透明代理内核直接
+	// 静默丢弃（造成 50%~72% 假丢包并卡死窗口自动放大）。在窗口 < 2MB 时轻度节流
+	// 使在途量不越过 peerWin，透明代理在 1~2 个 RTT 内就会自动把窗口放大至 8MB+；
+	// 直连 FakeTCP 对端窗口恒为 33.5MB，自动跳过零开销。
+	peerAck    uint32
+	peerWin    uint32
+	peerWScale uint8
+	peerWinCh  chan struct{}
 	// peerISN 是对端 SYN 的序号，**创建后永不改变**。
 	//
 	// 服务端用它识别「四元组复用」：客户端源端口固定，重启后 SYN 的 ISN
@@ -189,11 +201,15 @@ type Session struct {
 	// 发出去之前不能被下一包覆盖，所以走 txPool 每包一块。
 	wPkt []byte
 
-	// rxFrag / rxFragNextSeq 用于跨连续 TCP 段拼接被 Split-TCP 透明代理切开的残缺 TLS Record。
+	// rxFrag / rxFragNextSeq / rxOOO 用于跨连续 TCP 段拼接被 Split-TCP 透明代理切开的
+	// 残缺 TLS Record，并吸收公网 ECMP 造成的微秒级 1~16 包乱序（无队头阻塞）。
 	// 仅由唯一的收包分发协程（客户端 recvLoop / 服务端 Listener.recvLoop）访问，无需加锁。
-	// 正常直连路径每个 TCP 段均为完整 TLS Record，rxFrag 始终为空，保持零拷贝零开销。
-	rxFrag        []byte
-	rxFragNextSeq uint32
+	// 正常无乱序直连路径 rxFrag 与 rxOOO 均为空，保持零拷贝零延迟。
+	rxFrag         []byte
+	rxFragNextSeq  uint32
+	rxStreamInited bool
+	rxOOO          []rxOOOSeg
+	rxOOOBytes     int
 
 	// 统计（供上层日志）
 	pktsSent atomic.Uint64
@@ -403,6 +419,52 @@ type txItem struct {
 	batch  [][]byte
 }
 
+// peerWinThrottleMax 是启用对端窗口保护的阈值（2MB）。
+// 直连 FakeTCP 对端通告 65535<<9 ≈ 33.5MB，远高于此阈值，快路径零开销直接跳过；
+// Split-TCP 透明代理起步窗口仅 64KB~150KB，小于此阈值时自动把在途字节压在 peerWin 内，
+// 让透明代理的 TCP autotuning 顺利把窗口放大到 8MB+ 而非因超窗静默丢包。
+const (
+	peerWinThrottleMax = 2 << 20
+	peerWinMaxWait     = 15 * time.Millisecond
+)
+
+// waitPeerWindow 在对端通告小窗口（< 2MB，如 Split-TCP 透明代理初期）且在途 TCP 字节
+// 已顶满 peerWin 时短时等待新 ACK 推进窗口，最多等 15ms 绝不死锁。
+func (s *Session) waitPeerWindow(need uint32) {
+	if s.peerWinCh == nil {
+		return
+	}
+	var deadline time.Time
+	for {
+		s.mu.Lock()
+		win := s.peerWin
+		inFlight := int32(s.seq - s.peerAck)
+		s.mu.Unlock()
+
+		// 未收到有效小窗口、窗口已涨过 2MB、或在途量尚有空间：直接放行。
+		if win == 0 || win >= peerWinThrottleMax || inFlight <= 0 || uint32(inFlight)+need <= win {
+			return
+		}
+		if deadline.IsZero() {
+			deadline = time.Now().Add(peerWinMaxWait)
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		timer := time.NewTimer(rem)
+		select {
+		case <-s.peerWinCh:
+			timer.Stop()
+		case <-timer.C:
+			return
+		case <-s.closeCh:
+			timer.Stop()
+			return
+		}
+	}
+}
+
 // WriteTo 发送一个内层数据报（对应 Rust `build_datagram` + `send_batch`）。
 //
 // 构包在锁内完成（要推进 seq/ipid，必须串行），实际发包交给发送协程
@@ -412,6 +474,7 @@ func (s *Session) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if s.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	s.waitPeerWindow(uint32(len(p) + 33))
 	buf := s.getTxBuf()
 	now := time.Now()
 	s.mu.Lock()
@@ -448,6 +511,11 @@ func (s *Session) WriteBatch(pkts [][]byte) error {
 		_, err := s.WriteTo(pkts[0], nil)
 		return err
 	}
+	var estBytes uint32
+	for _, p := range pkts {
+		estBytes += uint32(len(p) + 33)
+	}
+	s.waitPeerWindow(estBytes)
 	built := s.getTxBatch(len(pkts))
 	now := time.Now()
 	s.mu.Lock()
@@ -819,6 +887,24 @@ func (s *Session) StartReceiver() {
 	go s.recvLoop()
 }
 
+// rxOOOSeg 暂存一条微乱序提前到达的 TCP 载荷段，供缺失段在微秒级补齐后无缝拼接。
+type rxOOOSeg struct {
+	seq  uint32
+	data []byte
+	at   time.Time
+}
+
+const (
+	// rxOOOMaxSegs / rxOOOMaxBytes / rxOOOMaxWait / rxOOOMaxSpan 共同约束乱序重组器上限：
+	//   - ECMP 引起的常见微乱序跨度仅 1~4 包（< 1ms），16 槽位 / 64KB 足以 100% 吸收；
+	//   - 遇真实网络丢包时，满 16 槽位、满 64KB 或等待满 10ms 即自动跳过空洞强推交付，
+	//     并借助 resyncTLSRecord 重新对齐下一条 TLS Record，绝不引入队头阻塞。
+	rxOOOMaxSegs  = 16
+	rxOOOMaxBytes = 64 * 1024
+	rxOOOMaxWait  = 10 * time.Millisecond
+	rxOOOMaxSpan  = 128 * 1024
+)
+
 // recvBufSize 是收包缓冲大小。
 //
 // Rust 用 `vec![0u8; 65536]`，但那正好是 GRO 聚合后的上限：一个 skb
@@ -1043,6 +1129,7 @@ func (s *Session) recvLoop() {
 		}
 		wake.Reset(5 * time.Millisecond)
 		if !got {
+			s.flushExpiredOOO(time.Now())
 			s.flushDelayedACK()
 			continue
 		}
@@ -1158,11 +1245,30 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 	if next-s.peerSeq < 0x8000_0000 {
 		s.peerSeq = next
 	}
+	// 更新对端最新确认号与通告窗口（供小窗口透明代理防超窗护栏使用）。
+	winUpdated := false
+	if p.Flags&TCPACK != 0 {
+		if int32(p.Ack-s.peerAck) > 0 {
+			s.peerAck = p.Ack
+			winUpdated = true
+		}
+		newWin := uint32(p.Window) << s.peerWScale
+		if newWin != s.peerWin {
+			s.peerWin = newWin
+			winUpdated = true
+		}
+	}
 	s.clock.Observe(p.TSVal, p.HasTS)
 	if len(p.Payload) > 0 {
 		s.ackPend++
 	}
 	s.mu.Unlock()
+	if winUpdated && s.peerWinCh != nil {
+		select {
+		case s.peerWinCh <- struct{}{}:
+		default:
+		}
+	}
 
 	// 纯 ACK 帧（无载荷）到此为止：延迟确认不在逐帧路径里判定，
 	// 统一放到「一轮收包结束」的 flushDelayedACK，
@@ -1171,17 +1277,57 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 		return
 	}
 	s.pktsRecv.Add(1)
-	established := s.codec.IsEstablished()
+	now := time.Now()
 
-	// 组装待解析切片：仅当上一连续 TCP 段尾部遗留了合法残缺 TLS Record 且本段 seq
-	// 严丝合缝衔接时才拼接；若发生真实网络丢包/乱序（p.Seq != rxFragNextSeq），
-	// 立即清空残片直接解析本段，保持 FakeTCP 零队头阻塞特性。
-	data := p.Payload
+	// 首次收到带载荷分段时建立连续字节流基准序号。
+	if !s.rxStreamInited {
+		s.rxStreamInited = true
+		s.rxFragNextSeq = p.Seq
+	}
+
+	diff := int32(p.Seq - s.rxFragNextSeq)
+	switch {
+	case diff == 0:
+		// 快路径：严格按序到达，零拷贝直接解包，并顺带冲刷已就绪的乱序缓存段。
+		s.consumeOrderedPayload(p.Seq, p.Payload)
+		s.drainReadyOOO()
+	case diff < 0:
+		// 重复或部分重叠旧段：整段已消费则直接丢弃（省去无效解密），
+		// 若尾部越过 rxFragNextSeq 则仅截出尚未消费的新增后缀无缝衔接。
+		end := p.Seq + uint32(len(p.Payload))
+		if int32(end-s.rxFragNextSeq) <= 0 {
+			return
+		}
+		skip := int(s.rxFragNextSeq - p.Seq)
+		s.consumeOrderedPayload(s.rxFragNextSeq, p.Payload[skip:])
+		s.drainReadyOOO()
+	default:
+		// 乱序提前到达（p.Seq > rxFragNextSeq）：
+		// 若跨度过大（> 128KB，说明发生大幅断层），先强推旧缓存再以本段作为新基准。
+		if uint32(diff) > rxOOOMaxSpan {
+			s.flushOOOGap()
+			s.rxFrag = s.rxFrag[:0]
+			s.rxFragNextSeq = p.Seq
+			s.consumeOrderedPayload(p.Seq, p.Payload)
+			s.drainReadyOOO()
+			return
+		}
+		s.insertOOO(p.Seq, p.Payload, now)
+		if len(s.rxOOO) >= rxOOOMaxSegs || s.rxOOOBytes >= rxOOOMaxBytes || now.Sub(s.rxOOO[0].at) >= rxOOOMaxWait {
+			s.flushOOOGap()
+		}
+	}
+}
+
+// consumeOrderedPayload 解析从 rxFragNextSeq 严丝合缝衔接的一段连续 TCP 载荷。
+func (s *Session) consumeOrderedPayload(seq uint32, payload []byte) {
+	established := s.codec.IsEstablished()
+	data := payload
 	if len(s.rxFrag) > 0 {
 		// 上限放宽至 recvBufSize（256KB），避免大流量下网卡 GRO 聚合帧（常见 20~64KB）
 		// 误触发上限清空 rxFrag，导致整帧开头半截密文失步丢弃。
-		if p.Seq == s.rxFragNextSeq && len(s.rxFrag)+len(p.Payload) <= recvBufSize {
-			s.rxFrag = append(s.rxFrag, p.Payload...)
+		if seq == s.rxFragNextSeq && len(s.rxFrag)+len(payload) <= recvBufSize {
+			s.rxFrag = append(s.rxFrag, payload...)
 			data = s.rxFrag
 		} else {
 			s.rxFrag = s.rxFrag[:0]
@@ -1218,6 +1364,7 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 		return true
 	})
 
+	s.rxFragNextSeq = seq + uint32(len(payload))
 	// 仅当末尾确实残留合法不完整 TLS Record 时缓存供下一连续段拼接；否则清零。
 	if consumed < len(data) && len(data)-consumed <= maxReassembleRecordLen {
 		rem := len(data) - consumed
@@ -1227,9 +1374,80 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 			s.rxFrag = s.rxFrag[:rem]
 		}
 		copy(s.rxFrag, data[consumed:])
-		s.rxFragNextSeq = p.Seq + uint32(len(p.Payload))
 	} else if len(s.rxFrag) > 0 {
 		s.rxFrag = s.rxFrag[:0]
+	}
+}
+
+// insertOOO 按 TCP 序号升序将乱序提前到达的载荷段拷贝存入 rxOOO。
+func (s *Session) insertOOO(seq uint32, payload []byte, now time.Time) {
+	pos := 0
+	for pos < len(s.rxOOO) && int32(s.rxOOO[pos].seq-seq) < 0 {
+		pos++
+	}
+	// 若同起点已有段：更短的直接忽略，更长的原地替换。
+	if pos < len(s.rxOOO) && s.rxOOO[pos].seq == seq {
+		if len(s.rxOOO[pos].data) >= len(payload) {
+			return
+		}
+		s.rxOOOBytes -= len(s.rxOOO[pos].data)
+		cp := make([]byte, len(payload))
+		copy(cp, payload)
+		s.rxOOO[pos].data = cp
+		s.rxOOO[pos].at = now
+		s.rxOOOBytes += len(cp)
+		return
+	}
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	s.rxOOO = append(s.rxOOO, rxOOOSeg{})
+	copy(s.rxOOO[pos+1:], s.rxOOO[pos:])
+	s.rxOOO[pos] = rxOOOSeg{seq: seq, data: cp, at: now}
+	s.rxOOOBytes += len(cp)
+}
+
+// drainReadyOOO 将 rxOOO 队头所有已与 rxFragNextSeq 连续或重叠的段顺序消费完。
+func (s *Session) drainReadyOOO() {
+	for len(s.rxOOO) > 0 {
+		seg := s.rxOOO[0]
+		d := int32(seg.seq - s.rxFragNextSeq)
+		if d > 0 {
+			return
+		}
+		// 弹出队头
+		copy(s.rxOOO, s.rxOOO[1:])
+		s.rxOOO[len(s.rxOOO)-1] = rxOOOSeg{}
+		s.rxOOO = s.rxOOO[:len(s.rxOOO)-1]
+		s.rxOOOBytes -= len(seg.data)
+
+		if d == 0 {
+			s.consumeOrderedPayload(seg.seq, seg.data)
+			continue
+		}
+		end := seg.seq + uint32(len(seg.data))
+		if int32(end-s.rxFragNextSeq) <= 0 {
+			continue
+		}
+		skip := int(s.rxFragNextSeq - seg.seq)
+		s.consumeOrderedPayload(s.rxFragNextSeq, seg.data[skip:])
+	}
+}
+
+// flushOOOGap 在确认空洞为真丢包（达到槽位/字节/时间上限）时跳过空洞，
+// 清空旧残片并以 rxOOO[0] 为新起点冲刷所有连续段，由 resyncTLSRecord 自动对齐记录边界。
+func (s *Session) flushOOOGap() {
+	if len(s.rxOOO) == 0 {
+		return
+	}
+	s.rxFrag = s.rxFrag[:0]
+	s.rxFragNextSeq = s.rxOOO[0].seq
+	s.drainReadyOOO()
+}
+
+// flushExpiredOOO 在定时唤醒路径冲刷等待超过 rxOOOMaxWait（10ms）的乱序尾包，防止滞留。
+func (s *Session) flushExpiredOOO(now time.Time) {
+	if len(s.rxOOO) > 0 && now.Sub(s.rxOOO[0].at) >= rxOOOMaxWait {
+		s.flushOOOGap()
 	}
 }
 
