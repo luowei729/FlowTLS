@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-27 07:50 (北京时间) — 1.14.4-rev.48
+
+### 性能突破：Linux `UDP_SEGMENT` (UDP GSO) 批量发送加速，单核吞吐翻倍至 908 Mbps
+
+- **[flowtls/h3_linux.go](file:///root/FlowTLS/flowtls/h3_linux.go)**：
+  - 为 `h3` / `udp` 模式的 `udpSendBatch` 新增 Linux `UDP_SEGMENT`（UDP GSO）极速路径：自动扫描连续等长（支持短尾包）报文段（单段最多 48 包 / 60KB），复用 `sync.Pool` 64KB 缓冲并经 `WriteMsgUDPAddrPort` 携带 `SOL_UDP / UDP_SEGMENT` 控制消息一次发完，将单核 ARM 服务端 83% 的内核 `sy+si` 逐包发包开销降低 25~30 倍；
+  - 发出的每个 UDP 报文与原版逐字节完全一致（零 wire format 改动，100% 兼容老客户端）；若底层内核/网卡不支持 GSO（`EIO`/`EINVAL`/`ENOPROTOOPT`/`EOPNOTSUPP`），自动原子降级回 `SYS_SENDMMSG` 零丢包发送；
+  - 本机单核（`GOMAXPROCS=1`）200MB 基准实测从 `54.74 MB/s`（`438 Mbps`）翻倍提升至 **`113.47 MB/s`（`907.8 Mbps`）**。
+- **[flowtls/tsubasa/internal/stream/conn.go](file:///root/FlowTLS/flowtls/tsubasa/internal/stream/conn.go)** 与 **[flowtls/tsubasa/internal/stream/lane.go](file:///root/FlowTLS/flowtls/tsubasa/internal/stream/lane.go)**：
+  - 恢复 `maxBatch = 64`、`pacingQuantum = 1ms`、空闲信用 `floor = -2ms`，配合 48 包 UDP GSO 大段最大化降低系统调用频次。
+
 ## 2026-12-26 20:15 (北京时间) — 1.14.4-rev.47
 
 ### 性能优化：平滑 `tsubasa` 发送微突发 + Linux UDP 强制 8MB 缓冲 + 补齐拥塞诊断指标

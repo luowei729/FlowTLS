@@ -6,6 +6,11 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 209. 单核 ARM 服务端高吞吐的核心瓶颈是内核 `sy+si` 逐包开销，必须启用 Linux `UDP_SEGMENT` (UDP GSO)（2026-12-27 07:50 北京时间）
+
+- **实测定位**：清晨非高峰 0 丢包对照测试发现，同进程 `hy2` 在 1 核 ARM 实例上可跑 `73.6 MB/s`（`589 Mbps`），而 `rev.47` 的 `flowtls` 仅跑 `11~20.8 MB/s` 且服务端 CPU 打满 `100%`（`0% id`），其中用户态仅占 `18~29%`，内核态 `sy + si` 高达 **`83.2%`**——原因在于 `sendmmsg` 在内核仍对每个 1200B 小包逐一分配 `sk_buff` 并走完整路由/netfilter/qdisc 路径，而 `quic-go` 使用了 `UDP_SEGMENT` (UDP GSO) 合并内核路径；且 `rev.47` 将 `maxBatch` 收紧到 16 进一步放大了 syscall 频次。
+- **根治方案（`rev.48`）**：在 `flowtls/h3_linux.go` 中通过标准库 `WriteMsgUDPAddrPort` + `SOL_UDP/UDP_SEGMENT` 控制消息将连续等长（支持短尾包）的最多 48 包合并为单次 `sendmsg`，复用 64KB `sync.Pool` 缓冲并在不支持的内核上自动原子降级到 `sendmmsg`；同时恢复 `maxBatch=64`、`pacingQuantum=1ms`。本机单核 200MB 实测从 `54.7 MB/s` 暴涨至 `113.5 MB/s`（`908 Mbps`）。
+
 ## 208. 高带宽跨境路径下必须平滑 `tsubasa` 微突发并强制扩大路由器 UDP 缓冲（2026-12-26 20:15 北京时间）
 
 - **问题现象**：同一台路由器与服务端链路下，默认 BBR 的 hysteria2 4 线程可跑 `30.7 ~ 37.1 MB/s`（Speedtest `371 Mbps`），而 `rev.46` 的 `tcptls` / `h3` / `udp` 三种模式全都被卡在 `9.5 ~ 13.2 MB/s` 且下行伴随 `16% ~ 17%` 丢包；本机 80ms RTT 仿真确认 `tsubasa` 本身即使 15% 丢包也能跑 `43.6 MB/s`，服务端 CPU 与网卡均未打满。

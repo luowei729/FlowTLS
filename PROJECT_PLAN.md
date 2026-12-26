@@ -1164,6 +1164,8 @@ curl -k https://<server>:8443/
   - `flowtls/h3_linux.go` 基于 `SyscallConn()` + `SYS_SENDMMSG`（32 包/批）/ `SYS_RECVMMSG`（16 包/批）消除单核 ARM 逐包 syscall 瓶颈，自动处理 `[::]` 双栈 socket 的 `v4-in-v6` 映射；非 Linux 通过 `h3_other.go` 干净回退。
 - **rev.47（2026-12-26，平滑 `tsubasa` 发送微突发 + Linux UDP 强制 8MB 缓冲 + `mode`/`knee` 诊断）**：
   - `maxBatch` 从 `64` 收紧至 `16`、`pacingQuantum` 降至 `500µs`、空闲突发信用降至 `1ms`，消除 76KB 微突发击穿跨境网关触发 `knee` 锁速；Linux UDP 优先走 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 突破路由器默认 208KB `rmem_max` 截断；路径统计新增 `mode`/`knee`。
+- **rev.48（2026-12-27，Linux `UDP_SEGMENT` UDP GSO 批量发送加速 + 恢复 `maxBatch=64`）**：
+  - `flowtls/h3_linux.go` 经 `WriteMsgUDPAddrPort` + `UDP_SEGMENT` 将连续等长（含短尾）最多 48 包合并为单次内核路径（不支持时自动原子降级 `sendmmsg`），恢复 `maxBatch=64` / `pacingQuantum=1ms`，消除单核 ARM 83% 的 `sy+si` 瓶颈，本地单核 200MB 实测翻倍至 `113.5 MB/s`（`908 Mbps`）。
 
 ### 已验证但未部署的兼容方案
 

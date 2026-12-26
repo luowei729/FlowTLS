@@ -196,14 +196,11 @@ const (
 	maxPTOProbes = 2
 	resetEnded   = 3 // reset code: what the stream was joined to is no more
 	resetStopped = 4 // reset code: data for a stream closed here
-	// maxBatch 限制单次 SendBatch 最多下发 16 包（约 19KB）：
-	// 此前 64 包（约 76KB）经 sendmmsg 在几十微秒内背靠背砸向网卡，在跨境网关/
-	// 移动宽带 policer 上易触发 15%~20% 微突发尾丢并诱发 cc.Rate.setKnee 锁速；
-	// 降至 16 包既对齐 quic-go 平滑发包节奏，又在 1 核 ARM 上保留 16x 系统调用合并收益。
-	maxBatch = 16
-	// pacingQuantum 收紧至 500µs（发放窗口 2*pacingQuantum = 1ms）：
-	// 缩短每次突发攒包跨度，避免高速下载时每 2ms 集中倾泻造成路由器队列瞬时溢出。
-	pacingQuantum  = 500 * time.Microsecond
+	// maxBatch=64 配合 Linux UDP_SEGMENT(GSO) / sendmmsg 批量发送：
+	// 在 1 核 ARM 上将内核 sy+si 协议栈开销压到最低，每次可合并 48+16 包发出。
+	maxBatch = 64
+	// pacingQuantum=1ms（发放窗口 2ms）：在高速传输时减少 goroutine 唤醒频率与 syscall 次数。
+	pacingQuantum  = time.Millisecond
 	minPacketBytes = 256
 	// noPacketPoll: how often the loop looks again while no packet can go.
 	noPacketPoll = 20 * time.Millisecond
