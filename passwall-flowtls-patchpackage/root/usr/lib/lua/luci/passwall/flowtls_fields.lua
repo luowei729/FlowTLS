@@ -158,6 +158,16 @@ local function build(m, s, s1)
 	o = opt(Value, "sni", tr("SNI"),
 		tr("伪 ClientHello 的 SNI（外层外观）。"))
 
+	-- 传输伪装模式 ----------------------------------------------------------
+	-- 使用独立 UCI 键 flowtls_transport，避免与 PassWall 其它协议的 transport 控件冲突。
+	o = opt(ListValue, "flowtls_transport", tr("传输伪装"),
+		tr("tcptls 为默认 FakeTCP + TLS 1.3；h3 为 UDP + QUIC/HTTP3（绕过 TCP 透明代理与限速，无需防火墙规则）。"))
+	if o then
+		o.default = "tcptls"
+		o:value("tcptls", "TCP/TLS (FakeTCP 默认)")
+		o:value("h3", "H3 (QUIC/UDP)")
+	end
+
 	-- 握手方式 --------------------------------------------------------------
 	o = opt(ListValue, "handshake", tr("握手方式"),
 		tr("symbolic 是标准三次握手（默认）。none 只在链路无状态检查时可用，会导致严格 NAT 丢包。"))

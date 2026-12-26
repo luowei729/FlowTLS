@@ -41,6 +41,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -59,6 +60,45 @@ var builtinIndexHTML string
 
 // BuiltinIndexHTML 返回内置的默认页（供适配层做「是否用了内置页」的断言）。
 func BuiltinIndexHTML() string { return builtinIndexHTML }
+
+// MasqueradeHTTPHandler 返回与 TCP 伪装站行为一致的标准 http.Handler，
+// 供同端口 HTTP/3 (quic-go/http3) 伪装站直接复用，确保 TCP HTTPS 与 UDP HTTP/3
+// 对外呈现完全一致的 Server: nginx 响应头、静态页面与状态码。
+func MasqueradeHTTPHandler(siteDir string) http.Handler {
+	var fs http.Handler
+	if siteDir != "" {
+		fs = http.FileServer(http.Dir(siteDir))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "nginx")
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		switch r.URL.Path {
+		case "/robots.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = io.WriteString(w, robotsTXT)
+			}
+			return
+		case "/favicon.ico":
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if fs != nil {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, builtinIndexHTML)
+		}
+	})
+}
 
 const (
 	// 与 Rust 常量一致

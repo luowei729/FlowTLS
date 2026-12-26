@@ -34,6 +34,9 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Transport == TransportH3 {
+		return dialH3(ctx, cfg)
+	}
 	// 日志出口先归一：rawSocket 与 Session 都要用同一个实例。
 	logger := loggerOr(cfg.Logger)
 
@@ -286,6 +289,12 @@ func (s *Session) handleSYNACK(p ParsedPacket) {
 	if p.Flags&TCPACK != 0 {
 		s.peerAck = p.Ack
 		s.peerWin = uint32(p.Window) << s.peerWScale
+		if s.peerWin > 0 && s.peerWin < peerWinThrottleMax {
+			// 握手阶段即检测到小接收窗口（如 Split-TCP 透明代理 66KB 初始窗口），
+			// 立即激活 L3 精准补洞模式，确保首波数据段即受 txRing 保护。
+			s.l3Mode = true
+			s.lastAckAdvance = time.Now()
+		}
 	}
 	s.clock.Observe(p.TSVal, p.HasTS)
 	s.ackPend = 0

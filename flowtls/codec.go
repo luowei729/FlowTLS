@@ -237,6 +237,62 @@ func deriveCodec(password string) *Codec {
 	return c
 }
 
+// CloneEstablished 浅克隆一个服务端已建立态编解码器（复用只读 AEAD 密钥，
+// 分配独立 nonce 前缀与计数器，供 H3 模式新会话直接走 1-RTT 稳态发送）。
+func (c *Codec) CloneEstablished() *Codec {
+	cp := &Codec{
+		aead:            c.aead,
+		authID:          c.authID,
+		chKey:           c.chKey,
+		sendFirstHeader: false,
+		noncePrefix:     newNoncePrefix(),
+	}
+	cp.sendCtr.Store(nonceCtrInit(true))
+	cp.established.Store(true)
+	return cp
+}
+
+// SealRawInto 直接输出不含 5B TLS 记录头的稳态密文（nonce(12B) + AES-128-GCM + tag(16B)），
+// 专供 H3 模式 QUIC 1-RTT Short Header 封装（与 Open() 输入格式完全一致）。
+func (c *Codec) SealRawInto(out []byte, plaintext []byte) []byte {
+	return c.sealRawIntoWith(out, plaintext, false)
+}
+
+// SealFirstRawInto 直接输出不含 5B TLS 记录头的首包密文（ver(1B) + authID(16B) + nonce(12B) + 密文+tag），
+// 专供 H3 模式 QUIC v1 Initial 首包封装（与 OpenFirst() 输入格式完全一致）。
+func (c *Codec) SealFirstRawInto(out []byte, plaintext []byte) []byte {
+	return c.sealRawIntoWith(out, plaintext, true)
+}
+
+func (c *Codec) sealRawIntoWith(out []byte, plaintext []byte, first bool) []byte {
+	nonce := c.nextNonce()
+	headerLen := 0
+	if first {
+		headerLen = FirstHeaderLen
+	}
+	bodyLen := headerLen + 12 + len(plaintext) + 16
+	if cap(out) < bodyLen {
+		out = make([]byte, bodyLen)
+	} else {
+		out = out[:bodyLen]
+	}
+	pos := 0
+	if first {
+		out[0] = ProtocolVersion
+		copy(out[1:1+AuthIDLen], c.authID[:])
+		pos = FirstHeaderLen
+	}
+	copy(out[pos:pos+12], nonce[:])
+	pos += 12
+	aad := c.aad(first)
+	aadLen := 1
+	if first {
+		aadLen = 1 + AuthIDLen
+	}
+	c.aead.Seal(out[pos:pos], nonce[:], plaintext, aad[:aadLen])
+	return out
+}
+
 // MarkEstablished 标记对端已证明能解开我们的包（客户端收到第一个服务端包时
 // 调用）。之后发送不再携带首包头。
 func (c *Codec) MarkEstablished() { c.established.Store(true) }

@@ -1154,6 +1154,9 @@ curl -k https://<server>:8443/
   - `Listener` 直接以首包 `p.Ack` 衔接内核序列号、以 `p.TSecr + 5000` 衔接内核时间戳避免 RFC 7323 PAWS 丢包，并在纯 SYN 到达时记录真实 `p.WScale` 与 `p.HasTS`；
   - `Session` 接收侧支持跨连续 TCP 段拼接（256KB GRO 上限）、16 槽位 / 10ms 非阻塞微乱序重组器及 `resyncTLSRecord` 失步重同步扫描；发送侧新增 `waitPeerWindow` 完整 RTT（60ms）小窗防超窗保护、小窗路径每 2 段/10ms 快速 ACK（RFC 5681）及 `!p.HasTS` 20B TCP 头自适应；Windows `wdivRxQueue` 扩至 `4096`；
   - `wireTransport` 新增 512-bit 滑动窗口 `ctr` 去重器、旧版 `pkts > highCtr` 钳位兼容及 `maxStreamPacket()` 恒定预留 36B 路径报告空间。
+- **rev.44（2026-12-26，双态自适应 L3 补洞 + 可选 H3 (QUIC/UDP) 伪装模式与同端口双模双伪装站）**：
+  - `tcptls` 模式补齐 RFC 2018 SACK 解析、发送端 `txRing` 毫秒级防 PAWS 精准补洞、小窗 4 包微批防超窗，以及接收端外层纯序号 SACK 记分板与内层 10ms 非阻塞交付彻底解耦（直连 FakeTCP 零开销）；
+  - 全生态（`flowtls` / `sing-box` / `V2bX` / `v2board` / `PassWall` / `plugin-node-convert.js`）新增 `transport` 字段（默认 `tcptls`，可选 `h3`）；服务端默认同端口同时监听 TCP FakeTCP + UDP H3，并同时提供真实 HTTPS + HTTP/3 (`quic-go/http3`, ALPN `h3`) 伪装站，客户端可按面板下发或手动无缝切换。
 
 ### 已验证但未部署的兼容方案
 

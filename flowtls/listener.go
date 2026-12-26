@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,11 @@ type Listener struct {
 	raw  *rawSocket
 	raw4 *rawSocket
 	raw6 *rawSocket
+	// H3 (QUIC/UDP) 伪装模式字段：仅在 h3Mode=true 时启用，零特权共享单个 UDPConn。
+	h3Mode  bool
+	h3Conn  *net.UDPConn
+	h3Demux *h3DemuxConn
+	h3ByCID map[[h3DCIDLen]byte]*Session
 	// creds 是凭据表（authID → 该凭据的编解码器）。
 	//
 	// 叫 creds 而不是 users：本轮改动去掉了用户名，服务端认识的是
@@ -190,6 +196,11 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	}
 	// 日志出口先归一：后面 newRawSocket 与收包协程都要用。
 	logger := loggerOr(cfg.Logger)
+
+	// H3 (QUIC/UDP) 模式：零特权、零防火墙规则，直接监听标准 UDP 并提供同端口 HTTP/3 伪装分流。
+	if cfg.Transport == TransportH3 {
+		return newH3Listener(cfg, opts, creds, logger)
+	}
 
 	// isnMarks 是每条 password 派生出的 ISN 标记（见 ServerConfig.ISNMarks）。
 	// 服务端在内核层判断「是不是我们的包」时还没解密，所以必须把所有
@@ -347,28 +358,63 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	l.wg.Add(2)
 	go l.recvLoop()
 	go l.maintainLoop()
+
+	// 默认同时叠加同端口 UDP H3 通道：TCP 走 FakeTCP + HTTPS 伪装站，UDP 走 H3 + HTTP/3 伪装站，
+	// 客户端可按面板下发或手动在 tcptls / h3 间无缝切换；UDP 绑定失败时仅告警不阻断 TCP 主路径。
+	if herr := l.startH3Overlay(cfg.Listen); herr != nil {
+		logger.Warn(herr)
+	}
+
 	return l, nil
 }
 
 // Addr 返回监听地址。
 func (l *Listener) Addr() netip.AddrPort {
+	if l.h3Mode && l.h3Conn != nil {
+		if la, ok := l.h3Conn.LocalAddr().(*net.UDPAddr); ok {
+			return la.AddrPort()
+		}
+	}
 	return netip.AddrPortFrom(l.raw.localIP, l.port)
 }
 
 // LocalIP 返回对外使用的源 IP。
-func (l *Listener) LocalIP() netip.Addr { return l.raw.localIP }
+func (l *Listener) LocalIP() netip.Addr {
+	if l.h3Mode && l.h3Conn != nil {
+		if la, ok := l.h3Conn.LocalAddr().(*net.UDPAddr); ok {
+			return la.AddrPort().Addr()
+		}
+		return netip.Addr{}
+	}
+	return l.raw.localIP
+}
 
 // SendMode 返回底层发送路径描述，供上层记启动日志。
 //
 // 双栈时同时报告两族的路径，避免启动日志只看到 IPv4 而误以为没有 IPv6。
 func (l *Listener) SendMode() string {
+	if l.h3Mode {
+		return "udp_h3"
+	}
+	base := "none"
 	if l.raw4 != nil && l.raw6 != nil && l.raw4 != l.raw6 {
-		return "v4[" + l.raw4.SendMode() + "] v6[" + l.raw6.SendMode() + "]"
+		base = "v4[" + l.raw4.SendMode() + "] v6[" + l.raw6.SendMode() + "]"
+	} else if l.raw != nil {
+		base = l.raw.SendMode()
 	}
-	if l.raw != nil {
-		return l.raw.SendMode()
+	if l.h3Conn != nil {
+		return base + " + udp_h3"
 	}
-	return "none"
+	return base
+}
+
+// MasqueradePacketConn 在启用了同端口 UDP H3 通道（纯 H3 或默认 TCP+UDP 双模）时，
+// 返回未认证 UDP 流量的 net.PacketConn 分流口，供上层 quic-go/http3 启动真实 HTTP/3 伪装站。
+func (l *Listener) MasqueradePacketConn() net.PacketConn {
+	if l.h3Demux == nil {
+		return nil
+	}
+	return l.h3Demux
 }
 
 // rawFor 返回处理该地址族使用的 raw socket。
@@ -487,6 +533,9 @@ func (l *Listener) RemovePasswords(passwords []string) error {
 	for addr, s := range l.byAddr {
 		if _, hit := gone[s.credentialPassword]; hit {
 			delete(l.byAddr, addr)
+			if s.h3Mode && l.h3ByCID != nil {
+				delete(l.h3ByCID, s.h3DCID)
+			}
 			victims = append(victims, s)
 		}
 	}
@@ -554,6 +603,15 @@ func (l *Listener) Close() error {
 	var err error
 	l.closeOnce.Do(func() {
 		l.cancel()
+		// 无论纯 H3 还是 TCP+UDP 双模，只要启用了 UDP H3 通道都必须先关 demux 与 udpConn。
+		if l.h3Demux != nil {
+			_ = l.h3Demux.Close()
+		}
+		if l.h3Conn != nil {
+			if cerr := l.h3Conn.Close(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
 		// 关所有 raw socket 会唤醒阻塞在 Recv 上的读协程（双栈有两条）。
 		for _, r := range l.uniqueRaws() {
 			if cerr := r.Close(); cerr != nil && err == nil {
@@ -570,6 +628,9 @@ func (l *Listener) Close() error {
 	}
 	l.byAddr = make(map[netip.AddrPort]*Session)
 	l.pending = make(map[netip.AddrPort]*synState)
+	if l.h3ByCID != nil {
+		l.h3ByCID = make(map[[h3DCIDLen]byte]*Session)
+	}
 	l.mu.Unlock()
 
 	for _, s := range sessions {
@@ -628,6 +689,7 @@ func (l *Listener) recvLoop() {
 		wake.Reset(5 * time.Millisecond)
 		if !got {
 			flushPendingACKs(pendingAck)
+			l.tickSessions(time.Now())
 			continue
 		}
 		if res.err != nil {
@@ -752,6 +814,29 @@ func flushPendingACKs(pendingAck map[*Session]struct{}) {
 		if !sess.hasPendingACK() || sess.closed.Load() {
 			delete(pendingAck, sess)
 		}
+	}
+}
+
+// tickSessions 在 5ms 心跳时检查所有活跃会话的乱序超时冲刷与 L3 尾部 RTO 补洞。
+// 直连会话（l3Mode=false 且无乱序缓存）直接跳过，零开销；
+// 处于 Split-TCP 透明代理路径的服务端下行会话可借此防止尾部单包丢失卡死透明代理。
+func (l *Listener) tickSessions(now time.Time) {
+	l.mu.RLock()
+	if len(l.byAddr) == 0 {
+		l.mu.RUnlock()
+		return
+	}
+	sessions := make([]*Session, 0, len(l.byAddr))
+	for _, s := range l.byAddr {
+		sessions = append(sessions, s)
+	}
+	l.mu.RUnlock()
+	for _, s := range sessions {
+		if s.h3Mode || s.closed.Load() {
+			continue
+		}
+		s.flushExpiredOOO(now)
+		s.checkRetransmit(now)
 	}
 }
 
@@ -1298,6 +1383,12 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	}
 	if p.Flags&TCPACK != 0 {
 		sess.peerWin = uint32(p.Window) << sess.peerWScale
+		if sess.peerWin > 0 && sess.peerWin < peerWinThrottleMax {
+			// 首包即检测到小接收窗口（Split-TCP 透明代理典型特征），
+			// 立即激活 L3 精准补洞模式，保护紧随其后的 ServerHello 与下行数据。
+			sess.l3Mode = true
+			sess.lastAckAdvance = time.Now()
+		}
 	}
 	sess.mu.Unlock()
 
@@ -1457,6 +1548,9 @@ func (l *Listener) maintainLoop() {
 		var expired []*Session
 		l.mu.Lock()
 		for addr, s := range l.byAddr {
+			if s.h3Mode {
+				continue
+			}
 			if l.idleTimeout > 0 && s.idleFor() > l.idleTimeout {
 				delete(l.byAddr, addr)
 				expired = append(expired, s)

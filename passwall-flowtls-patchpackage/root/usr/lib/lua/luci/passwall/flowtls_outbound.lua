@@ -85,6 +85,11 @@ return function(orig)
 		-- 伪 ClientHello 的 SNI（外层外观）
 		result.sni = str(node.sni)
 
+		-- 传输伪装模式：tcptls（默认）/ h3（UDP + QUIC/HTTP3）
+		if node.flowtls_transport == "tcptls" or node.flowtls_transport == "h3" then
+			result.transport = node.flowtls_transport
+		end
+
 		-- tsubasa 内层不再使用 QUIC/TLS，清掉旧配置里的 insecure。
 		result.insecure = nil
 

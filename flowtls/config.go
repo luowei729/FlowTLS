@@ -12,6 +12,26 @@ import (
 	"net/netip"
 )
 
+// 传输伪装模式。
+const (
+	// TransportTCPTLS 是默认模式：FakeTCP + 伪 TLS 1.3 记录（需 root/CAP_NET_RAW 或 WinDivert）。
+	TransportTCPTLS = "tcptls"
+	// TransportH3 是可选模式：标准 UDP + 伪 QUIC v1 / HTTP/3 报文外观（零特权，绕过 TCP 透明代理与限速）。
+	TransportH3 = "h3"
+)
+
+// ParseTransport 校验 transport 取值，空串默认返回 TransportTCPTLS。
+func ParseTransport(mode string) (string, error) {
+	switch mode {
+	case "", TransportTCPTLS:
+		return TransportTCPTLS, nil
+	case TransportH3:
+		return TransportH3, nil
+	default:
+		return "", fmt.Errorf("flowtls: 未知 transport %q（可选 tcptls / h3）", mode)
+	}
+}
+
 // 握手模式。取值与 Rust `faketcp.handshake` 一致。
 const (
 	// HandshakeSymbolic 执行标准三次握手（默认）。
@@ -74,6 +94,8 @@ type ClientConfig struct {
 	ISNMark uint16
 	// Handshake 是握手模式（HandshakeSymbolic / HandshakeNone）。
 	Handshake string
+	// Transport 是外层传输伪装模式：tcptls（默认）/ h3。
+	Transport string
 	// Logger 是诊断日志出口；nil 表示静默（见 log.go 的说明）。
 	//
 	// 适配层直接传 sing-box 的 logger，日志级别因此完全由 `log.level` 控制，
@@ -125,6 +147,11 @@ func (c *ClientConfig) Validate() error {
 	if c.Handshake == "" {
 		c.Handshake = HandshakeSymbolic
 	}
+	tr, err := ParseTransport(c.Transport)
+	if err != nil {
+		return err
+	}
+	c.Transport = tr
 	return nil
 }
 
@@ -166,6 +193,8 @@ type ServerConfig struct {
 	// 两端共用，`check.rs:497` 对两端都做取值校验，因此这里保留以保持
 	// 配置语义一致（写错值会在两端都报错，而不是只在客户端报）。
 	Handshake string
+	// Transport 是外层传输伪装模式：tcptls（默认）/ h3。
+	Transport string
 	// UDPEnabled 对应 Rust `udp.enabled`（默认 true）。
 	//
 	// 默认值在 Rust 里是 true，而 Go 的 bool 零值是 false，所以这里用指针
@@ -222,6 +251,11 @@ func (s *ServerConfig) Validate() error {
 	if s.Handshake == "" {
 		s.Handshake = HandshakeSymbolic
 	}
+	tr, err := ParseTransport(s.Transport)
+	if err != nil {
+		return err
+	}
+	s.Transport = tr
 	if s.UDPMaxSessions <= 0 {
 		s.UDPMaxSessions = 256
 	}

@@ -350,6 +350,7 @@ export default async () => {
     // sni 用于伪 ClientHello 外观（tsubasa 内层不再使用 QUIC/TLS）
     const sni = params.sni || params.peer
     if (sni) node.sni = sni
+    if (params.transport === 'tcptls' || params.transport === 'h3') node.transport = params.transport
     if (params.handshake === 'symbolic' || params.handshake === 'none') node.handshake = params.handshake
     const udp = params.udp ?? params.udp_enabled
     if (udp === '1' || udp === '0') node.udp_enabled = udp === '1'
@@ -378,6 +379,7 @@ export default async () => {
       password: node.password
     }
     if (node.sni) out.sni = node.sni
+    if (node.transport) out.transport = node.transport
     if (node.handshake) out.handshake = node.handshake
     if (node.isn_mark) out.isn_mark = node.isn_mark
     if (typeof node.udp_enabled === 'boolean') out.udp_enabled = node.udp_enabled

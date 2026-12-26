@@ -133,6 +133,11 @@ local function build(szType, content, result, H)
                 result.sni = params.peer
         end
 
+        -- 传输伪装模式：tcptls（默认）/ h3（UDP + QUIC/HTTP3）
+        if params.transport == "tcptls" or params.transport == "h3" then
+                result.flowtls_transport = params.transport
+        end
+
         -- 三次握手：symbolic（默认）/ none。
         -- 只认这两个值，别的值会让核心启动失败（ParseHandshake 拒绝），
         -- 宁可忽略也不要写进去。

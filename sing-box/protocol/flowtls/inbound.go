@@ -58,6 +58,7 @@ type Inbound struct {
 
 	server *fttsubasa.Server
 	masq   *ft.Masquerade
+	h3Masq *h3Masquerade
 
 	// udpOn 对应 Rust `udp.enabled`；udpIdleTimeout / udpMaxSessions 对应
 	// `udp.timeout_secs` / `udp.max_sessions`。
@@ -120,6 +121,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	// 握手参数在这里就校验，让 `sing-box check` 能拓出拼写错误
 	// （Rust config 校验同样在建连前）。
 	if _, err := ft.ParseHandshake(options.Handshake); err != nil {
+		return nil, err
+	}
+	if _, err := ft.ParseTransport(options.Transport); err != nil {
 		return nil, err
 	}
 	// 方案 B（内核代握 + ClientHello HMAC 静默接管）必须启用内置伪装站：
@@ -185,6 +189,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if err != nil {
 		return err
 	}
+	transport, err := ft.ParseTransport(h.opts.Transport)
+	if err != nil {
+		return err
+	}
 	// 凭据归一（NewInbound 已校验过一次，这里拿到实际生效的列表）。
 	// 两处都调同一个函数，所以不会出现「check 用一套规则、启动用另一套」。
 	passwords, err := ft.NormalizePasswords(h.opts.Password, h.opts.Passwords, legacyPasswords(h.opts.Users))
@@ -196,6 +204,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		Listen:         listenAddr,
 		Passwords:      passwords,
 		Handshake:      handshake,
+		Transport:      transport,
 		ISNMark:        h.opts.ISNMark,
 		UDPEnabled:     &h.udpOn,
 		UDPTimeoutSecs: int(h.udpIdleTimeout / time.Second),
@@ -256,10 +265,15 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	h.logger.Info("flowtls 服务端已就绪 ", srv.Addr(),
 		"（凭据 ", srv.Credentials(), " 条）; 发送路径: ", srv.SendMode())
 
-	// 同端口内置伪装网站（必选）：内核原生完成三次握手，首条 ClientHello 经
-	// srv.TakeoverClientHello 校验 HMAC 命中后静默移交 FlowTLS，未命中则正常展示真网站。
+	// 同端口内置伪装网站（必选）：
+	//   - TCP：内核原生完成三次握手，tcptls 模式下挂载 ClientHello HMAC 静默接管；
+	//   - UDP：若已启用同端口 H3 通道，同步挂起真实 HTTP/3 伪装站响应 `curl --http3` 主动探测。
 	if h.opts.Masquerade != nil {
-		m, merr := newMasquerade(h.masqueradeHost(), h.opts.ListenPort, h.opts.Masquerade, srv.TakeoverClientHello, h.logger)
+		var takeover func(netip.AddrPort, []byte) bool
+		if transport != ft.TransportH3 {
+			takeover = srv.TakeoverClientHello
+		}
+		m, merr := newMasquerade(h.masqueradeHost(), h.opts.ListenPort, h.opts.Masquerade, takeover, h.logger)
 		if merr != nil {
 			_ = srv.Close()
 			return merr
@@ -270,6 +284,14 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			defer h.wg.Done()
 			m.Serve()
 		}()
+		if pconn := srv.MasqueradePacketConn(); pconn != nil {
+			h3m, h3err := startH3Masquerade(pconn, h.opts.Masquerade, h.logger)
+			if h3err != nil {
+				h.logger.Warn("flowtls(h3): 同端口 HTTP/3 伪装站启动失败（不影响隧道）: ", h3err)
+			} else {
+				h.h3Masq = h3m
+			}
+		}
 	}
 
 	ctx, cancel := context.WithCancel(h.ctx)
@@ -384,6 +406,9 @@ func (h *Inbound) Close() error {
 	h.closeOnce.Do(func() {
 		if h.cancel != nil {
 			h.cancel()
+		}
+		if h.h3Masq != nil {
+			h.h3Masq.Close()
 		}
 		if h.masq != nil {
 			h.masq.Close()

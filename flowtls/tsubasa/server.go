@@ -9,6 +9,7 @@ package tsubasa
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"sync"
 
@@ -113,6 +114,12 @@ func (s *Server) RemovePasswords(passwords []string) error {
 // TakeoverClientHello 供同端口 Masquerade 在内核完成三次握手后校验首条 ClientHello 并静默接管。
 func (s *Server) TakeoverClientHello(client netip.AddrPort, record []byte) bool {
 	return s.listener.TakeoverClientHello(client, record)
+}
+
+// MasqueradePacketConn 在 H3 模式下返回同端口未认证 UDP 流量的 net.PacketConn 分流口，
+// 供上层 quic-go/http3 启动真实 HTTP/3 伪装站；tcptls 模式返回 nil。
+func (s *Server) MasqueradePacketConn() net.PacketConn {
+	return s.listener.MasqueradePacketConn()
 }
 
 // Close 停止服务并关闭所有连接。

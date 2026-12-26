@@ -155,7 +155,12 @@ type ParsedPacket struct {
 	// TSVal 必须回显到回包的 TSecr 里，否则对端/中间盒会认为时间戳不合法。
 	TSVal, TSecr uint32
 	HasTS        bool
-	Payload      []byte
+	// SACKs 记录 TCP SACK 选项（kind=5，RFC 2018）携带的已收到不连续字节区间 [left, right)，
+	// 最多解析 4 组，零堆分配。直连 FakeTCP 对端从不发 SACK，SACKCount 恒为 0；
+	// 经 Split-TCP 透明代理时，透明代理靠它精确通告缺失的 TCP 段空洞。
+	SACKs     [4][2]uint32
+	SACKCount int
+	Payload   []byte
 }
 
 // sum16 做 16 位反码求和，IP 头和 TCP 伪头校验共用。
@@ -337,6 +342,14 @@ func parseTCPHeader(tcp []byte, src, dst netip.Addr, ipID uint16) (ParsedPacket,
 		}
 		if kind == 3 && l == 3 {
 			p.WScale = int(tcp[i+2])
+		}
+		// SACK 块：kind=5，长度按 RFC 2018 必为 2 + 8*k（k >= 1），每组为 [leftEdge, rightEdge)
+		if kind == 5 && l >= 10 && (l-2)%8 == 0 {
+			for off := i + 2; off+8 <= i+l && p.SACKCount < len(p.SACKs); off += 8 {
+				p.SACKs[p.SACKCount][0] = binary.BigEndian.Uint32(tcp[off : off+4])
+				p.SACKs[p.SACKCount][1] = binary.BigEndian.Uint32(tcp[off+4 : off+8])
+				p.SACKCount++
+			}
 		}
 		// 时间戳：kind=8 len=10，后跟 TSval(4) + TSecr(4)
 		if kind == 8 && l == 10 {

@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -465,6 +466,210 @@ func TestSessionPeerWindowThrottle(t *testing.T) {
 	})
 	if len(pkt) != IPHdrLen+20+5 {
 		t.Fatalf("NoTS=true 应生成 20B TCP 头（总长 %d），实际 %d", IPHdrLen+20+5, len(pkt))
+	}
+}
+
+// TestL3SACKAndDupAckRetransmit 验证方案 A（L3 双态自适应精准补洞）：
+//  1. parseTCPHeader 正确解析 RFC 2018 TCP SACK（kind=5）多组区间且零堆分配；
+//  2. 小窗口激活 l3Mode 后，发出的段记录在 txRing 中；收到 SACK 时毫秒级精准重发缺失段，
+//     携带最新 TSval（防 PAWS 丢弃）且不推进 s.seq；
+//  3. 收到 3×DUP-ACK 时重发队头最早未确认段；收到推进 ACK 后自动回收 txRing；
+//  4. 直连大窗口（>= 2MB）且无 SACK 时 l3Mode=false，txRing 为空、零重传零开销。
+func TestL3SACKAndDupAckRetransmit(t *testing.T) {
+	// 1) 验证 TCP SACK 选项（kind=5）解析
+	src := netip.MustParseAddr("203.0.113.10")
+	dst := netip.MustParseAddr("198.51.100.7")
+	// 构造含 TS(12B) + NOP,NOP + SACK(2+16=18B) 共 32B TCP 选项的报文
+	opts := make([]byte, 32)
+	writeTSOption(opts[0:12], 123456, 654321)
+	opts[12] = 0x01 // NOP
+	opts[13] = 0x01 // NOP
+	opts[14] = 0x05 // SACK kind
+	opts[15] = 18   // 2 + 2*8
+	binary.BigEndian.PutUint32(opts[16:20], 2000)
+	binary.BigEndian.PutUint32(opts[20:24], 3000)
+	binary.BigEndian.PutUint32(opts[24:28], 4000)
+	binary.BigEndian.PutUint32(opts[28:32], 5000)
+	rawIP := BuildPacket(src, dst, 443, 50000, TcpSeg{
+		Seq:     100,
+		Ack:     1000,
+		Flags:   TCPACK,
+		Window:  129,
+		Options: opts,
+	})
+	// 拼 14B 以太网头送入 ParseFrame
+	eth := make([]byte, 14+len(rawIP))
+	binary.BigEndian.PutUint16(eth[12:14], 0x0800)
+	copy(eth[14:], rawIP)
+	parsed, ok := ParseFrame(eth)
+	if !ok {
+		t.Fatal("ParseFrame 解析含 SACK 的报文失败")
+	}
+	if parsed.SACKCount != 2 || parsed.SACKs[0] != [2]uint32{2000, 3000} || parsed.SACKs[1] != [2]uint32{4000, 5000} {
+		t.Fatalf("SACK 解析结果错误: count=%d sacks=%v", parsed.SACKCount, parsed.SACKs)
+	}
+
+	// 2) 验证 L3 模式下 SACK 精准补洞 + 最新 TSval（防 PAWS）+ 不推进 seq
+	var captured [][]byte
+	sess := &Session{
+		localIP:    src,
+		peer:       netip.AddrPortFrom(dst, 50000),
+		localPort:  443,
+		remotePort: 50000,
+		clock:      NewTcpClockAt(10000),
+		seq:        1000,
+		peerAck:    1000,
+		peerSeq:    500,
+		peerWScale: 9,
+		peerWin:    129 << 9, // 66KB 小窗口
+		l3Mode:     true,
+		rx:         make(chan []byte, 16),
+		closeCh:    make(chan struct{}),
+		retxSink: func(pkts [][]byte) {
+			for _, p := range pkts {
+				cp := make([]byte, len(p))
+				copy(cp, p)
+				captured = append(captured, cp)
+			}
+		},
+	}
+
+	// 连续发出 3 段：[1000,1100)、[1100,1200)、[1200,1300)
+	sess.mu.Lock()
+	sess.appendSegmentAtLocked(nil, make([]byte, 100), TCPPSH|TCPACK, 10001)
+	sess.appendSegmentAtLocked(nil, make([]byte, 100), TCPPSH|TCPACK, 10002)
+	sess.appendSegmentAtLocked(nil, make([]byte, 100), TCPPSH|TCPACK, 10003)
+	seqAfterSend := sess.seq
+	sess.mu.Unlock()
+	if seqAfterSend != 1300 || len(sess.txRing) != 3 {
+		t.Fatalf("发出 3 段后 seq=%d txRing=%d，预期 1300 / 3", seqAfterSend, len(sess.txRing))
+	}
+
+	// 模拟透明代理收到段 1 和段 3，唯独丢了段 2 [1100,1200)：发 Ack=1100 + SACK=[1200,1300)
+	time.Sleep(5 * time.Millisecond)
+	sess.handleIncoming(ParsedPacket{
+		Flags:     TCPACK,
+		Seq:       500,
+		Ack:       1100,
+		Window:    129,
+		HasTS:     true,
+		TSVal:     88888,
+		SACKCount: 1,
+		SACKs:     [4][2]uint32{{1200, 1300}},
+	})
+
+	if len(captured) != 1 {
+		t.Fatalf("SACK 应精确补发 1 个缺失段，实际补发 %d 个", len(captured))
+	}
+	retxEth := make([]byte, 14+len(captured[0]))
+	binary.BigEndian.PutUint16(retxEth[12:14], 0x0800)
+	copy(retxEth[14:], captured[0])
+	rp, ok := ParseFrame(retxEth)
+	if !ok {
+		t.Fatal("补发报文无法解析")
+	}
+	if rp.Seq != 1100 || len(rp.Payload) != 100 {
+		t.Fatalf("补发段应为 [1100,1200)，实际 seq=%d len=%d", rp.Seq, len(rp.Payload))
+	}
+	if rp.TSVal <= 10003 || rp.TSecr != 88888 {
+		t.Fatalf("补发段必须带最新 TSval(>10003) 与最新 TSecr(88888) 防 PAWS，实际 tsval=%d tsecr=%d", rp.TSVal, rp.TSecr)
+	}
+	if sess.seq != 1300 {
+		t.Fatalf("补发旧段绝不能推进 s.seq，实际 seq=%d", sess.seq)
+	}
+	if len(sess.txRing) != 2 {
+		t.Fatalf("Ack=1100 后应回收第 1 段，txRing 预期剩 2 段，实际 %d", len(sess.txRing))
+	}
+
+	// 3) 收到 Ack=1300 确认全部段后，txRing 应彻底清空
+	sess.handleIncoming(ParsedPacket{
+		Flags:  TCPACK,
+		Seq:    500,
+		Ack:    1300,
+		Window: 256,
+	})
+	if len(sess.txRing) != 0 {
+		t.Fatalf("Ack=1300 后 txRing 应清空，实际剩 %d", len(sess.txRing))
+	}
+
+	// 4) 直连大窗口（33.5MB）无 SACK：l3Mode=false，发包不写入 txRing，零开销
+	direct := &Session{
+		localIP:    src,
+		peer:       netip.AddrPortFrom(dst, 50001),
+		localPort:  443,
+		remotePort: 50001,
+		clock:      NewTcpClock(),
+		seq:        2000,
+		peerAck:    2000,
+		peerWScale: 9,
+		peerWin:    65535 << 9,
+		rx:         make(chan []byte, 16),
+		closeCh:    make(chan struct{}),
+	}
+	direct.mu.Lock()
+	direct.appendSegmentAtLocked(nil, make([]byte, 100), TCPPSH|TCPACK, 100)
+	direct.mu.Unlock()
+	if direct.l3Mode || len(direct.txRing) != 0 {
+		t.Fatalf("直连大窗口不应激活 l3Mode 或分配 txRing: l3Mode=%v len=%d", direct.l3Mode, len(direct.txRing))
+	}
+
+	// 5) 验证接收侧乱序时不跳号确认（peerSeq 停在连续边界）且 L3 模式下自动发带 SACK 的 DUP-ACK
+	srvCodec, _ := NewServerCodec("sack-rx-secret")
+	cliCodec, _ := NewClientCodec("sack-rx-secret")
+	cliCodec.MarkEstablished()
+	var sackAcks [][]byte
+	rxSess := &Session{
+		localIP:    dst,
+		peer:       netip.AddrPortFrom(src, 443),
+		localPort:  50002,
+		remotePort: 443,
+		codec:      cliCodec,
+		clock:      NewTcpClock(),
+		seq:        500,
+		peerSeq:    10000,
+		peerWScale: 9,
+		peerWin:    250 << 9,
+		l3Mode:     true,
+		rx:         make(chan []byte, 16),
+		closeCh:    make(chan struct{}),
+		retxSink: func(pkts [][]byte) {
+			for _, p := range pkts {
+				cp := make([]byte, len(p))
+				copy(cp, p)
+				sackAcks = append(sackAcks, cp)
+			}
+		},
+	}
+	rec1 := srvCodec.Seal([]byte("seg-1"))
+	rec2 := srvCodec.Seal([]byte("seg-2"))
+	rec3 := srvCodec.Seal([]byte("seg-3"))
+	// 先收段 1（按序）
+	rxSess.handleIncoming(ParsedPacket{Seq: 10000, Flags: TCPPSH | TCPACK, Payload: rec1})
+	wantAck := uint32(10000 + len(rec1))
+	if rxSess.peerSeq != wantAck {
+		t.Fatalf("段 1 按序到达后 peerSeq 应为 %d，实际 %d", wantAck, rxSess.peerSeq)
+	}
+	// 跳过段 2，先收段 3（乱序）：peerSeq 必须停在 wantAck 绝不能跳号，且应立即发出带 SACK 的 DUP-ACK
+	seg3Seq := wantAck + uint32(len(rec2))
+	rxSess.handleIncoming(ParsedPacket{Seq: seg3Seq, Flags: TCPPSH | TCPACK, Payload: rec3})
+	if rxSess.peerSeq != wantAck {
+		t.Fatalf("乱序到达段 3 时 peerSeq 绝不能跳号确认空洞，预期 %d 实际 %d", wantAck, rxSess.peerSeq)
+	}
+	if len(sackAcks) != 1 {
+		t.Fatalf("L3 模式收到乱序段应立即发出 1 个 SACK DUP-ACK，实际 %d 个", len(sackAcks))
+	}
+	se := make([]byte, 14+len(sackAcks[0]))
+	binary.BigEndian.PutUint16(se[12:14], 0x0800)
+	copy(se[14:], sackAcks[0])
+	sp, ok := ParseFrame(se)
+	if !ok || sp.Ack != wantAck || sp.SACKCount != 1 || sp.SACKs[0] != [2]uint32{seg3Seq, seg3Seq + uint32(len(rec3))} {
+		t.Fatalf("SACK DUP-ACK 内容错误: ok=%v ack=%d(want %d) sackCnt=%d sacks=%v", ok, sp.Ack, wantAck, sp.SACKCount, sp.SACKs)
+	}
+	// 补齐段 2 后，peerSeq 一次性推进到段 3 末尾，且 3 条记录全部无损解出
+	rxSess.handleIncoming(ParsedPacket{Seq: wantAck, Flags: TCPPSH | TCPACK, Payload: rec2})
+	wantEnd := seg3Seq + uint32(len(rec3))
+	if rxSess.peerSeq != wantEnd || len(rxSess.rx) != 3 {
+		t.Fatalf("补齐段 2 后 peerSeq 应推进至 %d 且解出 3 条记录，实际 peerSeq=%d rx=%d", wantEnd, rxSess.peerSeq, len(rxSess.rx))
 	}
 }
 

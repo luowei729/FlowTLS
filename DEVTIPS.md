@@ -6,6 +6,21 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 205. 可选 H3 (QUIC/UDP) 伪装模式与同端口 TCP+UDP 双模共存实测要点（2026-12-26 13:55 北京时间）
+
+- **为什么引入 H3 伪装模式（`transport: "h3"`）**：
+  - 同窗口交替对照实测发现，部分机房入口的 Split-TCP 透明代理/TCP QoS 会对**所有 TCP 连接**（连 100% 原生 Linux 内核 TCP 的 AnyTLS 也会在 5 轮冷启动中 4 轮掉至 `60~91 KB/s`）随机压速，而同机房高端口 UDP 完全绕过 TCP 透明代理；
+  - 新增 `h3` 模式后，服务端默认同端口同时监听 **TCP FakeTCP (`tcptls`) + UDP H3 (`h3`)**，并同时挂起真实 **HTTPS + HTTP/3 (`quic-go/http3`, ALPN `h3`)** 双伪装站（未认证 UDP 探测报文经 `MasqueradePacketConn()` 零修改转交给真实 HTTP/3 站），客户端可按面板下发或手动无缝切换；
+  - `h3` 模式走标准用户态 UDP，无需 root / `CAP_NET_RAW` / nftables / WinDivert，外层为 RFC 9000 QUIC v1 Initial（`>=1200B`，0-RTT 鉴权）+ 1-RTT Short Header（37B 开销 + 8B DCID 原生支持 NAT 漫游），高端口实测 5/5 冷启动稳定 `6.74 ~ 9.92 MB/s`（RTT `39ms`）。
+- **部署注意**：国内出口与部分机房会直接封锁 **`UDP 443`**（抓包显示服务端网卡 0 收包），启用 `h3` 模式时节点端口应避开 `443`（推荐 `8443` / `9443` 或高端口）。
+
+## 204. Split-TCP 路径下外层 TCP SACK 记分板必须与内层 10ms 交付解耦（2026-12-26 13:50 北京时间）
+
+- **踩坑记录**：针对 Split-TCP 透明代理的 `SACK` / `DUP-ACK` 精准补洞时，如果接收侧为了等透明代理 1 RTT 重传而把 `rxOOO` 交付上限拉长到 `120ms`，一旦公网出现真实丢包就会造成 **TCP-over-TCP 队头阻塞雪崩**（内层 `tsubasa` 120ms 断流触发大量重传与 FEC 放大，吞吐直接跌至 `11~90 KB/s`）；反之如果客户端乱序时直接把回程 TCP `ACK` 跳到最高 `seq`，透明代理的 TCP 拥塞控制会误判 0% 丢包并无限拉爆 `cwnd` 砸穿队列。
+- **正确解耦设计（`rev.44`）**：
+  1. 发送端在 `l3Mode` 下用 `txRing`（最多 512 段）响应 `SACK`（首次 0ms 延迟、后续 5ms 冷却）与 `3×DUP-ACK` / 100ms RTO，重发时用最新 `peerSeq` + 最新 `TSVal` 重封（防 PAWS 丢弃）且绝不推进 `s.seq`；
+  2. 接收端将外层纯序号记分板 `rxRcvNxt` / `rxSackSpans`（只记区间不存载荷，用于发送 100% 合规的连续 `ACK` + RFC 2018 `SACK DUP-ACK`，300ms 超时防死锁）与内层 `rxOOO`（保持 `16 段 / 64KB / 10ms` 极速非阻塞交付）彻底解耦，直连 FakeTCP 对端 `l3Mode=false` 保持零分配零开销。
+
 ## 203. 透明代理防超窗需覆盖完整 RTT + 精确 SYN WScale + RFC 5681 每 2 段快速 ACK + TS 选项自适应（2026-12-26 12:25 北京时间）
 
 - **复测发现**：`rev.42` 的 `peerWinMaxWait = 15ms` 短于跨境 RTT（`42~57ms`），在透明代理窗口仍处 `66KB` 起步阶段时偶发 15ms 过早超时放行，导致超窗包再次砸满缓冲、窗口卡在 `63~73KB` 掉回 `60%` 丢包；此外盲猜服务端 `peerWScale = 9` 会在 `wscale=7` 的中间盒上高估窗口 4 倍。

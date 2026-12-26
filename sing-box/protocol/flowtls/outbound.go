@@ -117,6 +117,9 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if _, err := ft.ParseHandshake(options.Handshake); err != nil {
 		return nil, err
 	}
+	if _, err := ft.ParseTransport(options.Transport); err != nil {
+		return nil, err
+	}
 
 	networkList := options.Network.Build()
 	if len(networkList) == 0 {
@@ -256,6 +259,10 @@ func (o *Outbound) connect(ctx context.Context) (*fttsubasa.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	transport, err := ft.ParseTransport(o.opts.Transport)
+	if err != nil {
+		return nil, err
+	}
 	// tsubasa 内层不再使用 TLS（外层 AEAD 已提供完整加密鉴权），
 	// 仍保留 options.Insecure 解析兼容性。
 	_ = allowInsecureFromOptions(o.opts)
@@ -278,6 +285,7 @@ func (o *Outbound) connect(ctx context.Context) (*fttsubasa.Client, error) {
 			SourcePort: o.opts.SourcePort,
 			ISNMark:    o.opts.ISNMark,
 			Handshake:  handshake,
+			Transport:  transport,
 			// 防火墙规则由 flowtls 库强制写入（没有开关）：SYN-ACK 一回，
 			// 内核就会发现没有对应 socket 并回 RST，中间设备会立即拆掉 NAT 映射。
 			// 注入 sing-box logger：传输层日志全部由 `log.level` 控制。

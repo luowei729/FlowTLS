@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## 2026-12-26 13:55 (北京时间) — 1.14.4-rev.44
+
+### 新特性：可选 H3 (QUIC v1 / HTTP/3) UDP 伪装模式 + 服务端默认 TCP+UDP 同端口双模监听与真实 HTTP/3 伪装站
+
+- **全生态新增 `transport` 字段（默认 `tcptls`，可选 `h3`）**：
+  - 服务端（`flowtls/listener.go` + `flowtls/h3.go`）默认在同端口同时监听 **TCP FakeTCP (`tcptls`) + UDP H3 (`h3`)**，并同时挂起同端口真实 **HTTPS (TCP)** 与 **HTTP/3 (UDP, `quic-go/http3`, ALPN `h3`)** 伪装站（未认证 UDP 探测报文经 `MasqueradePacketConn()` 零修改转交给真实 HTTP/3 站返回 `Server: nginx` 响应）；客户端可按面板订阅下发或在本地随时手动切换 `tcptls` / `h3`，服务端零重启无缝兼容；
+  - `h3` 模式走标准用户态 UDP socket（零 root、零 `CAP_NET_RAW`、零 nftables、零 WinDivert 驱动），外层严格遵循 RFC 9000 QUIC v1 外观（首包 `>= 1200B` QUIC Initial 0-RTT 鉴权，稳态为 `Fixed Bit=1` + 8B DCID 1-RTT Short Header，外层开销仅 37 字节且原生支持 NAT 漂移漫游），内层 100% 复用 `tsubasa` FEC 与 OWD 拥塞控制；实测在带 TCP 透明代理/限速的机房高端口上 5/5 轮冷启动稳定跑出 `6.74 ~ 9.92 MB/s`（RTT `39ms`）。
+- **新增/更新文件**：
+  - `flowtls/h3.go`、`flowtls/h3_test.go`、`flowtls/config.go`、`flowtls/codec.go`、`flowtls/masquerade.go`、`flowtls/session.go`、`flowtls/client.go`、`flowtls/listener.go`、`flowtls/tsubasa/server.go`；
+  - `sing-box/option/flowtls.go`、`sing-box/protocol/flowtls/outbound.go`、`sing-box/protocol/flowtls/inbound.go`、`sing-box/protocol/flowtls/h3_masquerade.go`；
+  - `plugin-node-convert.js`、`passwall-flowtls-patchpackage/root/usr/lib/lua/luci/passwall/flowtls_{fields,outbound,subscribe}.lua`；
+  - 同步适配 V2bX（`api/panel/node.go`、`core/flowtls/{node,h3_masquerade}.go`）与 v2board（`v2_server_flowtls.transport`、控制器、订阅输出与后台管理表单）。
+
+### 优化：`tcptls` 模式双态自适应 L3 精准补洞与外层 SACK 记分板解耦（方案 A）
+
+- **`flowtls/packet.go`**：`ParsedPacket` 新增零堆分配 RFC 2018 TCP SACK 解析（`kind=5`，最多 4 组）。
+- **`flowtls/session.go`、`flowtls/client.go`、`flowtls/listener.go`**：
+  - **双态自动切换（`l3Mode`）**：检测到小窗（`< 2MB`）、`SACK` 或 `3×DUP-ACK` 时激活并锁存；直连 FakeTCP 对端（`33.5MB` 窗口、无 SACK）零分配、零重传、零开销；
+  - **发送端毫秒级精准补洞（`txRing`）**：`l3Mode` 下缓存最多 512 段已发载荷；收到 `SACK` 首次补洞 0ms 延迟立即重发（后续 5ms 防风暴冷却），重发包用最新 `peerSeq` 与 `TSVal` 重封彻底规避 RFC 7323 PAWS 丢弃且不推进 `seq`；同步支持 `3×DUP-ACK` 与 100ms 尾部 RTO 兜底；小窗阶段 `WriteBatch` 按 4 包微批防超窗；
+  - **接收端外层 SACK 记分板与内层 10ms 交付彻底解耦**：`l3Mode` 下以纯序号区间记分板 `rxRcvNxt` / `rxSackSpans` 严格维护连续确认并主动回发 RFC 2018 `SACK DUP-ACK`（300ms 超时防死锁），内层 `rxOOO` 保持 `16 段 / 64KB / 10ms` 非阻塞极速交付，避免 TCP-over-TCP 队头阻塞。
+- **`flowtls/takeover_test.go`**：新增 `TestL3SACKAndDupAckRetransmit` 覆盖 SACK 解析、防 PAWS 重封补洞、接收侧连续确认与 SACK DUP-ACK 及直连零开销。
+
 ## 2026-12-26 12:25 (北京时间) — 1.14.4-rev.43
 
 ### 优化：体系化 RFC 793 / 7323 / 5681 合规加固（真实 SYN WScale + 完整 RTT 防超窗 + 小窗快速 ACK + TS 选项自适应）

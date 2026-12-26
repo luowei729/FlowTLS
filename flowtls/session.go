@@ -17,6 +17,7 @@ package flowtls
 //   - 不做存活判定：Rust 没有 lastSeenAt / Probe，只有 QUIC idle timeout。
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -64,6 +65,12 @@ func RxQueueCapacity() int { return rxQueueDepth * minQUICPayload }
 type Session struct {
 	raw   *rawSocket
 	codec *Codec
+	// H3 (QUIC/UDP) 伪装模式字段：仅在 h3Mode=true 时启用，零特权走标准 UDPConn。
+	h3Mode bool
+	h3Conn *net.UDPConn
+	h3DCID [h3DCIDLen]byte
+	h3SCID [h3SCIDLen]byte
+	h3Peer atomic.Pointer[netip.AddrPort]
 	// logger 是诊断日志出口，恒非 nil（构造时经 loggerOr 归一）。
 	//
 	// 它来自 ClientConfig/ServerConfig.Logger，也就是 sing-box 的 logger，
@@ -131,6 +138,17 @@ type Session struct {
 	// 置位后数据段自动切回 20 字节标准 TCP 头，不再硬塞 TS 选项。
 	peerNoTS  bool
 	peerWinCh chan struct{}
+	// l3Mode / txRing / dupAckCnt / lastAckAdvance 构成双态自适应 L3 精准补洞状态（受 mu 保护）。
+	//   - 直连 FakeTCP 对端通告 33.5MB 大窗口且永不发 SACK / DUP-ACK，l3Mode 恒为 false，
+	//     txRing 零分配、零拷贝、零重传，保持 100% 纯粹 UDP 级无队头阻塞体验；
+	//   - 经 Split-TCP 透明代理（初始小窗口 < 2MB、或收到 SACK / 3×DUP-ACK）时自动激活并锁存
+	//     l3Mode，用最新 TSval/Ack 毫秒级精准填平透明代理 TCP 接收栈空洞，避免 64% 假丢包锁死。
+	l3Mode         bool
+	txRing         []txRetxSeg
+	dupAckCnt      int
+	lastAckAdvance time.Time
+	// retxSink 仅用于单测拦截并校验补洞重发包（生产环境恒为 nil）。
+	retxSink func(pkts [][]byte)
 	// peerISN 是对端 SYN 的序号，**创建后永不改变**。
 	//
 	// 服务端用它识别「四元组复用」：客户端源端口固定，重启后 SYN 的 ISN
@@ -205,14 +223,19 @@ type Session struct {
 	wPkt []byte
 
 	// rxFrag / rxFragNextSeq / rxOOO 用于跨连续 TCP 段拼接被 Split-TCP 透明代理切开的
-	// 残缺 TLS Record，并吸收公网 ECMP 造成的微秒级 1~16 包乱序（无队头阻塞）。
-	// 仅由唯一的收包分发协程（客户端 recvLoop / 服务端 Listener.recvLoop）访问，无需加锁。
-	// 正常无乱序直连路径 rxFrag 与 rxOOO 均为空，保持零拷贝零延迟。
+	// 残缺 TLS Record，并吸收公网 ECMP 造成的微秒级乱序（10ms 极速非阻塞交付，无队头阻塞）。
+	// rxRcvNxt / rxSackSpans 是 L3 模式下的外层纯序号记分板（不缓存载荷字节），
+	// 与内层交付彻底解耦：保证回程 ACK/SACK 100% 符合真实 TCP 语义（让透明代理拥塞控制收敛），
+	// 同时绝不扣压内层数据制造 TCP-over-TCP 队头阻塞。
+	// 均仅由唯一的收包分发协程访问，无需加锁。
 	rxFrag         []byte
 	rxFragNextSeq  uint32
 	rxStreamInited bool
 	rxOOO          []rxOOOSeg
 	rxOOOBytes     int
+	rxRcvNxt       uint32
+	rxRcvInited    bool
+	rxSackSpans    []rxSackSpan
 
 	// 统计（供上层日志）
 	pktsSent atomic.Uint64
@@ -422,16 +445,46 @@ type txItem struct {
 	batch  [][]byte
 }
 
-// peerWinThrottleMax 是启用对端窗口保护的阈值（2MB）。
+// txRetxSeg 缓存一条已发出但尚未被对端 TCP ACK 确认的有载荷段，
+// 仅在 l3Mode（Split-TCP 透明代理路径）激活时启用。
+type txRetxSeg struct {
+	seq     uint32
+	endSeq  uint32
+	payload []byte
+	sentAt  time.Time
+	retries uint8
+}
+
+// peerWinThrottleMax 是启用对端窗口保护与 L3 透明代理探测的阈值（2MB）。
 // 直连 FakeTCP 对端通告 65535<<9 ≈ 33.5MB，远高于此阈值，快路径零开销直接跳过；
-// Split-TCP 透明代理起步窗口仅 64KB~150KB，小于此阈值时自动把在途字节压在 peerWin 内，
-// 让透明代理的 TCP autotuning 顺利把窗口放大到 8MB+ 而非因超窗静默丢包。
+// Split-TCP 透明代理起步窗口仅 64KB~150KB，小于此阈值时自动激活 L3 精准补洞与小窗分批流控，
+// 让透明代理的 TCP autotuning 顺利把窗口放大到 8MB+ 而非因超窗丢包卡死。
 const (
 	peerWinThrottleMax = 2 << 20
 	// peerWinMaxWait 取 60ms（覆盖常见跨境链路完整 1 个 RTT 的 ACK 往返），
-	// 防止 15ms 过早超时放行把超窗包砸进 Split-TCP 透明代理 66KB 初始接收缓冲。
+	// 防止过早超时放行把超窗包砸进 Split-TCP 透明代理 66KB 初始接收缓冲。
 	peerWinMaxWait = 60 * time.Millisecond
+
+	// L3 透明代理精准补洞参数（直连模式完全不触发）：
+	//   - txRingMaxSegs: 最多缓存 512 个未确认段（~600KB 上限，防内存失控）
+	//   - txRetxCooldown: 单段补发最小冷却 5ms，防止连续到达的 SACK 重复轰炸同一段
+	//   - txRetxMaxRetries: 单段最多补发 6 次，避免死连接无限重传
+	//   - txRetxMaxBurst: 单次 SACK 最多补发 8 段，防止突发冲击透明代理缓冲
+	//   - txRetxRTO: 尾部单包丢失无后续 SACK 时的兜底重传超时（100ms）
+	txRingMaxSegs    = 512
+	txRetxCooldown   = 5 * time.Millisecond
+	txRetxMaxRetries = 6
+	txRetxMaxBurst   = 8
+	txRetxRTO        = 100 * time.Millisecond
 )
+
+// isSmallWindow 返回当前对端通告窗口是否处于小窗阶段（0 < peerWin < 2MB）。
+func (s *Session) isSmallWindow() bool {
+	s.mu.Lock()
+	small := s.peerWin > 0 && s.peerWin < peerWinThrottleMax
+	s.mu.Unlock()
+	return small
+}
 
 // waitPeerWindow 在对端通告小窗口（< 2MB，如 Split-TCP 透明代理初期）且在途 TCP 字节
 // 已顶满 peerWin 时短时等待新 ACK 推进窗口，最多等 15ms 绝不死锁。
@@ -479,6 +532,12 @@ func (s *Session) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if s.closed.Load() {
 		return 0, net.ErrClosed
 	}
+	if s.h3Mode {
+		if err := s.h3WritePacket(p); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
 	s.waitPeerWindow(uint32(len(p) + 33))
 	buf := s.getTxBuf()
 	now := time.Now()
@@ -512,10 +571,37 @@ func (s *Session) WriteBatch(pkts [][]byte) error {
 	if s.closed.Load() {
 		return net.ErrClosed
 	}
+	if s.h3Mode {
+		for _, p := range pkts {
+			if err := s.h3WritePacket(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if len(pkts) == 1 {
 		_, err := s.WriteTo(pkts[0], nil)
 		return err
 	}
+	// 小窗阶段（如 Split-TCP 透明代理 66KB 起步窗口）按 4 包微批切分并逐批校验窗口，
+	// 避免一次把 32 包（~38KB）整批砸穿初始缓冲造成超窗丢包；窗口放大至 >= 2MB 后自动切回极速整批。
+	if s.isSmallWindow() && len(pkts) > 4 {
+		for off := 0; off < len(pkts); off += 4 {
+			end := off + 4
+			if end > len(pkts) {
+				end = len(pkts)
+			}
+			if err := s.writeBatchChunk(pkts[off:end]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return s.writeBatchChunk(pkts)
+}
+
+// writeBatchChunk 将一批明文数据报在单次持锁内封装并推入发送队列。
+func (s *Session) writeBatchChunk(pkts [][]byte) error {
 	var estBytes uint32
 	for _, p := range pkts {
 		estBytes += uint32(len(p) + 33)
@@ -748,10 +834,152 @@ func (s *Session) appendSegmentAtLocked(dst, payload []byte, flags uint8, tsVal 
 	}
 	dst = BuildPacketInto(dst, src, s.peer.Addr(),
 		s.localPort, s.remotePort, seg)
+	// L3 透明代理模式下缓存已发有载荷段副本，供 SACK / 3×DUP-ACK / RTO 毫秒级精准补洞。
+	// 直连 FakeTCP 对端 l3Mode 恒为 false，此处直接跳过零拷贝零开销。
+	segSeq := s.seq
+	nSeq := seqLen(flags, len(payload))
+	if s.l3Mode && len(payload) > 0 {
+		s.recordTxSegLocked(segSeq, segSeq+nSeq, payload, time.Now())
+	}
 	// TCP 语义：序号按载荷推进
-	s.seq += seqLen(flags, len(payload))
+	s.seq += nSeq
 	s.ipid = NextIPID(s.ipid)
 	return dst
+}
+
+// recordTxSegLocked 在 l3Mode 下将一条已发有载荷段记入环形缓存（调用方必须持有 s.mu）。
+func (s *Session) recordTxSegLocked(seq, endSeq uint32, payload []byte, now time.Time) {
+	if len(s.txRing) >= txRingMaxSegs {
+		// 超出容量上限时淘汰最老的一段，保证内存有严格上界。
+		copy(s.txRing, s.txRing[1:])
+		s.txRing[len(s.txRing)-1] = txRetxSeg{}
+		s.txRing = s.txRing[:len(s.txRing)-1]
+	}
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	s.txRing = append(s.txRing, txRetxSeg{
+		seq:     seq,
+		endSeq:  endSeq,
+		payload: cp,
+		sentAt:  now,
+	})
+}
+
+// buildRetxPacketLocked 用原 seq 但最新 Ack / TSVal / IPID 重封一条缺失段（调用方必须持有 s.mu）。
+// 绝不能复发旧原始报文：携带过期 TSval 会触发对端/透明代理 RFC 7323 PAWS 静默丢弃；
+// 同时绝不能推进 s.seq，避免序号空间错位。
+func (s *Session) buildRetxPacketLocked(seg *txRetxSeg, tsVal uint32) []byte {
+	buf := s.getTxBuf()
+	src := s.localIP
+	if !src.IsValid() && s.raw != nil {
+		src = s.raw.localIP
+	}
+	pkt := BuildPacketInto(buf, src, s.peer.Addr(),
+		s.localPort, s.remotePort, TcpSeg{
+			Seq:     seg.seq,
+			Ack:     s.peerSeq,
+			Flags:   TCPPSH | TCPACK,
+			IPID:    s.ipid,
+			Window:  AdvertisedWindow(len(s.rx) * 1400),
+			TSVal:   tsVal,
+			TSecr:   s.clock.PeerTS,
+			NoTS:    s.peerNoTS,
+			Payload: seg.payload,
+		})
+	s.ipid = NextIPID(s.ipid)
+	return pkt
+}
+
+// trimTxRingLocked 清理所有已被 ack 确认的已发段（调用方必须持有 s.mu）。
+func (s *Session) trimTxRingLocked(ack uint32) {
+	drop := 0
+	for drop < len(s.txRing) && int32(s.txRing[drop].endSeq-ack) <= 0 {
+		s.txRing[drop] = txRetxSeg{}
+		drop++
+	}
+	if drop == 0 {
+		return
+	}
+	rem := len(s.txRing) - drop
+	if rem == 0 {
+		s.txRing = s.txRing[:0]
+		return
+	}
+	copy(s.txRing, s.txRing[drop:])
+	for i := rem; i < len(s.txRing); i++ {
+		s.txRing[i] = txRetxSeg{}
+	}
+	s.txRing = s.txRing[:rem]
+}
+
+// isCoveredBySACK 判断 [seq, endSeq) 是否已被任一 SACK 块完整覆盖。
+func isCoveredBySACK(seq, endSeq uint32, sacks [4][2]uint32, count int) bool {
+	for i := 0; i < count; i++ {
+		if int32(seq-sacks[i][0]) >= 0 && int32(endSeq-sacks[i][1]) <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// sendRetxBatch 将精准补洞构造好的重发包送入发送队列（或单测钩子）。
+func (s *Session) sendRetxBatch(pkts [][]byte) {
+	if len(pkts) == 0 {
+		return
+	}
+	if s.retxSink != nil {
+		s.retxSink(pkts)
+		return
+	}
+	if s.raw == nil || s.closed.Load() {
+		for _, p := range pkts {
+			s.putTxBuf(p)
+		}
+		return
+	}
+	if len(pkts) == 1 {
+		if !s.enqueueTx(pkts[0]) {
+			s.putTxBuf(pkts[0])
+		}
+		return
+	}
+	built := s.getTxBatch(len(pkts))
+	built = append(built, pkts...)
+	if !s.enqueueTxBatch(built) {
+		for _, p := range built {
+			s.putTxBuf(p)
+		}
+		s.putTxBatch(built)
+	}
+}
+
+// checkRetransmit 在 5ms 心跳时检查 L3 模式下是否存在尾部滞留未确认段（RTO 兜底）。
+// 仅在 l3Mode 激活且 txRing 非空时运行，直连模式直接返回零开销。
+func (s *Session) checkRetransmit(now time.Time) {
+	if s.closed.Load() {
+		return
+	}
+	var retx [][]byte
+	s.mu.Lock()
+	if s.l3Mode && len(s.txRing) > 0 && now.Sub(s.lastAckAdvance) >= txRetxRTO {
+		tsVal := s.clock.TSVal()
+		for i := 0; i < len(s.txRing) && len(retx) < 2; i++ {
+			seg := &s.txRing[i]
+			if seg.retries >= txRetxMaxRetries {
+				continue
+			}
+			if now.Sub(seg.sentAt) < txRetxRTO {
+				continue
+			}
+			seg.sentAt = now
+			seg.retries++
+			retx = append(retx, s.buildRetxPacketLocked(seg, tsVal))
+		}
+	}
+	s.mu.Unlock()
+	if len(retx) > 0 {
+		s.sendRetxBatch(retx)
+	}
 }
 
 // sendPureACK 发一个纯 ACK（无载荷）。
@@ -794,6 +1022,16 @@ func (s *Session) sendFIN() {
 // 最后关 raw socket（客户端独占）。
 func (s *Session) Close() error {
 	s.once.Do(func() {
+		if s.h3Mode {
+			s.closed.Store(true)
+			s.readDeadline.stop()
+			close(s.closeCh)
+			// 客户端独占 h3Conn，必须关闭；服务端共享 Listener 的 h3Conn，绝不在这里关。
+			if s.ownsRaw && s.h3Conn != nil {
+				_ = s.h3Conn.Close()
+			}
+			return
+		}
 		// 发送协程必须先起来：sendFIN 要靠它把 FIN 真的发出去，
 		// 而从未发送过数据的会话还没启动过它。
 		s.startTx()
@@ -848,6 +1086,9 @@ func (s *Session) RemoteAddr() net.Addr {
 
 // SendMode 返回底层发送路径描述（供上层记启动日志）。
 func (s *Session) SendMode() string {
+	if s.h3Mode {
+		return "udp_h3"
+	}
 	if s.raw == nil {
 		return "none"
 	}
@@ -900,15 +1141,28 @@ type rxOOOSeg struct {
 	at   time.Time
 }
 
+// rxSackSpan 是 L3 模式下外层 TCP 接收记分板的一段已收到序号区间 [start, end)。
+// 仅存 16 字节元数据（不存载荷），与内层 10ms 非阻塞交付彻底解耦。
+type rxSackSpan struct {
+	start uint32
+	end   uint32
+	at    time.Time
+}
+
 const (
-	// rxOOOMaxSegs / rxOOOMaxBytes / rxOOOMaxWait / rxOOOMaxSpan 共同约束乱序重组器上限：
+	// rxOOOMaxSegs / rxOOOMaxBytes / rxOOOMaxWait / rxOOOMaxSpan 共同约束内层乱序重组器上限：
 	//   - ECMP 引起的常见微乱序跨度仅 1~4 包（< 1ms），16 槽位 / 64KB 足以 100% 吸收；
 	//   - 遇真实网络丢包时，满 16 槽位、满 64KB 或等待满 10ms 即自动跳过空洞强推交付，
-	//     并借助 resyncTLSRecord 重新对齐下一条 TLS Record，绝不引入队头阻塞。
+	//     并借助 resyncTLSRecord 重新对齐下一条 TLS Record，绝不引入外层队头阻塞。
 	rxOOOMaxSegs  = 16
 	rxOOOMaxBytes = 64 * 1024
 	rxOOOMaxWait  = 10 * time.Millisecond
 	rxOOOMaxSpan  = 128 * 1024
+
+	// rxSackMaxSpans / rxSackMaxWait 约束 L3 外层 SACK 记分板上限：
+	// 空洞若超过 300ms 仍未被透明代理重传填平则强制推进 rxRcvNxt，彻底防死锁。
+	rxSackMaxSpans = 16
+	rxSackMaxWait  = 300 * time.Millisecond
 )
 
 // recvBufSize 是收包缓冲大小。
@@ -1135,7 +1389,9 @@ func (s *Session) recvLoop() {
 		}
 		wake.Reset(5 * time.Millisecond)
 		if !got {
-			s.flushExpiredOOO(time.Now())
+			now := time.Now()
+			s.flushExpiredOOO(now)
+			s.checkRetransmit(now)
 			s.flushDelayedACK()
 			continue
 		}
@@ -1243,35 +1499,116 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 	if p.Flags&TCPRST != 0 {
 		return
 	}
-	s.lastSeenAt.Store(time.Now().UnixNano())
+	now := time.Now()
+	s.lastSeenAt.Store(now.UnixNano())
 
+	var retxPkts [][]byte
 	s.mu.Lock()
-	// ack 只增不减：乱序时回退的 ack 会被中间设备当成非法包
-	next := p.Seq + seqLen(p.Flags, len(p.Payload))
-	if next-s.peerSeq < 0x8000_0000 {
-		s.peerSeq = next
+	// 无载荷控制段（如 FIN / 纯 ACK）按常规推进 peerSeq；
+	// 有载荷数据段的 peerSeq 必须严格跟随下方连续字节流边界 rxFragNextSeq 推进，
+	// 绝不能在乱序/丢包时跳号确认，否则透明代理的 TCP 拥塞控制会误判 0% 丢包并无限拉爆 cwnd 砸穿队列。
+	if len(p.Payload) == 0 {
+		next := p.Seq + seqLen(p.Flags, 0)
+		if next-s.peerSeq < 0x8000_0000 {
+			s.peerSeq = next
+		}
 	}
-	// 更新对端最新确认号与通告窗口（供小窗口透明代理防超窗护栏使用）。
+	// 先更新时间戳回显，确保下方若触发补洞重发，重发包携带最新的 TSecr。
+	if p.HasTS && s.peerNoTS {
+		s.peerNoTS = false
+	}
+	s.clock.Observe(p.TSVal, p.HasTS)
+
+	// 更新对端最新确认号、通告窗口与 L3 精准补洞状态。
 	winUpdated := false
 	if p.Flags&TCPACK != 0 {
-		if int32(p.Ack-s.peerAck) > 0 {
+		ackDiff := int32(p.Ack - s.peerAck)
+		if ackDiff > 0 {
 			s.peerAck = p.Ack
+			s.dupAckCnt = 0
+			s.lastAckAdvance = now
 			winUpdated = true
+			if len(s.txRing) > 0 {
+				s.trimTxRingLocked(p.Ack)
+			}
+		} else if ackDiff == 0 && len(p.Payload) == 0 && int32(s.seq-s.peerAck) > 0 {
+			// 纯重复 ACK 且仍有未确认在途数据：透明代理或中间 TCP 栈正在请求补洞。
+			s.dupAckCnt++
+			if s.dupAckCnt >= 3 && !s.l3Mode {
+				s.l3Mode = true
+				s.lastAckAdvance = now
+			}
 		}
 		newWin := uint32(p.Window) << s.peerWScale
 		if newWin != s.peerWin {
 			s.peerWin = newWin
 			winUpdated = true
 		}
+		if newWin > 0 && newWin < peerWinThrottleMax && !s.l3Mode {
+			s.l3Mode = true
+			s.lastAckAdvance = now
+		}
+
+		// 触发路径 1：TCP SACK 精准补洞（最高优先级，< 1ms 精确填平缺失空洞）
+		if p.SACKCount > 0 {
+			if !s.l3Mode {
+				s.l3Mode = true
+				s.lastAckAdvance = now
+			}
+			if len(s.txRing) > 0 {
+				maxRight := p.SACKs[0][1]
+				for i := 1; i < p.SACKCount; i++ {
+					if int32(p.SACKs[i][1]-maxRight) > 0 {
+						maxRight = p.SACKs[i][1]
+					}
+				}
+				tsVal := s.clock.TSVal()
+				for i := range s.txRing {
+					if len(retxPkts) >= txRetxMaxBurst {
+						break
+					}
+					seg := &s.txRing[i]
+					// 只补落在 [peerAck, maxRight) 区间内且未被任何 SACK 块覆盖的真实空洞。
+					if int32(seg.endSeq-s.peerAck) <= 0 {
+						continue
+					}
+					if int32(seg.endSeq-maxRight) > 0 {
+						break
+					}
+					if isCoveredBySACK(seg.seq, seg.endSeq, p.SACKs, p.SACKCount) {
+						continue
+					}
+					if seg.retries >= txRetxMaxRetries {
+						continue
+					}
+					// 首次补洞（retries==0）零延迟立即响应，适配 <1ms 机房近端透明代理；
+					// 已补发过（retries>0）才施加 5ms 冷却，防止连续 SACK 风暴轰炸同一段。
+					if seg.retries > 0 && now.Sub(seg.sentAt) < txRetxCooldown {
+						continue
+					}
+					seg.sentAt = now
+					seg.retries++
+					retxPkts = append(retxPkts, s.buildRetxPacketLocked(seg, tsVal))
+				}
+			}
+		} else if s.dupAckCnt >= 3 && (s.dupAckCnt == 3 || (s.dupAckCnt-3)%2 == 0) && len(s.txRing) > 0 {
+			// 触发路径 2：无 SACK 时的 3×DUP-ACK 快速重传队头最早未确认段。
+			seg := &s.txRing[0]
+			if int32(seg.endSeq-s.peerAck) > 0 && seg.retries < txRetxMaxRetries &&
+				(seg.retries == 0 || now.Sub(seg.sentAt) >= txRetxCooldown) {
+				seg.sentAt = now
+				seg.retries++
+				retxPkts = append(retxPkts, s.buildRetxPacketLocked(seg, s.clock.TSVal()))
+			}
+		}
 	}
-	if p.HasTS && s.peerNoTS {
-		s.peerNoTS = false
-	}
-	s.clock.Observe(p.TSVal, p.HasTS)
 	if len(p.Payload) > 0 {
 		s.ackPend++
 	}
 	s.mu.Unlock()
+	if len(retxPkts) > 0 {
+		s.sendRetxBatch(retxPkts)
+	}
 	if winUpdated && s.peerWinCh != nil {
 		select {
 		case s.peerWinCh <- struct{}{}:
@@ -1286,7 +1623,17 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 		return
 	}
 	s.pktsRecv.Add(1)
-	now := time.Now()
+
+	// L3 模式下更新外层纯序号 SACK 记分板（与下方内层 10ms 交付彻底解耦）：
+	// 透明代理看到 100% 合规的连续 ACK + SACK，拥塞控制健康收敛、绝不砸穿队列。
+	l3 := s.isL3Mode()
+	if l3 {
+		hasHole := s.recordRxSackSpan(p.Seq, p.Seq+uint32(len(p.Payload)), now)
+		s.advancePeerSeq(s.rxRcvNxt)
+		if hasHole {
+			s.sendSackDupACK()
+		}
+	}
 
 	// 首次收到带载荷分段时建立连续字节流基准序号。
 	if !s.rxStreamInited {
@@ -1300,32 +1647,241 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 		// 快路径：严格按序到达，零拷贝直接解包，并顺带冲刷已就绪的乱序缓存段。
 		s.consumeOrderedPayload(p.Seq, p.Payload)
 		s.drainReadyOOO()
+		if !l3 {
+			s.advancePeerSeq(s.rxFragNextSeq)
+		}
 	case diff < 0:
-		// 重复或部分重叠旧段：整段已消费则直接丢弃（省去无效解密），
-		// 若尾部越过 rxFragNextSeq 则仅截出尚未消费的新增后缀无缝衔接。
+		// 重复或透明代理 1 RTT 后重传回来的历史补洞段：
+		// 若尾部越过 rxFragNextSeq 则无缝衔接；否则（属于此前 10ms 跳过空洞后补到的旧段）
+		// 直接尝试解出其中完整 TLS Record 交付给 tsubasa（重复包由 rxDeduper 自动去重，
+		// 缺失包正好补上），零拷贝不污染当前连续流 rxFrag。
 		end := p.Seq + uint32(len(p.Payload))
 		if int32(end-s.rxFragNextSeq) <= 0 {
+			if l3 {
+				s.deliverDetachedPayload(p.Payload)
+			}
 			return
 		}
 		skip := int(s.rxFragNextSeq - p.Seq)
 		s.consumeOrderedPayload(s.rxFragNextSeq, p.Payload[skip:])
 		s.drainReadyOOO()
+		if !l3 {
+			s.advancePeerSeq(s.rxFragNextSeq)
+		}
 	default:
 		// 乱序提前到达（p.Seq > rxFragNextSeq）：
-		// 若跨度过大（> 128KB，说明发生大幅断层），先强推旧缓存再以本段作为新基准。
+		// 内层始终保持 16 段 / 64KB / 10ms 极速非阻塞交付，绝不扣压内层制造队头阻塞。
 		if uint32(diff) > rxOOOMaxSpan {
 			s.flushOOOGap()
 			s.rxFrag = s.rxFrag[:0]
 			s.rxFragNextSeq = p.Seq
 			s.consumeOrderedPayload(p.Seq, p.Payload)
 			s.drainReadyOOO()
+			if !l3 {
+				s.advancePeerSeq(s.rxFragNextSeq)
+			}
 			return
 		}
 		s.insertOOO(p.Seq, p.Payload, now)
+		if !l3 {
+			s.advancePeerSeq(s.rxFragNextSeq)
+		}
 		if len(s.rxOOO) >= rxOOOMaxSegs || s.rxOOOBytes >= rxOOOMaxBytes || now.Sub(s.rxOOO[0].at) >= rxOOOMaxWait {
 			s.flushOOOGap()
 		}
 	}
+}
+
+// isL3Mode 返回当前会话是否处于 L3 透明代理自适应模式。
+func (s *Session) isL3Mode() bool {
+	s.mu.Lock()
+	v := s.l3Mode
+	s.mu.Unlock()
+	return v
+}
+
+// deliverDetachedPayload 对透明代理重传回来的历史段做独立无状态解包交付（不触碰 rxFrag）。
+// 重传段中若含完整 TLS Record 则解密交付给 tsubasa（缺失包正好补上，重复包由 rxDeduper 去重）。
+func (s *Session) deliverDetachedPayload(payload []byte) {
+	if s.codec == nil || len(payload) == 0 {
+		return
+	}
+	established := s.codec.IsEstablished()
+	ForEachRecordConsumed(payload, func(rec TlsRecord) bool {
+		if rec.Type != RecAppData {
+			return true
+		}
+		var (
+			plain []byte
+			ok    bool
+		)
+		if established {
+			plain, ok = s.codec.Open(rec.Payload)
+		} else {
+			plain, ok = s.codec.OpenFirst(rec.Payload)
+			if !ok {
+				plain, ok = s.codec.Open(rec.Payload)
+			}
+		}
+		if ok {
+			s.deliverOwned(plain)
+		}
+		return true
+	})
+}
+
+// recordRxSackSpan 将新到达的字节区间 [start, end) 合并进外层 TCP SACK 记分板，
+// 返回当前是否存在尚未补齐的空洞（需要立即回发 SACK DUP-ACK）。
+func (s *Session) recordRxSackSpan(start, end uint32, now time.Time) bool {
+	if int32(end-start) <= 0 {
+		return len(s.rxSackSpans) > 0
+	}
+	if !s.rxRcvInited {
+		s.rxRcvInited = true
+		s.rxRcvNxt = end
+		return false
+	}
+	// 整段已在连续边界左侧（纯重复旧段）
+	if int32(end-s.rxRcvNxt) <= 0 {
+		return len(s.rxSackSpans) > 0
+	}
+	// 紧贴或覆盖连续边界：直接推进 rxRcvNxt 并吞并已接壤的后续区间
+	if int32(start-s.rxRcvNxt) <= 0 {
+		s.rxRcvNxt = end
+		s.drainRxSackSpans()
+		return len(s.rxSackSpans) > 0
+	}
+	// 落在空洞右侧：插入并合并进 rxSackSpans
+	inserted := false
+	for i := 0; i < len(s.rxSackSpans); i++ {
+		sp := &s.rxSackSpans[i]
+		// 在 sp 左侧且不重叠
+		if int32(end-sp.start) < 0 {
+			s.rxSackSpans = append(s.rxSackSpans, rxSackSpan{})
+			copy(s.rxSackSpans[i+1:], s.rxSackSpans[i:])
+			s.rxSackSpans[i] = rxSackSpan{start: start, end: end, at: now}
+			inserted = true
+			break
+		}
+		// 与 sp 重叠或相邻：合并扩展，并向后吞并所有相邻区间
+		if int32(start-sp.end) <= 0 {
+			if int32(start-sp.start) < 0 {
+				sp.start = start
+			}
+			if int32(end-sp.end) > 0 {
+				sp.end = end
+			}
+			for i+1 < len(s.rxSackSpans) && int32(s.rxSackSpans[i+1].start-sp.end) <= 0 {
+				if int32(s.rxSackSpans[i+1].end-sp.end) > 0 {
+					sp.end = s.rxSackSpans[i+1].end
+				}
+				copy(s.rxSackSpans[i+1:], s.rxSackSpans[i+2:])
+				s.rxSackSpans = s.rxSackSpans[:len(s.rxSackSpans)-1]
+			}
+			inserted = true
+			break
+		}
+	}
+	if !inserted {
+		s.rxSackSpans = append(s.rxSackSpans, rxSackSpan{start: start, end: end, at: now})
+	}
+	// 防止极端丢包时区间数无限增长或空洞永久卡死：超限时强制跳过最老空洞。
+	if len(s.rxSackSpans) > rxSackMaxSpans || now.Sub(s.rxSackSpans[0].at) >= rxSackMaxWait {
+		s.rxRcvNxt = s.rxSackSpans[0].end
+		s.drainRxSackSpans()
+	}
+	return len(s.rxSackSpans) > 0
+}
+
+// drainRxSackSpans 将所有与 rxRcvNxt 接壤或重叠的队头区间合并进 rxRcvNxt。
+func (s *Session) drainRxSackSpans() {
+	for len(s.rxSackSpans) > 0 && int32(s.rxSackSpans[0].start-s.rxRcvNxt) <= 0 {
+		if int32(s.rxSackSpans[0].end-s.rxRcvNxt) > 0 {
+			s.rxRcvNxt = s.rxSackSpans[0].end
+		}
+		copy(s.rxSackSpans, s.rxSackSpans[1:])
+		s.rxSackSpans = s.rxSackSpans[:len(s.rxSackSpans)-1]
+	}
+}
+
+// advancePeerSeq 将回程 TCP ACK 号单调推进到连续已接收字节流边界 target。
+func (s *Session) advancePeerSeq(target uint32) {
+	s.mu.Lock()
+	if target-s.peerSeq < 0x8000_0000 {
+		s.peerSeq = target
+	}
+	s.mu.Unlock()
+}
+
+// buildRxSackBlocks 从外层 SACK 记分板取出前最多 3 组连续的 RFC 2018 SACK 区间 [left, right)。
+func (s *Session) buildRxSackBlocks() ([3][2]uint32, int) {
+	var blocks [3][2]uint32
+	n := len(s.rxSackSpans)
+	if n > len(blocks) {
+		n = len(blocks)
+	}
+	for i := 0; i < n; i++ {
+		blocks[i] = [2]uint32{s.rxSackSpans[i].start, s.rxSackSpans[i].end}
+	}
+	return blocks, n
+}
+
+// sendSackDupACK 构造并发送一个携带 RFC 2018 SACK 块的纯 DUP-ACK（ack = s.peerSeq = rxFragNextSeq）。
+// 让 Split-TCP 透明代理的真实 TCP 栈立即感知丢包并收敛拥塞窗口，同时在 1 RTT 内重传缺失段。
+func (s *Session) sendSackDupACK() {
+	if s.closed.Load() {
+		return
+	}
+	blocks, n := s.buildRxSackBlocks()
+	if n == 0 {
+		return
+	}
+	s.mu.Lock()
+	tsVal := s.clock.TSVal()
+	tsecr := s.clock.PeerTS
+	// 按 RFC 7323 + RFC 2018 拼装 4 字节对齐的 TCP 选项表：
+	//   - 有 TS：12B TS + 2B NOP + 2B SACK 头 + 8B*n（n<=3，总长 <= 40B）
+	//   - 无 TS：2B NOP + 2B SACK 头 + 8B*n（总长 <= 28B）
+	var optsBuf [40]byte
+	off := 0
+	if !s.peerNoTS {
+		writeTSOption(optsBuf[0:TSOptLen], tsVal, tsecr)
+		off = TSOptLen
+	}
+	optsBuf[off] = 0x01 // NOP
+	optsBuf[off+1] = 0x01
+	optsBuf[off+2] = 0x05 // SACK kind
+	optsBuf[off+3] = uint8(2 + 8*n)
+	off += 4
+	for i := 0; i < n; i++ {
+		binary.BigEndian.PutUint32(optsBuf[off:off+4], blocks[i][0])
+		binary.BigEndian.PutUint32(optsBuf[off+4:off+8], blocks[i][1])
+		off += 8
+	}
+
+	buf := s.getTxBuf()
+	src := s.localIP
+	if !src.IsValid() && s.raw != nil {
+		src = s.raw.localIP
+	}
+	pkt := BuildPacketInto(buf, src, s.peer.Addr(),
+		s.localPort, s.remotePort, TcpSeg{
+			Seq:     s.seq,
+			Ack:     s.peerSeq,
+			Flags:   TCPACK,
+			IPID:    s.ipid,
+			Window:  AdvertisedWindow(len(s.rx) * 1400),
+			TSVal:   tsVal,
+			TSecr:   tsecr,
+			NoTS:    s.peerNoTS,
+			Options: optsBuf[:off],
+		})
+	s.ipid = NextIPID(s.ipid)
+	s.ackPend = 0
+	s.lastAck = time.Now()
+	s.mu.Unlock()
+
+	s.sendRetxBatch([][]byte{pkt})
 }
 
 // consumeOrderedPayload 解析从 rxFragNextSeq 严丝合缝衔接的一段连续 TCP 载荷。
@@ -1444,6 +2000,7 @@ func (s *Session) drainReadyOOO() {
 
 // flushOOOGap 在确认空洞为真丢包（达到槽位/字节/时间上限）时跳过空洞，
 // 清空旧残片并以 rxOOO[0] 为新起点冲刷所有连续段，由 resyncTLSRecord 自动对齐记录边界。
+// 非 L3 模式下同步推进 peerSeq 防止死锁；L3 模式下 peerSeq 由外层 SACK 记分板独立管理。
 func (s *Session) flushOOOGap() {
 	if len(s.rxOOO) == 0 {
 		return
@@ -1451,12 +2008,20 @@ func (s *Session) flushOOOGap() {
 	s.rxFrag = s.rxFrag[:0]
 	s.rxFragNextSeq = s.rxOOO[0].seq
 	s.drainReadyOOO()
+	if !s.isL3Mode() {
+		s.advancePeerSeq(s.rxFragNextSeq)
+	}
 }
 
-// flushExpiredOOO 在定时唤醒路径冲刷等待超过 rxOOOMaxWait（10ms）的乱序尾包，防止滞留。
+// flushExpiredOOO 在定时唤醒路径冲刷等待超过上限的乱序尾包与超时 SACK 空洞，防止滞留与死锁。
 func (s *Session) flushExpiredOOO(now time.Time) {
 	if len(s.rxOOO) > 0 && now.Sub(s.rxOOO[0].at) >= rxOOOMaxWait {
 		s.flushOOOGap()
+	}
+	if len(s.rxSackSpans) > 0 && now.Sub(s.rxSackSpans[0].at) >= rxSackMaxWait {
+		s.rxRcvNxt = s.rxSackSpans[0].end
+		s.drainRxSackSpans()
+		s.advancePeerSeq(s.rxRcvNxt)
 	}
 }
 

@@ -79,6 +79,8 @@ type FlowTLSInboundOptions struct {
 	ISNMark uint16 `json:"isn_mark,omitempty"`
 	// Handshake 对应 Rust `faketcp.handshake`：symbolic（默认）/ none。
 	Handshake string `json:"handshake,omitempty"`
+	// Transport 是传输伪装模式：tcptls（默认，服务端同时叠加同端口 UDP H3）/ h3（纯 UDP 零特权）。
+	Transport string `json:"transport,omitempty"`
 	// UpMbps / DownMbps 是 Brutal 的目标速率，单位 Mbps，与 hysteria2 的
 	// `up_mbps` / `down_mbps` 同一含义。
 	//
@@ -195,6 +197,8 @@ type FlowTLSOutboundOptions struct {
 	// bool 零值是 false，若写成 `Handshake bool`，默认行为就变成「关闭握手」，
 	// 而正确默认是**开启**——严格 NAT/状态防火墙只放行握手完成的流量。
 	Handshake string `json:"handshake,omitempty"`
+	// Transport 是客户端传输伪装模式：tcptls（默认，FakeTCP + TLS 1.3）/ h3（UDP + QUIC/HTTP3）。
+	Transport string `json:"transport,omitempty"`
 	// SNI 对应 Rust `sni`，作用于两处：
 	//   - 伪 ClientHello 的 server_name 扩展（外观）；
 	//   - 内层 QUIC TLS 证书校验的 ServerName（当 Insecure=false 时）。
