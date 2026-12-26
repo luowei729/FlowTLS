@@ -6,6 +6,19 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 201. 透明代理重传包导致 `rxPkts > rxHighCtr` 永久毒化 36B 路径报告、`InFlight` 冲破 `cwnd` 锁死整条隧道（2026-12-26 11:16 北京时间）
+
+- **现场现象**：Windows 客户端（WinDivert）连带 Split-TCP 透明代理的 443 节点时，刚启动能正常打开一次 Google，紧接着其他网页（YouTube 等）全部打不开（`upload > 0, download = 0`），而服务端仍每 20 秒收到客户端心跳、`rtt=42ms` 存活。
+- **抓 `stream.Conn.Dump()` 一击必杀**：
+  - `unsettled 0 (0 B)`（`stream.Conn` 所有已发包均已被服务端确认），但 `on the path 102383 window 62662`（`cc.Estimator.InFlight = 102,383 > cwnd = 62,662`），`rtt`/`btlbw` 从 `sent=308` 起彻底冻结，`InFlight` 只增不减直到 `pto#7` 锁死 `windowOpen()`。
+- **双重根因**：
+  1. **重复包毒化**：Split-TCP 透明代理重传了客户端的 TCP 段，服务端 `wireTransport` 未按 `ctr` 去重就无条件 `rxPkts++`，一旦在低丢包场景收到 1 个重复包即出现 `rxPkts > rxHighCtr`；客户端校验 `pkts <= highCtr` 永久拒绝此后所有 36B 路径报告，`cc.Estimator.OnAck` 永久停摆、`e.ackSum` 永不推进；
+  2. **满速饿死报告**：`maxStreamPacket()` 原先按 `reportPending` 在 `1189`/`1153` 间动态切换，但 `stream.Conn.sendAll()` 在 1024 次发包循环外只读一次 `MaxPacket()`，循环内 `c.reporting()` 置位后仍按 `1189` 打包，`11+1189+36=1236 > 1200` 导致满速下载期间长期跳过捎带报告。
+- **根治修法（`rev.41`）**：
+  1. `wireTransport` 接收侧新增零分配 512-bit 滑动窗口去重器 `rxDeduper`，按 `ctr` 去重后再累加 `rxPkts`/`rxBytes` 并交付 `stream.Conn`，从数学上保证 `rxPkts <= rxHighCtr` 恒成立；
+  2. 接收报告校验将旧版对端可能发回的 `pkts > highCtr` 钳位为 `highCtr` 而非丢弃整份报告，保证单端先升级即可彻底免疫死锁；
+  3. `maxStreamPacket()` 改为恒定预留 `wireReportLen`（`1153B`），保证任意满速场景下 36B 路径报告 100% 即时捎带。
+
 ## 200. Split-TCP 透明代理按 1388B 重新切段导致 FakeTCP 下行 51%~79% 假丢包：跨段拼接 + 失步重同步提速 24 倍（2026-12-26 10:34 北京时间）
 
 - **现象**：方案 B + PAWS 修复后，带 Split-TCP 透明代理的机房（`203.0.113.10:443`）建连 5/5 秒开且长连接零断线，但下行大流量丢包率高达 51%~79%，下载仅 360~413 KB/s（上行丢包 0%）。

@@ -107,6 +107,10 @@ type wireTransport struct {
 	unansweredSinceNano atomic.Int64
 	deadPeerTimeout     time.Duration
 
+	// rxDedup 在 rxMu 保护下按 ctr 去重，防止中间代理重传 TCP 段导致
+	// rxPkts > rxHighCtr 永久毒化路径报告。
+	rxDedup rxDeduper
+
 	onStats   func(PathStats)
 	connsFn   func() int
 	stopCh    chan struct{}
@@ -117,6 +121,59 @@ type wireTransport struct {
 	// wirePktPool 复用内层发包缓冲，消除高吞吐发包时每包一次 make([]byte, totalLen) 的堆分配。
 	// Session.WriteTo / WriteBatch 在返回前同步完成 AEAD 加密，因此返回后即可安全归还。
 	wirePktPool sync.Pool
+}
+
+// rxDedupWords 是滑动去重位图的 uint64 槽位数（8 × 64 = 512 个包）。
+// 512 包覆盖约 600KB 乱序跨度，零堆分配且 O(1) 判定。
+const (
+	rxDedupWords = 8
+	rxDedupBits  = rxDedupWords * 64
+)
+
+// rxDeduper 按单调递增的 64 位包序号 ctr 做滑动窗口去重。
+//
+// 为什么必须按 ctr 去重：
+//   在存在 Split-TCP 透明代理（会重传旧 TCP 段）或网络重复包的路径上，
+//   对端可能多次收到同一个 ctr 的合法 AEAD 数据报。若不去重直接 rxPkts++，
+//   会导致 rxPkts > rxHighCtr，从而让对端在校验 pkts <= highCtr 时永久丢弃
+//   此后所有 36B 路径报告，使 cc.Estimator.OnAck 停摆、InFlight 超过 cwnd 锁死整条隧道。
+type rxDeduper struct {
+	high uint64
+	bits [rxDedupWords]uint64
+}
+
+// mark 记录收到的 ctr；首次见到返回 true，重复或早于窗口 512 包返回 false。
+func (d *rxDeduper) mark(ctr uint64) bool {
+	if ctr == 0 {
+		return false
+	}
+	if ctr > d.high {
+		shift := ctr - d.high
+		if shift >= rxDedupBits {
+			// 跨度超过整个窗口，直接清空位图后标记当前位。
+			d.bits = [rxDedupWords]uint64{}
+		} else {
+			// 仅清理 (d.high, ctr] 区间内将被复用的环形位，保留窗口内历史记录。
+			for c := d.high + 1; c <= ctr; c++ {
+				d.bits[(c>>6)&(rxDedupWords-1)] &^= 1 << (c & 63)
+			}
+		}
+		d.bits[(ctr>>6)&(rxDedupWords-1)] |= 1 << (ctr & 63)
+		d.high = ctr
+		return true
+	}
+	diff := d.high - ctr
+	if diff >= rxDedupBits {
+		// 落后超过 512 包的过旧包按重复丢弃，防止环形位图回绕误判。
+		return false
+	}
+	word := (ctr >> 6) & (rxDedupWords - 1)
+	mask := uint64(1) << (ctr & 63)
+	if d.bits[word]&mask != 0 {
+		return false
+	}
+	d.bits[word] |= mask
+	return true
 }
 
 // wireTransportOptions 构造底层桥接参数。
@@ -200,15 +257,15 @@ func (wt *wireTransport) requestReport(_ uint8, _ bool) {
 }
 
 // maxStreamPacket 返回当前包可供 stream 层使用的最大净载荷字节数。
-// 当有待捎带的 36 字节路径报告时，提前扣掉报告长度，确保总包不超过 MTU。
+//
+// 始终预留 36 字节路径报告空间（innerMTUBudget - wireHeaderLen - wireReportLen = 1153）：
+//   stream.Conn.sendAll() 在 1024 次发包循环外只调用一次 MaxPacket()，
+//   若动态按 reportPending 在 1189 与 1153 间切换，循环内 c.reporting() 置位后
+//   仍会按 1189 打包，导致 11+1189+36 > 1200 跳过捎带报告，在满速下载时饿死对端
+//   的 cc.Estimator.OnAck 与 InFlight 回收。恒定预留 36B 仅减少 3% 单包净载荷，
+//   却保证任意满速场景下路径报告 100% 即时捎带。
 func (wt *wireTransport) maxStreamPacket() int {
-	wt.rxMu.Lock()
-	pending := wt.reportPending
-	wt.rxMu.Unlock()
-	if pending {
-		return innerMTUBudget - wireHeaderLen - wireReportLen
-	}
-	return innerMTUBudget - wireHeaderLen
+	return innerMTUBudget - wireHeaderLen - wireReportLen
 }
 
 // takeReportLocked 在已持有 rxMu 时尝试取出待捎带的路径报告。
@@ -398,9 +455,14 @@ func (wt *wireTransport) handleIncomingPacketInternal(pkt []byte, now time.Time,
 		bytes := binary.BigEndian.Uint64(pkt[repOff+16 : repOff+24])
 		recvAtUs := binary.BigEndian.Uint64(pkt[repOff+24 : repOff+32])
 		heldUs := binary.BigEndian.Uint32(pkt[repOff+32 : repOff+36])
-		// 硬防线：回报的包序号绝不可能超过本端实际发出过的 txCtr，
-		// 累计收包数也不可能超过 highCtr。
-		if maxCtr := wt.currentTxCtr(); highCtr > 0 && highCtr <= maxCtr && pkts <= highCtr {
+		// 硬防线：回报的包序号绝不可能超过本端实际发出过的 txCtr。
+		// 若对端为尚未升级去重的旧版本（因中间透明代理重传 TCP 段导致 pkts > highCtr），
+		// 将 pkts 钳位到 highCtr 而不是丢弃整份报告，避免 cc.Estimator.OnAck 停摆导致
+		// InFlight 只增不减、锁死整条连接。
+		if maxCtr := wt.currentTxCtr(); highCtr > 0 && highCtr <= maxCtr {
+			if pkts > highCtr {
+				pkts = highCtr
+			}
 			ack := cc.Ack{
 				Ctr:     highCtr,
 				Number:  highCtr,
@@ -418,6 +480,12 @@ func (wt *wireTransport) handleIncomingPacketInternal(pkt []byte, now time.Time,
 	}
 
 	wt.rxMu.Lock()
+	if !wt.rxDedup.mark(ctr) {
+		// 重复或过旧的 ctr：不累加 rxPkts/rxBytes，也不重复交付 stream 层，
+		// 从数学上保证 rxPkts <= rxHighCtr 恒成立，避免毒化对端路径报告。
+		wt.rxMu.Unlock()
+		return
+	}
 	wt.rxPkts++
 	wt.rxBytes += uint64(len(pkt) + outerWireOverhead)
 	if ctr > wt.rxHighCtr {

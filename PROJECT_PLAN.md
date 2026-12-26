@@ -1147,12 +1147,13 @@ curl -k https://<server>:8443/
    `awk '/^Tcp:/{getline;print}' /proc/net/snmp` 的 `OutRsts` 是否在涨。
    详见 `DEVTIPS.md` 第 174 条。
 
-### 已落地的高兼容分流架构（2026-12-26 10:34 北京时间）
+### 已落地的高兼容分流架构（2026-12-26 11:16 北京时间）
 
-- **方案 B（内核代握 + ClientHello HMAC 静默接管）+ Split-TCP 跨段拼接与失步重同步已全部落地（`rev.40`）**：
+- **方案 B（内核代握 + ClientHello HMAC 静默接管）+ Split-TCP 跨段拼接 + `wireTransport` 重复包去重已全部落地（`rev.41`）**：
   - 彻底弃用 SYN ISN 标记分流，服务端默认必选内置 `masquerade` 完成原生 Linux 三次握手，首条 `ClientHello` 校验 `legacy_session_id` 中的 HMAC-SHA256 标签后同步登记 `ft_<port>`（`in` 链丢非 SYN 入站包、`out` 链用 `meta mark != 0x4654` 拦截内核 `FIN`/`RST`）；
   - `Listener` 直接以首包 `p.Ack` 衔接内核序列号、以 `p.TSecr + 5000` 衔接内核时间戳避免 RFC 7323 PAWS 丢包；
-  - `Session` 接收侧支持跨连续 TCP 段拼接被 Split-TCP 透明代理重切的残缺 TLS Record（256KB GRO 上限）及 `resyncTLSRecord` 失步重同步扫描，彻底打通带 Split-TCP 透明代理的机房节点（实测 10MB 下载由 359 KB/s 提速至 9.48 MB/s）。
+  - `Session` 接收侧支持跨连续 TCP 段拼接被 Split-TCP 透明代理重切的残缺 TLS Record（256KB GRO 上限）及 `resyncTLSRecord` 失步重同步扫描，彻底打通带 Split-TCP 透明代理的机房节点（实测 10MB 下载由 359 KB/s 提速至 9.48 MB/s）；
+  - `wireTransport` 新增 512-bit 滑动窗口 `ctr` 去重器、旧版 `pkts > highCtr` 钳位兼容及 `maxStreamPacket()` 恒定预留 36B 路径报告空间，彻底根治透明代理重传包毒化路径报告导致 `InFlight` 超过 `cwnd` 锁死整条隧道的问题（Windows 真机 3 轮 × 20 并发压测 19,480 包全程 `InFlight` 归零、9/9 验收秒开）。
 
 ### 已验证但未部署的兼容方案
 

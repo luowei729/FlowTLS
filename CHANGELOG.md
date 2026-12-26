@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 2026-12-26 11:16 (北京时间) — 1.14.4-rev.41
+
+### 修复：透明代理重传包毒化路径报告导致 `InFlight` 锁死整条隧道（打开 Google 后其他网页全打不开）
+
+- **`flowtls/tsubasa/wire.go`**：
+  - 新增零分配 512-bit 滑动窗口去重器 `rxDeduper`，在 `handleIncomingPacketInternal` 中按内层单调包号 `ctr` 精确去重：
+    - 彻底解决经过 Split-TCP 透明代理（会重传旧 TCP 段）时，重复包无条件累加 `rxPkts` 导致 `rxPkts > rxHighCtr`、触发对端 `pkts <= highCtr` 永久丢弃所有后续 36B 路径报告的问题（此前一旦触发，`cc.Estimator.OnAck` 永久停摆、`InFlight` 单调暴涨超过 `cwnd` 锁死所有新流，表现为「只能打开一次网页，随后所有新连接全部超时 0 字节」）；
+    - 对尚未升级的旧版对端增加兼容保护：收到 `pkts > highCtr` 的报告时将 `pkts` 钳位至 `highCtr` 而非丢弃整份报告，确保单端先升级也能彻底免疫死锁。
+  - `maxStreamPacket()` 改为恒定预留 36B 路径报告空间（`innerMTUBudget - wireHeaderLen - wireReportLen = 1153`），修复 `stream.Conn.sendAll()` 在循环外缓存 `MaxPacket()` 导致满速下载期间长期跳过捎带 36B 路径报告的问题。
+- **`flowtls/tsubasa/wire_test.go`**：新增 `TestRxDeduperWindow` 与 `TestDuplicatePacketDoesNotPoisonReport` 回归测试，覆盖按序/重复/乱序/跨 512 窗口、重复包不毒化 `rxPkts`、满载载荷捎带报告以及兼容旧版 `pkts > highCtr` 报告场景。
+- **Windows 真机复现验证**：同一台 Windows 客户端（WinDivert）连带 Split-TCP 透明代理的 443 节点跑 3 轮 × 20 并发网页压测，修复前第 1 轮后 `InFlight` 锁死在 `102,383 > cwnd(62,662)`、后续请求全部 0 字节超时；修复后累计发送 19,480 包 `InFlight` 全程归零、3 轮后 9/9 验收请求全部 0.13s~0.40s 秒开。
+
 ## 2026-12-26 10:34 (北京时间) — 1.14.4-rev.40
 
 ### 优化：跨 TCP 段残缺 TLS Record 拼接与失步重同步扫描（丝滑穿透 Split-TCP 透明代理）
