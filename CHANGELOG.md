@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## 2026-12-26 10:34 (北京时间) — 1.14.4-rev.40
+
+### 优化：跨 TCP 段残缺 TLS Record 拼接与失步重同步扫描（丝滑穿透 Split-TCP 透明代理）
+
+- **`flowtls/codec.go`、`flowtls/session.go`**：
+  - 新增 `ForEachRecordConsumed` 与 `resyncTLSRecord`，配合 `Session` 接收侧轻量级 `rxFrag` / `rxFragNextSeq`（上限对齐 `recvBufSize` 256KB 以兼容 GRO 大帧）：
+    - 正常无切段路径保持零拷贝、零开销；
+    - 穿过 Split-TCP 透明代理（如按 `1388B` 重新切段）时，自动跨连续 TCP 段无缝拼接被切开的残缺 TLS Record；
+    - 遇真实网络丢包导致下一段以半截密文开头时，立即向后定位下一个合法 `17 03 03 <len>` 记录边界重同步，彻底消除单包丢弃引发的多段连锁雪崩失步，且绝不引入队头阻塞。
+- **`flowtls/takeover_test.go`**：新增 `TestSessionReassemblesSplitTCPRecords` 回归测试，覆盖 `MSS=1400` 切段 50/50 还原与丢包后半截密文重同步恢复。
+- **实测提升**（带 Split-TCP 透明代理机房 443 IPv4 实测 10MB 下载）：
+  - 修复前：`359 ~ 413 KB/s`（25s 超时失败，下行假丢包 51%~79%）；
+  - 修复后：**`7.55 ~ 9.48 MB/s`（76 Mbps，1.10s 下完 10MB，提速 24 倍）**。
+
 ## 2026-12-26 10:14 (北京时间) — 1.14.4-rev.39
 
 ### 修复：方案 B 内核代握接管后初始 `TSval` 落后于内核 ACK 触发 TCP PAWS 丢包

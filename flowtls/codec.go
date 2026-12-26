@@ -413,25 +413,74 @@ func ParseFirstHeader(recordPayload []byte) (ver byte, authID [AuthIDLen]byte, o
 	return recordPayload[0], authID, true
 }
 
+// maxReassembleRecordLen 是允许跨 TCP 段拼接的单条 TLS Record 最大载荷长度。
+// FlowTLS 单条记录远小于 4KB（MTU 1200 + 开销 < 1400B），超过此上限视为失步垃圾。
+const maxReassembleRecordLen = 4096
+
 // ForEachRecord 零分配遍历一个 TCP 段里串联的所有完整 TLS 记录。
 // 回调函数返回 false 时提前终止；末尾不完整的记录直接忽略（与 ParseRecords 语义一致）。
 func ForEachRecord(buf []byte, fn func(TlsRecord) bool) {
-	for len(buf) >= tlsRecordHeaderLen {
-		typ := buf[0]
-		version := binary.BigEndian.Uint16(buf[1:3])
-		length := int(binary.BigEndian.Uint16(buf[3:5]))
-		if len(buf) < tlsRecordHeaderLen+length {
-			break
+	_ = ForEachRecordConsumed(buf, fn)
+}
+
+// ForEachRecordConsumed 零分配遍历 buf 中所有完整 TLS 记录，返回已消费字节数。
+// 当末尾是合法 TLS 记录的不完整前缀时停在该记录起点，供调用方跨连续 TCP 段拼接；
+// 若开头因前置丢包发生失步（非合法记录头），向后扫描下一个合法 `17 03 03 <len>` 边界
+// 立即重新同步，避免单次丢包引发后续连续多段雪崩丢弃。
+func ForEachRecordConsumed(buf []byte, fn func(TlsRecord) bool) int {
+	off := 0
+	for len(buf)-off >= tlsRecordHeaderLen {
+		rem := buf[off:]
+		typ := rem[0]
+		version := binary.BigEndian.Uint16(rem[1:3])
+		length := int(binary.BigEndian.Uint16(rem[3:5]))
+		validHdr := (typ == RecAppData || typ == RecHandshake || typ == RecCCS) &&
+			(version == 0x0303 || version == 0x0301) &&
+			length > 0 && length <= maxReassembleRecordLen
+		if !validHdr {
+			// 失步重同步：在剩余字节中寻找下一个形如 `17 03 03 <len>` 的合法 AppData 头。
+			next := resyncTLSRecord(buf, off+1)
+			if next < 0 {
+				return len(buf)
+			}
+			off = next
+			continue
+		}
+		if len(rem) < tlsRecordHeaderLen+length {
+			// 合法 TLS 记录被中间 Split-TCP 代理切在了 TCP 段边界上，留给下一连续段拼接。
+			return off
 		}
 		if !fn(TlsRecord{
 			Type:    typ,
 			Version: version,
-			Payload: buf[tlsRecordHeaderLen : tlsRecordHeaderLen+length],
+			Payload: rem[tlsRecordHeaderLen : tlsRecordHeaderLen+length],
 		}) {
-			break
+			return off + tlsRecordHeaderLen + length
 		}
-		buf = buf[tlsRecordHeaderLen+length:]
+		off += tlsRecordHeaderLen + length
 	}
+	// 末尾剩余 1~4 字节：仅当首字节是合法 TLS 记录类型时才保留为残片，否则丢弃。
+	if off < len(buf) {
+		typ := buf[off]
+		if typ != RecAppData && typ != RecHandshake && typ != RecCCS {
+			return len(buf)
+		}
+	}
+	return off
+}
+
+// resyncTLSRecord 在 buf[start:] 中向后扫描下一个合法的 TLS AppData 记录边界（17 03 03 <len>）。
+func resyncTLSRecord(buf []byte, start int) int {
+	limit := len(buf) - tlsRecordHeaderLen
+	for i := start; i <= limit; i++ {
+		if buf[i] == RecAppData && buf[i+1] == 0x03 && buf[i+2] == 0x03 {
+			l := int(binary.BigEndian.Uint16(buf[i+3 : i+5]))
+			if l >= aeadOverhead && l <= maxReassembleRecordLen {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // ParseRecords 解析一个 TCP 段里可能串联的多条 TLS 记录。

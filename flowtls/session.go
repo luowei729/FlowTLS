@@ -189,6 +189,12 @@ type Session struct {
 	// 发出去之前不能被下一包覆盖，所以走 txPool 每包一块。
 	wPkt []byte
 
+	// rxFrag / rxFragNextSeq 用于跨连续 TCP 段拼接被 Split-TCP 透明代理切开的残缺 TLS Record。
+	// 仅由唯一的收包分发协程（客户端 recvLoop / 服务端 Listener.recvLoop）访问，无需加锁。
+	// 正常直连路径每个 TCP 段均为完整 TLS Record，rxFrag 始终为空，保持零拷贝零开销。
+	rxFrag        []byte
+	rxFragNextSeq uint32
+
 	// 统计（供上层日志）
 	pktsSent atomic.Uint64
 	pktsRecv atomic.Uint64
@@ -1166,7 +1172,23 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 	}
 	s.pktsRecv.Add(1)
 	established := s.codec.IsEstablished()
-	ForEachRecord(p.Payload, func(rec TlsRecord) bool {
+
+	// 组装待解析切片：仅当上一连续 TCP 段尾部遗留了合法残缺 TLS Record 且本段 seq
+	// 严丝合缝衔接时才拼接；若发生真实网络丢包/乱序（p.Seq != rxFragNextSeq），
+	// 立即清空残片直接解析本段，保持 FakeTCP 零队头阻塞特性。
+	data := p.Payload
+	if len(s.rxFrag) > 0 {
+		// 上限放宽至 recvBufSize（256KB），避免大流量下网卡 GRO 聚合帧（常见 20~64KB）
+		// 误触发上限清空 rxFrag，导致整帧开头半截密文失步丢弃。
+		if p.Seq == s.rxFragNextSeq && len(s.rxFrag)+len(p.Payload) <= recvBufSize {
+			s.rxFrag = append(s.rxFrag, p.Payload...)
+			data = s.rxFrag
+		} else {
+			s.rxFrag = s.rxFrag[:0]
+		}
+	}
+
+	consumed := ForEachRecordConsumed(data, func(rec TlsRecord) bool {
 		if rec.Type != RecAppData {
 			return true
 		}
@@ -1195,6 +1217,20 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 		s.deliverOwned(plain)
 		return true
 	})
+
+	// 仅当末尾确实残留合法不完整 TLS Record 时缓存供下一连续段拼接；否则清零。
+	if consumed < len(data) && len(data)-consumed <= maxReassembleRecordLen {
+		rem := len(data) - consumed
+		if cap(s.rxFrag) < rem {
+			s.rxFrag = make([]byte, rem, maxReassembleRecordLen)
+		} else {
+			s.rxFrag = s.rxFrag[:rem]
+		}
+		copy(s.rxFrag, data[consumed:])
+		s.rxFragNextSeq = p.Seq + uint32(len(p.Payload))
+	} else if len(s.rxFrag) > 0 {
+		s.rxFrag = s.rxFrag[:0]
+	}
 }
 
 // hasPendingACK 返回本会话是否还有尚未确认的数据段（供 Listener 延迟确认集合判定）。

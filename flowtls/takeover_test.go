@@ -250,6 +250,80 @@ func TestFirstPacketClockLeadsKernelTSForPAWS(t *testing.T) {
 	}
 }
 
+// TestSessionReassemblesSplitTCPRecords 回归测试：模拟 Split-TCP 透明代理（MSS=1400）
+// 将 50 条 1200B 载荷的 TLS Record 重新切段为固定 1400B TCP 段发送，验证接收侧
+// 50/50 全部正确解密（0% 假丢包），以及中间发生真实丢包时能立刻丢弃残片不卡死。
+func TestSessionReassemblesSplitTCPRecords(t *testing.T) {
+	srvCodec, err := NewServerCodec("repack-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCodec, err := NewClientCodec("repack-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCodec.MarkEstablished()
+
+	sess := &Session{
+		codec:   cliCodec,
+		clock:   NewTcpClock(),
+		rx:      make(chan []byte, 128),
+		closeCh: make(chan struct{}),
+	}
+
+	const count = 50
+	var stream []byte
+	for i := 0; i < count; i++ {
+		plain := make([]byte, 1200)
+		plain[0] = byte(i)
+		plain[1199] = byte(i ^ 0xA5)
+		stream = append(stream, srvCodec.Seal(plain)...)
+	}
+
+	// 按 MSS=1400 字节强行切段喂给 handleIncoming
+	var seq uint32 = 10000
+	for off := 0; off < len(stream); off += 1400 {
+		end := off + 1400
+		if end > len(stream) {
+			end = len(stream)
+		}
+		seg := stream[off:end]
+		sess.handleIncoming(ParsedPacket{
+			Seq:     seq,
+			Flags:   TCPPSH | TCPACK,
+			Payload: seg,
+		})
+		seq += uint32(len(seg))
+	}
+
+	if got := len(sess.rx); got != count {
+		t.Fatalf("Split-TCP 重切后应完整解出 %d 条记录，实际解出 %d 条", count, got)
+	}
+	for i := 0; i < count; i++ {
+		plain := <-sess.rx
+		if len(plain) != 1200 || plain[0] != byte(i) || plain[1199] != byte(i^0xA5) {
+			t.Fatalf("第 %d 条解密内容不匹配", i)
+		}
+	}
+
+	// 验证真实丢包后不卡死：先喂半截记录，再跳序号喂一条「半截垃圾密文 + 完整记录 B」
+	// 确认失步重同步扫描能跳过开头垃圾字节，立即解出紧随其后的完整记录 B（不发生连锁丢包）。
+	recA := srvCodec.Seal([]byte("packet-A-partial"))
+	recB := srvCodec.Seal([]byte("packet-B-after-gap"))
+	sess.handleIncoming(ParsedPacket{Seq: seq, Flags: TCPPSH | TCPACK, Payload: recA[:10]})
+	mixed := append([]byte{0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33}, recB...)
+	// 跳过 500 字节模拟丢包
+	sess.handleIncoming(ParsedPacket{Seq: seq + 500, Flags: TCPPSH | TCPACK, Payload: mixed})
+	select {
+	case got := <-sess.rx:
+		if string(got) != "packet-B-after-gap" {
+			t.Fatalf("丢包跳序号+半截密文开头后应重同步解出下一条记录，实际得到 %q", string(got))
+		}
+	default:
+		t.Fatal("丢包跳序号+半截密文开头后未能重同步恢复解包")
+	}
+}
+
 // writeSelfSignedCert 为本地伪装站单测生成临时 ECDSA 证书。
 func writeSelfSignedCert(t *testing.T) (string, string) {
 	t.Helper()
