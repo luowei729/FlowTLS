@@ -430,7 +430,7 @@ func TestSessionPeerWindowThrottle(t *testing.T) {
 		t.Fatalf("收到新 ACK 后应立即唤醒，实际耗时 %v", elapsed)
 	}
 
-	// 2. 无 ACK 时最多等待 peerWinMaxWait(15ms) 自动放行，不死锁
+	// 2. 无 ACK 时最多等待 peerWinMaxWait(60ms) 自动放行，不死锁
 	sess.mu.Lock()
 	sess.seq = 200000
 	sess.peerAck = 100000
@@ -438,8 +438,8 @@ func TestSessionPeerWindowThrottle(t *testing.T) {
 	sess.mu.Unlock()
 	start = time.Now()
 	sess.waitPeerWindow(1200)
-	if elapsed := time.Since(start); elapsed < 10*time.Millisecond || elapsed > 80*time.Millisecond {
-		t.Fatalf("无 ACK 时应在 ~15ms 后超时放行，实际耗时 %v", elapsed)
+	if elapsed := time.Since(start); elapsed < 45*time.Millisecond || elapsed > 200*time.Millisecond {
+		t.Fatalf("无 ACK 时应在 ~60ms 后超时放行，实际耗时 %v", elapsed)
 	}
 
 	// 3. 大窗口（>= 2MB，直连 FakeTCP）直接零等待放行
@@ -450,6 +450,21 @@ func TestSessionPeerWindowThrottle(t *testing.T) {
 	sess.waitPeerWindow(1200)
 	if elapsed := time.Since(start); elapsed > 2*time.Millisecond {
 		t.Fatalf("直连大窗口应零等待放行，实际耗时 %v", elapsed)
+	}
+
+	// 4. Timestamp 选项自适应：NoTS=true 时应产出 20 字节标准 TCP 头（不含 TS）
+	src := netip.MustParseAddr("198.51.100.1")
+	dst := netip.MustParseAddr("203.0.113.10")
+	pkt := BuildPacketInto(nil, src, dst, 50000, 443, TcpSeg{
+		Seq:     1,
+		Ack:     2,
+		Flags:   TCPPSH | TCPACK,
+		Window:  1024,
+		NoTS:    true,
+		Payload: []byte("hello"),
+	})
+	if len(pkt) != IPHdrLen+20+5 {
+		t.Fatalf("NoTS=true 应生成 20B TCP 头（总长 %d），实际 %d", IPHdrLen+20+5, len(pkt))
 	}
 }
 

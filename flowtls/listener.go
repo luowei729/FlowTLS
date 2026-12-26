@@ -143,6 +143,9 @@ type Listener struct {
 	byAddr map[netip.AddrPort]*Session
 	// pending 是「已回 SYN-ACK、还没收到首包」的中间状态。
 	pending map[netip.AddrPort]*synState
+	// synWScale 记录纯 SYN 到达时对端（或中间透明代理）实际宣告的 TCP Window Scale，
+	// 供 handleFirstPacket 建会话时精确计算 peerWin（避免盲猜 wscale=9 导致超窗）。
+	synWScale map[netip.AddrPort]uint8
 
 	acceptCh    chan *Session
 	sessionDone chan netip.AddrPort
@@ -958,6 +961,20 @@ func (l *Listener) handlePacket(p ParsedPacket) (*Session, bool) {
 	//    唯一要处理的是四元组复用：若该四元组当前存在旧会话，立即清理旧会话与 nft 集合残留条目，
 	//    确保紧随其后的新 ClientHello 能正常到达内核 Masquerade。
 	if len(p.Payload) == 0 && p.Flags&TCPSYN != 0 {
+		// 记录对端 SYN 实际携带的 TCP Window Scale（无此选项则按 RFC 7323 取 0），
+		// 供随后的 handleFirstPacket 精确计算对端接收窗口。
+		ws := uint8(0)
+		if p.WScale >= 0 && p.WScale <= 14 {
+			ws = uint8(p.WScale)
+		}
+		l.mu.Lock()
+		if l.synWScale == nil {
+			l.synWScale = make(map[netip.AddrPort]uint8, 64)
+		} else if len(l.synWScale) > 1024 {
+			clear(l.synWScale)
+		}
+		l.synWScale[client] = ws
+		l.mu.Unlock()
 		if sess := l.sessionFor(client); sess != nil && sess.peerISN != p.Seq {
 			l.dropSession(client)
 		}
@@ -1265,6 +1282,24 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 		return false
 	}
 	sess := newServerSession(raw, entry.codec, client, l.port, ourISN+1, peerSeq, peerISN, clock, isnMark, p.Dst, entry.password, l.logger)
+	// 从纯 SYN 记录的真实 Window Scale 与首包的 Window/HasTS 初始化流控与 TS 自适应状态。
+	l.mu.Lock()
+	ws, hasWS := l.synWScale[client]
+	if hasWS {
+		delete(l.synWScale, client)
+	}
+	l.mu.Unlock()
+	sess.mu.Lock()
+	if hasWS {
+		sess.peerWScale = ws
+	}
+	if !p.HasTS {
+		sess.peerNoTS = true
+	}
+	if p.Flags&TCPACK != 0 {
+		sess.peerWin = uint32(p.Window) << sess.peerWScale
+	}
+	sess.mu.Unlock()
 
 	// ---- 发伪 ServerHello（与 Rust 一致）----
 	//

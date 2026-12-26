@@ -435,8 +435,11 @@ type TcpSeg struct {
 	Window uint16
 	TSVal  uint32
 	TSecr  uint32
+	// NoTS 为 true 且 Options 为空时，构造 20 字节纯标准 TCP 头（不自动附加 TS 选项），
+	// 用于适配剥离 TCP Timestamp 选项的有状态防火墙或中间盒。
+	NoTS bool
 	// Options 是 SYN / SYN-ACK 的完整选项表；数据包与纯 ACK 留空，
-	// 由构造函数自动追加 12 字节时间戳选项。
+	// 由构造函数自动追加 12 字节时间戳选项（除非 NoTS=true）。
 	Options []byte
 	Payload []byte
 }
@@ -557,7 +560,7 @@ func BuildPacket(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seg TcpSeg) [
 // 两者不一致时以 dst 为准至少能保证包发得出去（源地址会在
 // newRawSocket 里被纠正到同族）。
 func BuildPacketInto(out []byte, srcIP, dstIP netip.Addr, srcPort, dstPort uint16, seg TcpSeg) []byte {
-	autoTS := len(seg.Options) == 0
+	autoTS := len(seg.Options) == 0 && !seg.NoTS
 	headerLen := TCPHdrWithTS
 	if !autoTS {
 		headerLen = 20 + len(seg.Options)

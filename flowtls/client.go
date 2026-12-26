@@ -280,6 +280,9 @@ func (s *Session) handleSYNACK(p ParsedPacket) {
 	if p.WScale >= 0 && p.WScale <= 14 {
 		s.peerWScale = uint8(p.WScale)
 	}
+	if !p.HasTS {
+		s.peerNoTS = true
+	}
 	if p.Flags&TCPACK != 0 {
 		s.peerAck = p.Ack
 		s.peerWin = uint32(p.Window) << s.peerWScale

@@ -127,7 +127,10 @@ type Session struct {
 	peerAck    uint32
 	peerWin    uint32
 	peerWScale uint8
-	peerWinCh  chan struct{}
+	// peerNoTS 表示对端（或中间防火墙）在握手中剥离了 TCP Timestamp 选项，
+	// 置位后数据段自动切回 20 字节标准 TCP 头，不再硬塞 TS 选项。
+	peerNoTS  bool
+	peerWinCh chan struct{}
 	// peerISN 是对端 SYN 的序号，**创建后永不改变**。
 	//
 	// 服务端用它识别「四元组复用」：客户端源端口固定，重启后 SYN 的 ISN
@@ -425,7 +428,9 @@ type txItem struct {
 // 让透明代理的 TCP autotuning 顺利把窗口放大到 8MB+ 而非因超窗静默丢包。
 const (
 	peerWinThrottleMax = 2 << 20
-	peerWinMaxWait     = 15 * time.Millisecond
+	// peerWinMaxWait 取 60ms（覆盖常见跨境链路完整 1 个 RTT 的 ACK 往返），
+	// 防止 15ms 过早超时放行把超窗包砸进 Split-TCP 透明代理 66KB 初始接收缓冲。
+	peerWinMaxWait = 60 * time.Millisecond
 )
 
 // waitPeerWindow 在对端通告小窗口（< 2MB，如 Split-TCP 透明代理初期）且在途 TCP 字节
@@ -732,6 +737,7 @@ func (s *Session) appendSegmentAtLocked(dst, payload []byte, flags uint8, tsVal 
 		Window:  AdvertisedWindow(len(s.rx) * 1400),
 		TSVal:   tsVal,
 		TSecr:   s.clock.PeerTS,
+		NoTS:    s.peerNoTS,
 		Payload: payload,
 	}
 	// 源地址：会话若自带就用它（服务端从入包目的地址继承而来），
@@ -1258,6 +1264,9 @@ func (s *Session) handleIncoming(p ParsedPacket) {
 			winUpdated = true
 		}
 	}
+	if p.HasTS && s.peerNoTS {
+		s.peerNoTS = false
+	}
 	s.clock.Observe(p.TSVal, p.HasTS)
 	if len(p.Payload) > 0 {
 		s.ackPend++
@@ -1461,14 +1470,22 @@ func (s *Session) hasPendingACK() bool {
 
 // flushDelayedACK 在一轮收包结束时判定一次延迟确认。
 //
-// 规则：累计 8 个数据段立即确认（模拟开启 LRO/GRO 后的现代 Linux 延迟确认），
-// 或距上次确认超过 40ms（真实 Linux 的延迟确认上限）。
-// 当本端正在高速发送数据时，WriteTo/WriteBatch 会清零 ackPend（Piggyback 捎带确认），
-// 这里不会额外发多余纯 ACK；仅在纯接收方向保留双向 ACK 伪装特征。
+// 规则：
+//   - 小窗/透明代理路径（0 < peerWin < 2MB）：遵循 RFC 5681 每 2 个数据段或 10ms
+//     立即回 1 个纯 ACK，驱动透明代理在 1~2 个 RTT 内快速将接收/发送窗口放大至 8MB+；
+//   - 直连大窗路径：累计 8 个数据段或 40ms 回 1 个纯 ACK，减少高吞吐回程包数。
+//
+// 当本端正在高速发送数据时，WriteTo/WriteBatch 会清零 ackPend（Piggyback 捎带确认）。
 func (s *Session) flushDelayedACK() {
 	s.mu.Lock()
-	due := s.ackPend >= 8 ||
-		(s.ackPend > 0 && time.Since(s.lastAck) >= 40*time.Millisecond)
+	thresh := 8
+	maxDelay := 40 * time.Millisecond
+	if s.peerWin > 0 && s.peerWin < peerWinThrottleMax {
+		thresh = 2
+		maxDelay = 10 * time.Millisecond
+	}
+	due := s.ackPend >= thresh ||
+		(s.ackPend > 0 && time.Since(s.lastAck) >= maxDelay)
 	s.mu.Unlock()
 	if due {
 		s.sendPureACK()

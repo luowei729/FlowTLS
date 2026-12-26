@@ -1147,13 +1147,13 @@ curl -k https://<server>:8443/
    `awk '/^Tcp:/{getline;print}' /proc/net/snmp` 的 `OutRsts` 是否在涨。
    详见 `DEVTIPS.md` 第 174 条。
 
-### 已落地的高兼容分流架构（2026-12-26 11:58 北京时间）
+### 已落地的高兼容分流架构（2026-12-26 12:25 北京时间）
 
-- **方案 B（内核代握 + ClientHello HMAC 静默接管）+ Split-TCP 全链路兼容加固已全部落地（`rev.42`）**：
+- **方案 B（内核代握 + ClientHello HMAC 静默接管）+ RFC 793/7323/5681 体系化合规加固已全部落地（`rev.43`）**：
   - 彻底弃用 SYN ISN 标记分流，服务端默认必选内置 `masquerade` 完成原生 Linux 三次握手，首条 `ClientHello` 校验 `legacy_session_id` 中的 HMAC-SHA256 标签后同步登记 `ft_<port>`（`in` 链丢非 SYN 入站包、`out` 链用 `meta mark != 0x4654` 拦截内核 `FIN`/`RST`）；
-  - `Listener` 直接以首包 `p.Ack` 衔接内核序列号、以 `p.TSecr + 5000` 衔接内核时间戳避免 RFC 7323 PAWS 丢包；
-  - `Session` 接收侧支持跨连续 TCP 段拼接（256KB GRO 上限）、16 槽位 / 10ms 非阻塞微乱序重组器（吸收 ECMP 1~3 包乱序）及 `resyncTLSRecord` 失步重同步扫描；发送侧新增 `waitPeerWindow` 透明代理小初始窗口防超窗保护（`< 2MB` 时短时等待新 ACK，上限 15ms，直连 33.5MB 零开销跳过）；Windows `wdivRxQueue` 扩至 `4096`；
-  - `wireTransport` 新增 512-bit 滑动窗口 `ctr` 去重器、旧版 `pkts > highCtr` 钳位兼容及 `maxStreamPacket()` 恒定预留 36B 路径报告空间，彻底根治透明代理重传包毒化路径报告导致 `InFlight` 锁死整条隧道的问题。
+  - `Listener` 直接以首包 `p.Ack` 衔接内核序列号、以 `p.TSecr + 5000` 衔接内核时间戳避免 RFC 7323 PAWS 丢包，并在纯 SYN 到达时记录真实 `p.WScale` 与 `p.HasTS`；
+  - `Session` 接收侧支持跨连续 TCP 段拼接（256KB GRO 上限）、16 槽位 / 10ms 非阻塞微乱序重组器及 `resyncTLSRecord` 失步重同步扫描；发送侧新增 `waitPeerWindow` 完整 RTT（60ms）小窗防超窗保护、小窗路径每 2 段/10ms 快速 ACK（RFC 5681）及 `!p.HasTS` 20B TCP 头自适应；Windows `wdivRxQueue` 扩至 `4096`；
+  - `wireTransport` 新增 512-bit 滑动窗口 `ctr` 去重器、旧版 `pkts > highCtr` 钳位兼容及 `maxStreamPacket()` 恒定预留 36B 路径报告空间。
 
 ### 已验证但未部署的兼容方案
 

@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-26 12:25 (北京时间) — 1.14.4-rev.43
+
+### 优化：体系化 RFC 793 / 7323 / 5681 合规加固（真实 SYN WScale + 完整 RTT 防超窗 + 小窗快速 ACK + TS 选项自适应）
+
+- **`flowtls/listener.go`**：纯 SYN 到达时从原始 SYN 报文精确提取并暂存对端实际宣告的 `WScale`（`synWScale`），`handleFirstPacket` 建会话时按真实缩放因子与首包 `p.Window`/`p.HasTS` 初始化，彻底消除盲猜 `wscale=9` 在 `wscale=7` 防火墙/代理下高估窗口 4 倍的问题。
+- **`flowtls/session.go`**：
+  - `peerWinMaxWait` 由 `15ms` 提升至 `60ms`（覆盖完整 1 个 RTT 的 ACK 往返），避免过早超时放行将超窗包砸进透明代理 `66KB` 初始接收缓冲；
+  - `flushDelayedACK` 在检测到小窗/透明代理路径（`0 < peerWin < 2MB`）时自动按 RFC 5681 提频为每 **2 个数据段或 10ms** 回 1 次纯 ACK，驱动透明代理快速将窗口放大至 `8MB+`；直连大窗路径保持每 8 段 / 40ms；
+  - 新增 `peerNoTS` 跟踪，与 **`flowtls/packet.go`** 的 `TcpSeg.NoTS` 与 **`flowtls/client.go`** 配合，遇到握手中剥离 TCP Timestamp 选项的防火墙自动切回 20 字节标准 TCP 头。
+- **`flowtls/takeover_test.go`**：更新 `TestSessionPeerWindowThrottle` 并新增 `NoTS=true` 20B TCP 头自适应断言。
+
 ## 2026-12-26 11:58 (北京时间) — 1.14.4-rev.42
 
 ### 优化：非阻塞 16 槽位微乱序重组 + 透明代理小初始窗口防超窗保护 + Windows WinDivert 队列扩容

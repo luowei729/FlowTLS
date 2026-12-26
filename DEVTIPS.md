@@ -6,6 +6,15 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 203. 透明代理防超窗需覆盖完整 RTT + 精确 SYN WScale + RFC 5681 每 2 段快速 ACK + TS 选项自适应（2026-12-26 12:25 北京时间）
+
+- **复测发现**：`rev.42` 的 `peerWinMaxWait = 15ms` 短于跨境 RTT（`42~57ms`），在透明代理窗口仍处 `66KB` 起步阶段时偶发 15ms 过早超时放行，导致超窗包再次砸满缓冲、窗口卡在 `63~73KB` 掉回 `60%` 丢包；此外盲猜服务端 `peerWScale = 9` 会在 `wscale=7` 的中间盒上高估窗口 4 倍。
+- **体系化补齐（`rev.43`）**：
+  1. `Listener` 在纯 SYN 到达时直接记录真实 `p.WScale`（零 syscall、全平台通用），`handleFirstPacket` 精确初始化 `peerWScale` / `peerWin` / `peerNoTS`；
+  2. `peerWinMaxWait` 放宽至 `60ms`（覆盖完整 1 个 RTT）；
+  3. 小窗路径（`0 < peerWin < 2MB`）`flushDelayedACK` 自动提频至每 2 段 / 10ms 回纯 ACK（RFC 5681），帮助透明代理 1~2 RTT 内稳定放大至 `8MB+`；
+  4. 遇剥离 TS 选项的路径（`!p.HasTS`）自动切回 20B 标准 TCP 头（`TcpSeg.NoTS`）。
+
 ## 202. Split-TCP 透明代理小初始窗口超窗丢包 + ECMP 微乱序放大假丢包：防超窗护栏与 16 槽位非阻塞重组（2026-12-26 11:58 北京时间）
 
 - **现场现象**：同一节点（`203.0.113.10:443`）在 `rev.41` 下部分跑开后的连接可达 `9 MB/s`（`loss_pct=9%`），但新连接刚起步或大流量突发时频繁掉入 `loss_pct=51%~72%`、`350 KB/s` 甚至 10 秒断流重连，Linux 与 Windows 双端均复现。
