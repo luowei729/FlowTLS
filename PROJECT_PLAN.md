@@ -1162,6 +1162,8 @@ curl -k https://<server>:8443/
   - 新增 `transport: "udp"` 无 QUIC 特征纯加密 UDP（0-RTT、36B 开销），应对阻断 QUIC 的防火墙；服务端同端口自动同时支持 `tcptls` + `h3` + `udp` 三模接入，全生态（`sing-box`/`V2bX`/`v2board`/`PassWall`/`plugin-node-convert.js`）同步三选一适配。
 - **rev.46（2026-12-26，H3/UDP 补齐 Linux `sendmmsg`/`recvmmsg` 批量收发加速）**：
   - `flowtls/h3_linux.go` 基于 `SyscallConn()` + `SYS_SENDMMSG`（32 包/批）/ `SYS_RECVMMSG`（16 包/批）消除单核 ARM 逐包 syscall 瓶颈，自动处理 `[::]` 双栈 socket 的 `v4-in-v6` 映射；非 Linux 通过 `h3_other.go` 干净回退。
+- **rev.47（2026-12-26，平滑 `tsubasa` 发送微突发 + Linux UDP 强制 8MB 缓冲 + `mode`/`knee` 诊断）**：
+  - `maxBatch` 从 `64` 收紧至 `16`、`pacingQuantum` 降至 `500µs`、空闲突发信用降至 `1ms`，消除 76KB 微突发击穿跨境网关触发 `knee` 锁速；Linux UDP 优先走 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 突破路由器默认 208KB `rmem_max` 截断；路径统计新增 `mode`/`knee`。
 
 ### 已验证但未部署的兼容方案
 

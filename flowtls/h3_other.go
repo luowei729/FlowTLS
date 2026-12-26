@@ -46,3 +46,12 @@ func udpRecvBatch(conn *net.UDPConn, bufs [][]byte, addrs []netip.AddrPort, lens
 	lens[0] = rn
 	return 1, nil
 }
+
+// setUDPSocketBuffers 在非 Linux 平台直接使用标准 SetReadBuffer / SetWriteBuffer。
+func setUDPSocketBuffers(conn *net.UDPConn, size int) {
+	if conn == nil || size <= 0 {
+		return
+	}
+	_ = conn.SetReadBuffer(size)
+	_ = conn.SetWriteBuffer(size)
+}

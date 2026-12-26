@@ -6,6 +6,14 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 208. 高带宽跨境路径下必须平滑 `tsubasa` 微突发并强制扩大路由器 UDP 缓冲（2026-12-26 20:15 北京时间）
+
+- **问题现象**：同一台路由器与服务端链路下，默认 BBR 的 hysteria2 4 线程可跑 `30.7 ~ 37.1 MB/s`（Speedtest `371 Mbps`），而 `rev.46` 的 `tcptls` / `h3` / `udp` 三种模式全都被卡在 `9.5 ~ 13.2 MB/s` 且下行伴随 `16% ~ 17%` 丢包；本机 80ms RTT 仿真确认 `tsubasa` 本身即使 15% 丢包也能跑 `43.6 MB/s`，服务端 CPU 与网卡均未打满。
+- **根因与修复（`rev.47`）**：
+  1. `stream.Conn` 默认 `maxBatch=64` + `pacingQuantum=1ms`（发放窗口 `2ms`）配合 `sendmmsg`，在几十微秒内背靠背砸出最多 64 包（~76 KB）大微突发，极易击穿跨境网关 policer 导致 ~16% 尾丢并触发 `cc.Rate.setKnee()` 锁速；收紧为 `maxBatch=16`、`pacingQuantum=500µs`、空闲信用 `floor=-1ms`，对齐 `quic-go` 的平滑小突发节奏；
+  2. OpenWrt 路由器默认 `net.core.rmem_max=212992`（208 KB），Go 标准库 `SetReadBuffer(8MB)` 会被内核静默截断；新增 `setUDPSocketBuffers` 优先走 `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE`（root 下生效，无特权自动回退）；
+  3. 路径统计日志补齐 `mode=` 与 `knee=`，上线后可直接区分微突发丢包与运营商端口硬限速。
+
 ## 207. H3/UDP 模式在单核 ARM 上必须走 `sendmmsg`/`recvmmsg` 批量收发，且双栈 socket 需 v4-in-v6 映射（2026-12-26 19:26 北京时间）
 
 - **实测定位**：单核 ARM 实例上，`rev.45` 的 `h3`/`udp` 模式因 `WriteBatch` 退化为逐包加锁 + 逐包 `WriteToUDPAddrPort`（每包 1 次 `sendto` syscall ≈ 34µs），服务端 `btlbw` 仅 `24.3 MB/s`，比走 `sendmmsg` 的 `tcptls`（`31.8 MB/s`）低 24%，且 100MB 持续下载会把单核打满。

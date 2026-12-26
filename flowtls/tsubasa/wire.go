@@ -574,6 +574,8 @@ func (wt *wireTransport) statsLoop() {
 				RepairsSent: st.Repairs,
 				Rebuilt:     st.Rebuilt,
 				Conns:       conns,
+				Mode:        st.Mode,
+				Knee:        uint64(st.Knee),
 			})
 		}
 	}

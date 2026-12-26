@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 2026-12-26 20:15 (北京时间) — 1.14.4-rev.47
+
+### 性能优化：平滑 `tsubasa` 发送微突发 + Linux UDP 强制 8MB 缓冲 + 补齐拥塞诊断指标
+
+- **[flowtls/tsubasa/internal/stream/conn.go](file:///root/FlowTLS/flowtls/tsubasa/internal/stream/conn.go)** 与 **[flowtls/tsubasa/internal/stream/lane.go](file:///root/FlowTLS/flowtls/tsubasa/internal/stream/lane.go)**：
+  - 将 `maxBatch` 从 `64` 收紧至 `16`（单次 `sendmmsg` 背靠背突发上限从 ~76 KB 降至 ~19 KB，对齐 `quic-go` 平滑发包节奏，避免砸穿跨境网关 policer 触发 ~16% 尾丢与 `cc.Rate.setKnee` 锁速，同时仍保留 16× 系统调用合并收益）；
+  - 将 `pacingQuantum` 从 `1ms` 收紧至 `500µs`（发放窗口 `1ms`），空闲补发信用 `floor` 从 `-2ms` 收紧至 `-1ms`，提升 300+ Mbps 高吞吐下的发包均匀度。
+- **[flowtls/h3_linux.go](file:///root/FlowTLS/flowtls/h3_linux.go)**、[flowtls/h3_other.go](file:///root/FlowTLS/flowtls/h3_other.go)、[flowtls/h3.go](file:///root/FlowTLS/flowtls/h3.go)：
+  - 新增 `setUDPSocketBuffers`：Linux 下优先尝试 `SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` 强制申请 8MB 收发缓冲，突破 OpenWrt 等路由器默认 `net.core.rmem_max=208KB` 的静默截断，无特权时自动回退标准 `SetReadBuffer` / `SetWriteBuffer`。
+- **[flowtls/tsubasa/stats.go](file:///root/FlowTLS/flowtls/tsubasa/stats.go)**、[flowtls/tsubasa/wire.go](file:///root/FlowTLS/flowtls/tsubasa/wire.go) 及 `sing-box` / `V2bX` 适配层：
+  - `PathStats` 与路径统计日志新增 `mode`（BBR 阶段）与 `knee`（限速拐点字节/秒），便于线上直接判定是否被链路限速锁定。
+
 ## 2026-12-26 19:26 (北京时间) — 1.14.4-rev.46
 
 ### 性能优化：`h3` / `udp` 模式补齐 Linux `sendmmsg` / `recvmmsg` 批量收发加速

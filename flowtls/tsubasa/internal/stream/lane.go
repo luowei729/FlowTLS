@@ -385,7 +385,8 @@ func (l *lane) paced(size int, rate float64, now time.Time) {
 	if rate <= 0 {
 		return
 	}
-	if floor := now.Add(-2 * time.Millisecond); l.nextSend.Before(floor) {
+	// 空闲后最多只积累 1ms 的补发信用，避免短暂静默后瞬间砸出超大突发击穿中间网关队列。
+	if floor := now.Add(-1 * time.Millisecond); l.nextSend.Before(floor) {
 		l.nextSend = floor // a quiet spell earns no more than a short burst
 	}
 	l.nextSend = l.nextSend.Add(time.Duration(float64(size) / rate * float64(time.Second)))

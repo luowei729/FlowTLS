@@ -38,15 +38,19 @@ type PathStats struct {
 	Rebuilt uint64
 	// Conns 是当前活跃连接数（客户端恒为 1，服务端为在线连接数）。
 	Conns int
+	// Mode 是当前 cc.Rate 拥塞控制所处阶段（startup / drain / probe-bw / probe-rtt）。
+	Mode string
+	// Knee 是 cc.Rate 检测到的链路限速拐点（字节/秒，0 表示未触发限速锁定）。
+	Knee uint64
 }
 
 // LogStats 把一条路径统计输出到 stderr，供 cmd/ftdial 与 cmd/ftserver 使用。
 func LogStats(s PathStats) {
 	fmt.Fprintf(os.Stderr,
-		"tsubasa 路径统计 peer=%s rtt=%v min_rtt=%v btlbw=%dB/s inflight=%d sent=%d lost=%d loss_pct=%d%% repairs=%d rebuilt=%d conns=%d\n",
+		"tsubasa 路径统计 peer=%s rtt=%v min_rtt=%v btlbw=%dB/s inflight=%d sent=%d lost=%d loss_pct=%d%% repairs=%d rebuilt=%d conns=%d mode=%s knee=%d\n",
 		s.Remote, s.RTT.Round(time.Millisecond), s.SmoothedRTT.Round(time.Millisecond),
 		s.BtlBw, s.InFlight, s.SentPackets, s.LostPackets, s.LossPct,
-		s.RepairsSent, s.Rebuilt, s.Conns)
+		s.RepairsSent, s.Rebuilt, s.Conns, s.Mode, s.Knee)
 }
 
 // rateLimiter 实现简单的发送速率上限控制，用于对接 stream.Config.Reserve。

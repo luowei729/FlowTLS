@@ -269,3 +269,31 @@ func udpRecvBatch(conn *net.UDPConn, bufs [][]byte, addrs []netip.AddrPort, lens
 	}
 	return got, nil
 }
+
+// setUDPSocketBuffers 为 Linux UDP socket 设置大收发缓冲：
+// 优先尝试 SO_RCVBUFFORCE / SO_SNDBUFFORCE（需 CAP_NET_ADMIN/root，可突破 OpenWrt 等
+// 路由器默认 net.core.rmem_max=208KB 的静默截断，防止 300+Mbps 高吞吐下内核丢包）；
+// 无特权时静默回退到标准 SetReadBuffer / SetWriteBuffer。
+func setUDPSocketBuffers(conn *net.UDPConn, size int) {
+	if conn == nil || size <= 0 {
+		return
+	}
+	var setR, setW bool
+	if rawConn, err := conn.SyscallConn(); err == nil {
+		_ = rawConn.Control(func(fd uintptr) {
+			// Linux asm-generic/socket.h: SO_SNDBUFFORCE=32, SO_RCVBUFFORCE=33
+			if syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUFFORCE, size) == nil {
+				setR = true
+			}
+			if syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUFFORCE, size) == nil {
+				setW = true
+			}
+		})
+	}
+	if !setR {
+		_ = conn.SetReadBuffer(size)
+	}
+	if !setW {
+		_ = conn.SetWriteBuffer(size)
+	}
+}

@@ -133,8 +133,7 @@ func dialH3(ctx context.Context, cfg ClientConfig) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("flowtls(%s): 连接 UDP 失败: %w", cfg.Transport, err)
 	}
-	_ = conn.SetReadBuffer(h3UDPSockBufSize)
-	_ = conn.SetWriteBuffer(h3UDPSockBufSize)
+	setUDPSocketBuffers(conn, h3UDPSockBufSize)
 
 	localAP := netip.AddrPort{}
 	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok {
@@ -493,8 +492,7 @@ func (l *Listener) startH3Overlay(listen netip.AddrPort) error {
 	if err != nil {
 		return fmt.Errorf("flowtls(h3): 同端口叠加监听 UDP %s 失败: %w", listen, err)
 	}
-	_ = udpConn.SetReadBuffer(h3UDPSockBufSize)
-	_ = udpConn.SetWriteBuffer(h3UDPSockBufSize)
+	setUDPSocketBuffers(udpConn, h3UDPSockBufSize)
 
 	l.h3Conn = udpConn
 	l.h3Demux = newH3DemuxConn(udpConn)
@@ -523,8 +521,7 @@ func newH3Listener(cfg ServerConfig, opts ListenerOptions, creds *userTable, log
 	if err != nil {
 		return nil, fmt.Errorf("flowtls(h3/udp): 监听 UDP %s 失败: %w", cfg.Listen, err)
 	}
-	_ = udpConn.SetReadBuffer(h3UDPSockBufSize)
-	_ = udpConn.SetWriteBuffer(h3UDPSockBufSize)
+	setUDPSocketBuffers(udpConn, h3UDPSockBufSize)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	demux := newH3DemuxConn(udpConn)

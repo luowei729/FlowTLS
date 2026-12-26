@@ -274,7 +274,8 @@ func (o *Outbound) connect(ctx context.Context) (*fttsubasa.Client, error) {
 			" btlbw=", s.BtlBw, " inflight=", s.InFlight,
 			" sent=", s.SentPackets, " lost=", s.LostPackets,
 			" loss_pct=", s.LossPct,
-			" repairs=", s.RepairsSent, " rebuilt=", s.Rebuilt)
+			" repairs=", s.RepairsSent, " rebuilt=", s.Rebuilt,
+			" mode=", s.Mode, " knee=", s.Knee)
 	}
 
 	c, err := fttsubasa.NewClient(ctx, fttsubasa.ClientOptions{

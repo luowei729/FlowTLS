@@ -234,7 +234,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			" sent=", s.SentPackets, " lost=", s.LostPackets,
 			" loss_pct=", s.LossPct,
 			" repairs=", s.RepairsSent, " rebuilt=", s.Rebuilt,
-			" conns=", s.Conns)
+			" conns=", s.Conns, " mode=", s.Mode, " knee=", s.Knee)
 	}
 
 	srv, err := fttsubasa.NewServer(fttsubasa.ServerOptions{
