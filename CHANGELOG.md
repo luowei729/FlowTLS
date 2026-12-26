@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 2026-12-26 10:14 (北京时间) — 1.14.4-rev.39
+
+### 修复：方案 B 内核代握接管后初始 `TSval` 落后于内核 ACK 触发 TCP PAWS 丢包
+
+- **`flowtls/listener.go`**：`handleFirstPacket` 在内核代握接管路径中，将 `TcpClock` 初始基准从 `p.TSecr` 调整为 `p.TSecr + 5000`（超前 5 秒），彻底消除接管后前 1 个 RTT 内 `ServerHello` 与首波数据包因 `TSval < ts_recent` 被开启 RFC 7323 PAWS 的透明代理/状态防火墙静默丢弃的问题。
+- **`flowtls/takeover_test.go`**：新增 `TestFirstPacketClockLeadsKernelTSForPAWS` 回归单测。
+
 ## 2026-12-26 09:55 (北京时间) — 1.14.4-rev.38
 
 ### 破坏性升级（方案 B）：彻底移除 SYN ISN 分流标记，改为内核代握 + ClientHello HMAC 静默接管

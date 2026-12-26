@@ -236,6 +236,20 @@ func TestTakeoverDoesNotKillNewSession(t *testing.T) {
 	}
 }
 
+// TestFirstPacketClockLeadsKernelTSForPAWS 回归测试：内核代握接管后，
+// 服务端初始 TSval 必须显著超前于 p.TSecr（至少 5000ms），避免比内核
+// 刚发出的纯 ACK TSval 小而触发 RFC 7323 PAWS 丢包。
+func TestFirstPacketClockLeadsKernelTSForPAWS(t *testing.T) {
+	const tsecr uint32 = 2241148134
+	clock := NewTcpClockAt(tsecr + 5000 + 2)
+	got := clock.TSVal()
+	// 无符号差值应在 [5000, 10000] 毫秒区间内
+	diff := got - tsecr
+	if diff < 5000 || diff > 10000 {
+		t.Fatalf("接管后初始 TSval 应超前 p.TSecr 5000ms 以上，p.TSecr=%d got=%d diff=%d", tsecr, got, diff)
+	}
+}
+
 // writeSelfSignedCert 为本地伪装站单测生成临时 ECDSA 证书。
 func writeSelfSignedCert(t *testing.T) (string, string) {
 	t.Helper()

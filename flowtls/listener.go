@@ -1234,7 +1234,12 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 			ourISN = randomUint32()
 		}
 		if p.HasTS && p.TSecr != 0 {
-			ts = p.TSecr
+			// 必须超前 p.TSecr 至少数秒（这里取 5000ms）：
+			// p.TSecr 是 1 个 RTT 前内核发 SYN-ACK 时的旧 TSval（T0），而 ClientHello
+			// 到达服务端时内核刚回过纯 ACK（TSval ≈ T0 + RTT）。若只从 T0 + 2 起步，
+			// 接管后前 1 个 RTT 内发出的 ServerHello 与首波数据包会因 TSval < ts_recent
+			// 被开启 PAWS（RFC 7323）的透明代理/防火墙静默丢弃，进而引发 SACK 死锁。
+			ts = p.TSecr + 5000
 		} else {
 			ts = randomUint32()
 		}

@@ -6,6 +6,12 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 199. 方案 B 内核代握接管后 `ServerHello` 必丢与 SACK 死锁：RFC 7323 PAWS 时间戳回退（2026-12-26 10:14 北京时间）
+
+- **现象**：`rev.38` 在带透明 TCP 代理的机房（`203.0.113.10:443`）上建连后，`nft` 集合已正常命中、零 RST，但新连接高概率卡死在 `rtt=0s`，服务端抓包可见对端持续发回 `sack 1 {seq+693:...}` 或 `sack 1 {seq+812:...}`（恰好缺少 `ServerHello` 与首包）。
+- **根因**：客户端首包携带的 `p.TSecr` 是 1 个 RTT 前内核发 `SYN-ACK` 时的旧时间戳 `T0`；而 `ClientHello` 到达服务端时，内核会先回一个纯 `ACK`（`TSval = T0 + RTT`）。服务端 `handleFirstPacket` 以 `p.TSecr + 2`（`T0 + 2`）初始化 `TcpClock`，导致接管后前 1 个 RTT 内发出的 `ServerHello` 及首波包的 `TSval` 全部小于 `T0 + RTT`，被对端/透明代理的 RFC 7323 PAWS 校验静默丢弃。
+- **修法**：`handleFirstPacket` 接管时以 `p.TSecr + 5000`（超前 5 秒）初始化 `TcpClock`，确保首包 `TSval` 严格高于内核已发出的最新时间戳。
+
 ## 198. 机房 IPv4 入口改写 SYN ISN/TS 导致 `ft_<port>` 为空与内核狂发 RST 断流，落地「方案 B」彻底弃用 SYN ISN 分流（2026-12-26 09:50 北京时间）
 
 - **现场现象**：某出口机房（`203.0.113.10`）IPv4 节点建立 FlowTLS 隧道后前期可通，但 2~4 分钟内频繁静默中断，服务端日志见连接 2m 空闲超时退出、`nft list set inet flowtls ft_443` 完全为空、`/proc/net/snmp` `OutRsts` 飙升至 47 万+。
