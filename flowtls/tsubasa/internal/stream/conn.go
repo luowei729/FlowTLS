@@ -194,8 +194,8 @@ const (
 	ackEvery     = 8  // acknowledge at once after this many packets that ask for one
 	inTurn       = 64 // packets that arrived looked at in one turn of the loop
 	maxPTOProbes = 2
-	resetEnded   = 3  // reset code: what the stream was joined to is no more
-	resetStopped = 4  // reset code: data for a stream closed here
+	resetEnded   = 3 // reset code: what the stream was joined to is no more
+	resetStopped = 4 // reset code: data for a stream closed here
 	// maxBatch 限制单次 SendBatch 最多下发 16 包（约 19KB）：
 	// 此前 64 包（约 76KB）经 sendmmsg 在几十微秒内背靠背砸向网卡，在跨境网关/
 	// 移动宽带 policer 上易触发 15%~20% 微突发尾丢并诱发 cc.Rate.setKnee 锁速；
@@ -203,7 +203,7 @@ const (
 	maxBatch = 16
 	// pacingQuantum 收紧至 500µs（发放窗口 2*pacingQuantum = 1ms）：
 	// 缩短每次突发攒包跨度，避免高速下载时每 2ms 集中倾泻造成路由器队列瞬时溢出。
-	pacingQuantum = 500 * time.Microsecond
+	pacingQuantum  = 500 * time.Microsecond
 	minPacketBytes = 256
 	// noPacketPoll: how often the loop looks again while no packet can go.
 	noPacketPoll = 20 * time.Millisecond
