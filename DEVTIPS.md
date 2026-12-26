@@ -6,6 +6,11 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 206. H3 必须走标准 RFC 9001 Initial 携带 SNI，并保留无 QUIC 特征纯加密 `udp` 模式（2026-12-26 14:48 北京时间）
+
+- **抗深度 QUIC DPI（`h3` 模式）**：仅构造 RFC 9000 Initial 报头而直接塞自定义密文，会被支持 RFC 9001 解密首包的深度 DPI 识破（公开 Initial Salt + 明文 DCID 即可解开首包）。`rev.45` 改为纯 Go 标准库实现完整 RFC 9001 Initial 加密与 Header Protection，将含真实 SNI + `h3` ALPN + `session_id` HMAC 的 TLS 1.3 `ClientHello` 装入 QUIC `CRYPTO` 帧；未命中凭据的真浏览器 Initial 绝不原地修改缓冲，原封不动转交同端口 HTTP/3 伪装站。
+- **应对 QUIC 特征阻断（`udp` 模式）**：部分防火墙会直接拦截所有 QUIC 报文（按 Version `00000001` 或 Fixed Bit），新增 `transport: "udp"` 纯随机无特征加密 UDP（0-RTT 建连、36B 稳态开销、首字节避开 `0x40` Fixed Bit），服务端同端口自动同时识别 `tcptls` + `h3` + `udp` 三模客户端。
+
 ## 205. 可选 H3 (QUIC/UDP) 伪装模式与同端口 TCP+UDP 双模共存实测要点（2026-12-26 13:55 北京时间）
 
 - **为什么引入 H3 伪装模式（`transport: "h3"`）**：

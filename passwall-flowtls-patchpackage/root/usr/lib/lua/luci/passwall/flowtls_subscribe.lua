@@ -133,8 +133,8 @@ local function build(szType, content, result, H)
                 result.sni = params.peer
         end
 
-        -- 传输伪装模式：tcptls（默认）/ h3（UDP + QUIC/HTTP3）
-        if params.transport == "tcptls" or params.transport == "h3" then
+        -- 传输伪装模式：tcptls（默认）/ h3（QUIC/HTTP3 + SNI）/ udp（无 QUIC 特征纯加密 UDP）
+        if params.transport == "tcptls" or params.transport == "h3" or params.transport == "udp" then
                 result.flowtls_transport = params.transport
         end
 

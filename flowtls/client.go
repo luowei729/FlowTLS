@@ -34,7 +34,7 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	if cfg.Transport == TransportH3 {
+	if cfg.Transport == TransportH3 || cfg.Transport == TransportUDP {
 		return dialH3(ctx, cfg)
 	}
 	// 日志出口先归一：rawSocket 与 Session 都要用同一个实例。

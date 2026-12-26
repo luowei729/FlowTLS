@@ -270,7 +270,7 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	//   - UDP：若已启用同端口 H3 通道，同步挂起真实 HTTP/3 伪装站响应 `curl --http3` 主动探测。
 	if h.opts.Masquerade != nil {
 		var takeover func(netip.AddrPort, []byte) bool
-		if transport != ft.TransportH3 {
+		if transport != ft.TransportH3 && transport != ft.TransportUDP {
 			takeover = srv.TakeoverClientHello
 		}
 		m, merr := newMasquerade(h.masqueradeHost(), h.opts.ListenPort, h.opts.Masquerade, takeover, h.logger)

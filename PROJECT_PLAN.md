@@ -1157,6 +1157,9 @@ curl -k https://<server>:8443/
 - **rev.44（2026-12-26，双态自适应 L3 补洞 + 可选 H3 (QUIC/UDP) 伪装模式与同端口双模双伪装站）**：
   - `tcptls` 模式补齐 RFC 2018 SACK 解析、发送端 `txRing` 毫秒级防 PAWS 精准补洞、小窗 4 包微批防超窗，以及接收端外层纯序号 SACK 记分板与内层 10ms 非阻塞交付彻底解耦（直连 FakeTCP 零开销）；
   - 全生态（`flowtls` / `sing-box` / `V2bX` / `v2board` / `PassWall` / `plugin-node-convert.js`）新增 `transport` 字段（默认 `tcptls`，可选 `h3`）；服务端默认同端口同时监听 TCP FakeTCP + UDP H3，并同时提供真实 HTTPS + HTTP/3 (`quic-go/http3`, ALPN `h3`) 伪装站，客户端可按面板下发或手动无缝切换。
+- **rev.45（2026-12-26，H3 升级 RFC 9001 真 QUIC Initial + SNI，新增纯加密无特征 `udp` 模式）**：
+  - `h3` 首包改用标准 RFC 9001 Initial Key/HP 加密 QUIC `CRYPTO(ClientHello + 真实 SNI + h3 ALPN + HMAC)`，深度 QUIC DPI 解密后与真 Chrome HTTP/3 无异；
+  - 新增 `transport: "udp"` 无 QUIC 特征纯加密 UDP（0-RTT、36B 开销），应对阻断 QUIC 的防火墙；服务端同端口自动同时支持 `tcptls` + `h3` + `udp` 三模接入，全生态（`sing-box`/`V2bX`/`v2board`/`PassWall`/`plugin-node-convert.js`）同步三选一适配。
 
 ### 已验证但未部署的兼容方案
 

@@ -16,8 +16,10 @@ import (
 const (
 	// TransportTCPTLS 是默认模式：FakeTCP + 伪 TLS 1.3 记录（需 root/CAP_NET_RAW 或 WinDivert）。
 	TransportTCPTLS = "tcptls"
-	// TransportH3 是可选模式：标准 UDP + 伪 QUIC v1 / HTTP/3 报文外观（零特权，绕过 TCP 透明代理与限速）。
+	// TransportH3 是可选模式：标准 UDP + 合规 RFC 9001 QUIC v1 / HTTP/3 报文外观（携带真实 SNI 与 h3 ALPN）。
 	TransportH3 = "h3"
+	// TransportUDP 是可选模式：标准 UDP + 纯随机无特征加密报文（零 QUIC/H3 特征，应对阻断 QUIC 的防火墙）。
+	TransportUDP = "udp"
 )
 
 // ParseTransport 校验 transport 取值，空串默认返回 TransportTCPTLS。
@@ -25,10 +27,10 @@ func ParseTransport(mode string) (string, error) {
 	switch mode {
 	case "", TransportTCPTLS:
 		return TransportTCPTLS, nil
-	case TransportH3:
-		return TransportH3, nil
+	case TransportH3, TransportUDP:
+		return mode, nil
 	default:
-		return "", fmt.Errorf("flowtls: 未知 transport %q（可选 tcptls / h3）", mode)
+		return "", fmt.Errorf("flowtls: 未知 transport %q（可选 tcptls / h3 / udp）", mode)
 	}
 }
 

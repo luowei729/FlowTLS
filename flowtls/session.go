@@ -65,12 +65,14 @@ func RxQueueCapacity() int { return rxQueueDepth * minQUICPayload }
 type Session struct {
 	raw   *rawSocket
 	codec *Codec
-	// H3 (QUIC/UDP) 伪装模式字段：仅在 h3Mode=true 时启用，零特权走标准 UDPConn。
-	h3Mode bool
-	h3Conn *net.UDPConn
-	h3DCID [h3DCIDLen]byte
-	h3SCID [h3SCIDLen]byte
-	h3Peer atomic.Pointer[netip.AddrPort]
+	// H3 / UDP 伪装模式字段：仅在 h3Mode=true 时启用，零特权走标准 UDPConn。
+	// h3RawUDP=false 表示 RFC 9001 QUIC/HTTP3 伪装；h3RawUDP=true 表示纯随机无 QUIC 特征加密 UDP。
+	h3Mode   bool
+	h3RawUDP bool
+	h3Conn   *net.UDPConn
+	h3DCID   [h3DCIDLen]byte
+	h3SCID   [h3SCIDLen]byte
+	h3Peer   atomic.Pointer[netip.AddrPort]
 	// logger 是诊断日志出口，恒非 nil（构造时经 loggerOr 归一）。
 	//
 	// 它来自 ClientConfig/ServerConfig.Logger，也就是 sing-box 的 logger，
@@ -1087,6 +1089,9 @@ func (s *Session) RemoteAddr() net.Addr {
 // SendMode 返回底层发送路径描述（供上层记启动日志）。
 func (s *Session) SendMode() string {
 	if s.h3Mode {
+		if s.h3RawUDP {
+			return "udp_plain"
+		}
 		return "udp_h3"
 	}
 	if s.raw == nil {

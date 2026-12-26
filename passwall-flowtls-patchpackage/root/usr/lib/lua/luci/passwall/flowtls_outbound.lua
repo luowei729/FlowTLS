@@ -85,8 +85,8 @@ return function(orig)
 		-- 伪 ClientHello 的 SNI（外层外观）
 		result.sni = str(node.sni)
 
-		-- 传输伪装模式：tcptls（默认）/ h3（UDP + QUIC/HTTP3）
-		if node.flowtls_transport == "tcptls" or node.flowtls_transport == "h3" then
+		-- 传输伪装模式：tcptls（默认）/ h3（QUIC/HTTP3 + SNI）/ udp（无 QUIC 特征纯加密 UDP）
+		if node.flowtls_transport == "tcptls" or node.flowtls_transport == "h3" or node.flowtls_transport == "udp" then
 			result.transport = node.flowtls_transport
 		end
 

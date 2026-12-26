@@ -9,36 +9,41 @@ import (
 	"time"
 )
 
-// TestH3PacketWireFormat 验证 H3 伪装模式的 QUIC v1 Initial 与 1-RTT Short Header 编解码。
-func TestH3PacketWireFormat(t *testing.T) {
-	cli, err := NewClientCodec("h3-wire-secret")
+// TestH3RFC9001InitialSNIAndWireFormat 验证：
+//  1. H3 模式首包为 100% 合规的 RFC 9001 QUIC v1 Initial（>= 1200B），
+//     用标准 Initial Salt + DCID 解密后可准确提取明文 SNI 与 HMAC 鉴权标签；
+//  2. H3 稳态 1-RTT Short Header 开销为 37B；
+//  3. UDP 纯加密模式稳态开销为 36B，不含 QUIC Version 特征。
+func TestH3RFC9001InitialSNIAndWireFormat(t *testing.T) {
+	cli, err := NewClientCodec("h3-rfc9001-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewServerCodec("h3-wire-secret")
+	srv, err := NewServerCodec("h3-rfc9001-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
 	dcid := randomH3CID()
 	scid := randomH3CID()
 
-	// 1) Initial 首包必须 >= 1200 字节（RFC 9000 §14.1），且版本为 QUIC v1 (0x00000001)
-	plain := []byte("hello-tsubasa-0rtt")
-	sealedFirst := cli.SealFirstRawInto(nil, plain)
-	initPkt := encodeH3Initial(nil, dcid, scid, sealedFirst)
+	// 1) RFC 9001 QUIC v1 Initial 首包（含 SNI + h3 ALPN + HMAC）
+	initPkt := buildRFC9001InitialPacket(dcid, scid, "cdn.example.com", cli.AuthID(), cli.ClientHelloKey())
 	if len(initPkt) < h3InitialMinSize {
 		t.Fatalf("QUIC Initial 首包长度应 >= %d，实际 %d", h3InitialMinSize, len(initPkt))
 	}
-	gotCID, gotPayload, ok := parseH3Initial(initPkt)
+	gotCID, rnd, sid, gotSNI, ok := parseRFC9001InitialClientHello(initPkt)
 	if !ok || gotCID != dcid {
-		t.Fatalf("parseH3Initial 失败: ok=%v cidMatch=%v", ok, gotCID == dcid)
+		t.Fatalf("parseRFC9001InitialClientHello 失败: ok=%v cidMatch=%v", ok, gotCID == dcid)
 	}
-	dec, ok := srv.OpenFirst(gotPayload)
-	if !ok || !bytes.Equal(dec, plain) {
-		t.Fatalf("OpenFirst 解密失败: ok=%v got=%q", ok, dec)
+	if gotSNI != "cdn.example.com" {
+		t.Fatalf("RFC 9001 Initial 解出的 SNI 应为 cdn.example.com，实际 %q", gotSNI)
+	}
+	if !VerifyClientHelloAuth(rnd, sid, srv.AuthID(), srv.ClientHelloKey()) {
+		t.Fatal("同密码服务端应通过 RFC 9001 Initial 的 ClientHello HMAC 校验")
 	}
 
-	// 2) 稳态 1-RTT Short Header：开销应精确为 9B 头 + 12B nonce + 16B tag = 37B
+	// 2) H3 稳态 1-RTT Short Header：开销精确为 9B 头 + 12B nonce + 16B tag = 37B
+	plain := []byte("hello-tsubasa-steady")
 	sealed := cli.SealRawInto(nil, plain)
 	shortPkt := encodeH3Short(nil, dcid, sealed, true)
 	if len(shortPkt) != len(plain)+37 {
@@ -52,12 +57,24 @@ func TestH3PacketWireFormat(t *testing.T) {
 	if !ok || !bytes.Equal(dec2, plain) {
 		t.Fatalf("Open 解密失败: ok=%v got=%q", ok, dec2)
 	}
+
+	// 3) UDP 纯加密模式：开销精确为 8B CID + 12B nonce + 16B tag = 36B
+	rawCID := randomH3CID()
+	rawCID[0] &^= 0x40
+	rawPkt := encodeRawUDP(nil, rawCID, sealed)
+	if len(rawPkt) != len(plain)+36 {
+		t.Fatalf("纯加密 UDP 总长预期 %d，实际 %d", len(plain)+36, len(rawPkt))
+	}
+	if rawPkt[0]&0x40 != 0 {
+		t.Fatalf("纯加密 UDP 首字节不应带 QUIC Fixed Bit: 0x%02x", rawPkt[0])
+	}
 }
 
-// TestH3EndToEndAndMasqueradeDemux 验证 H3 模式端到端 0-RTT 建连、双向收发、
-// 以及同端口未认证 UDP 探测报文精准分流给 MasqueradePacketConn 并原路回包。
-func TestH3EndToEndAndMasqueradeDemux(t *testing.T) {
-	// 先借一个本地空闲 UDP 端口
+// TestH3AndRawUDPEndToEndWithMasqueradeDemux 验证同一服务端端口同时并发接入：
+//  1. H3 (RFC 9001 QUIC/HTTP3 + SNI) 客户端 1-RTT 建连与双向收发；
+//  2. UDP (无 QUIC 特征纯加密) 客户端 0-RTT 建连与双向收发；
+//  3. 未认证浏览器 HTTP/3 探测报文无损分流给 MasqueradePacketConn 并原路回包。
+func TestH3AndRawUDPEndToEndWithMasqueradeDemux(t *testing.T) {
 	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +84,7 @@ func TestH3EndToEndAndMasqueradeDemux(t *testing.T) {
 
 	ln, err := NewListener(ServerConfig{
 		Listen:    netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
-		Password:  "h3-e2e-password",
+		Password:  "tri-mode-secret",
 		Transport: TransportH3,
 	}, ListenerOptions{})
 	if err != nil {
@@ -77,61 +94,82 @@ func TestH3EndToEndAndMasqueradeDemux(t *testing.T) {
 
 	masqConn := ln.MasqueradePacketConn()
 	if masqConn == nil {
-		t.Fatal("H3 模式必须提供非空 MasqueradePacketConn")
+		t.Fatal("UDP 监听必须提供非空 MasqueradePacketConn")
 	}
 
-	// 1) 合法 FlowTLS H3 客户端 0-RTT 建连与双向收发
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cliSess, err := Dial(ctx, ClientConfig{
+
+	// 场景 1：H3 (RFC 9001 + SNI) 客户端建连与双向收发
+	h3Cli, err := Dial(ctx, ClientConfig{
 		Server:    netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
-		Password:  "h3-e2e-password",
+		Password:  "tri-mode-secret",
+		SNI:       "www.example.com",
 		Transport: TransportH3,
 	})
 	if err != nil {
 		t.Fatalf("Dial(h3) 失败: %v", err)
 	}
-	defer cliSess.Close()
+	defer h3Cli.Close()
 
-	if _, err := cliSess.WriteTo([]byte("ping-0rtt"), nil); err != nil {
-		t.Fatalf("客户端发送首包失败: %v", err)
-	}
-
-	srvSess, err := ln.Accept(ctx)
+	h3Srv, err := ln.Accept(ctx)
 	if err != nil {
-		t.Fatalf("服务端 Accept 失败: %v", err)
+		t.Fatalf("服务端 Accept(h3) 失败: %v", err)
 	}
-	defer srvSess.Close()
-
-	gotFirst, err := srvSess.ReadPacket()
-	if err != nil || string(gotFirst) != "ping-0rtt" {
-		t.Fatalf("服务端首包读取错误: err=%v got=%q", err, gotFirst)
-	}
-	if srvSess.CredentialPassword() != "h3-e2e-password" {
-		t.Fatalf("服务端凭据映射错误: %q", srvSess.CredentialPassword())
+	defer h3Srv.Close()
+	if h3Srv.CredentialPassword() != "tri-mode-secret" || h3Srv.h3RawUDP {
+		t.Fatalf("H3 服务端会话属性错误: cred=%q rawUDP=%v", h3Srv.CredentialPassword(), h3Srv.h3RawUDP)
 	}
 
-	// 服务端回包 → 客户端收到后切换为 1-RTT 稳态
-	if _, err := srvSess.WriteTo([]byte("pong-1rtt"), nil); err != nil {
-		t.Fatalf("服务端回包失败: %v", err)
-	}
-	gotReply, err := cliSess.ReadPacket()
-	if err != nil || string(gotReply) != "pong-1rtt" {
-		t.Fatalf("客户端读回包错误: err=%v got=%q", err, gotReply)
-	}
-	if !cliSess.codec.IsEstablished() {
-		t.Fatal("客户端收到服务端首个回包后应切换为 established 1-RTT 稳态")
-	}
-	// 稳态二次发送
-	if _, err := cliSess.WriteTo([]byte("steady-data"), nil); err != nil {
+	if _, err := h3Cli.WriteTo([]byte("h3-client-msg"), nil); err != nil {
 		t.Fatal(err)
 	}
-	gotSteady, err := srvSess.ReadPacket()
-	if err != nil || string(gotSteady) != "steady-data" {
-		t.Fatalf("稳态数据读取错误: err=%v got=%q", err, gotSteady)
+	if got, err := h3Srv.ReadPacket(); err != nil || string(got) != "h3-client-msg" {
+		t.Fatalf("H3 上行失败: err=%v got=%q", err, got)
+	}
+	if _, err := h3Srv.WriteTo([]byte("h3-server-msg"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := h3Cli.ReadPacket(); err != nil || string(got) != "h3-server-msg" {
+		t.Fatalf("H3 下行失败: err=%v got=%q", err, got)
 	}
 
-	// 2) 未认证探测器发来的模拟 HTTP/3 QUIC Initial 包 → 必须无损进入 MasqueradePacketConn 并可原路回包
+	// 场景 2：同一端口接入纯加密 UDP（无 QUIC 特征）客户端 0-RTT 建连与双向收发
+	udpCli, err := Dial(ctx, ClientConfig{
+		Server:    netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
+		Password:  "tri-mode-secret",
+		Transport: TransportUDP,
+	})
+	if err != nil {
+		t.Fatalf("Dial(udp) 失败: %v", err)
+	}
+	defer udpCli.Close()
+
+	if _, err := udpCli.WriteTo([]byte("udp-0rtt-msg"), nil); err != nil {
+		t.Fatal(err)
+	}
+	udpSrv, err := ln.Accept(ctx)
+	if err != nil {
+		t.Fatalf("服务端 Accept(udp) 失败: %v", err)
+	}
+	defer udpSrv.Close()
+	if !udpSrv.h3RawUDP || udpSrv.CredentialPassword() != "tri-mode-secret" {
+		t.Fatalf("UDP 服务端会话属性错误: rawUDP=%v cred=%q", udpSrv.h3RawUDP, udpSrv.CredentialPassword())
+	}
+	if got, err := udpSrv.ReadPacket(); err != nil || string(got) != "udp-0rtt-msg" {
+		t.Fatalf("UDP 首包失败: err=%v got=%q", err, got)
+	}
+	if _, err := udpSrv.WriteTo([]byte("udp-reply"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := udpCli.ReadPacket(); err != nil || string(got) != "udp-reply" {
+		t.Fatalf("UDP 回包失败: err=%v got=%q", err, got)
+	}
+	if !udpCli.codec.IsEstablished() {
+		t.Fatal("UDP 客户端收到首包回复后应切换为 established 稳态")
+	}
+
+	// 场景 3：未认证浏览器 HTTP/3 探测报文无损转交 MasqueradePacketConn 并原路回包
 	attacker, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
 	if err != nil {
 		t.Fatal(err)
@@ -147,15 +185,11 @@ func TestH3EndToEndAndMasqueradeDemux(t *testing.T) {
 	_ = masqConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 2048)
 	n, from, err := masqConn.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("MasqueradePacketConn 未收到未认证探测包: %v", err)
+	if err != nil || n != len(fakeBrowserQUIC) || !bytes.Equal(buf[:n], fakeBrowserQUIC) {
+		t.Fatalf("MasqueradePacketConn 分流失败: err=%v n=%d", err, n)
 	}
-	if n != len(fakeBrowserQUIC) || !bytes.Equal(buf[:n], fakeBrowserQUIC) {
-		t.Fatalf("分流给伪装站的探测包内容被破坏: n=%d", n)
-	}
-	// 模拟伪装站回包给探测器
 	if _, err := masqConn.WriteTo([]byte("HTTP3-SERVER-HELLO"), from); err != nil {
-		t.Fatalf("MasqueradePacketConn 回包失败: %v", err)
+		t.Fatal(err)
 	}
 	_ = attacker.SetReadDeadline(time.Now().Add(2 * time.Second))
 	resp := make([]byte, 64)

@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 2026-12-26 14:48 (北京时间) — 1.14.4-rev.45
+
+### 新特性：H3 升级为 RFC 9001 真 QUIC Initial (含真实 SNI + h3 ALPN) + 新增无 QUIC 特征纯加密 `udp` 模式
+
+- **H3 模式补齐 RFC 9001 真 QUIC Initial + SNI（[flowtls/quic_initial.go](file:///root/FlowTLS/flowtls/quic_initial.go)）**：
+  - 客户端首包按 RFC 9001 §5.2/§5.3/§5.4 使用公开 Initial Salt + DCID 派生标准 `initial_key` / `initial_iv` / `initial_hp`，将携带真实 **SNI**、**`h3` ALPN** 与 32B `legacy_session_id` HMAC 鉴权标签的 Chrome TLS 1.3 `ClientHello` 封装进标准 QUIC `CRYPTO` 帧并补齐至 `>= 1200B`；
+  - 深度 QUIC DPI 解开首包看到的是 100% 合规的 Chrome HTTP/3 `ClientHello` 与真实 SNI；服务端解密 `CRYPTO` 帧验签命中即建立 H3 会话并回 1-RTT 确认，未命中原样交给同端口真实 HTTP/3 伪装站。
+- **新增 `udp` 传输模式（无 QUIC/H3 特征纯加密 UDP，应对阻断 QUIC 的防火墙）**：
+  - `transport` 升级为三选一：`tcptls`（默认 FakeTCP+TLS）/ `h3`（RFC 9001 QUIC/HTTP3 + SNI）/ `udp`（零 QUIC 特征纯加密 UDP，首字节主动避开 QUIC Fixed Bit、无 QUIC Version、0-RTT 建连、稳态 36B 极简开销）；
+  - 服务端同端口自动同时兼容 `tcptls` + `h3` + `udp` 三模客户端 + 同端口 HTTPS/HTTP3 双伪装站，面板选择用于订阅默认下发，客户端可随时手动切换。
+- **全生态同步适配**：`sing-box`、`V2bX`、`v2board`（控制器、订阅、后台表单三选一）、`PassWall` 补丁包与 `plugin-node-convert.js`。
+
 ## 2026-12-26 13:55 (北京时间) — 1.14.4-rev.44
 
 ### 新特性：可选 H3 (QUIC v1 / HTTP/3) UDP 伪装模式 + 服务端默认 TCP+UDP 同端口双模监听与真实 HTTP/3 伪装站

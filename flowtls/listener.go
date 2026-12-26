@@ -97,11 +97,13 @@ type Listener struct {
 	raw  *rawSocket
 	raw4 *rawSocket
 	raw6 *rawSocket
-	// H3 (QUIC/UDP) 伪装模式字段：仅在 h3Mode=true 时启用，零特权共享单个 UDPConn。
-	h3Mode  bool
-	h3Conn  *net.UDPConn
-	h3Demux *h3DemuxConn
-	h3ByCID map[[h3DCIDLen]byte]*Session
+	// H3 / UDP 伪装模式字段：仅在 h3Mode=true 或双模叠加时启用，零特权共享单个 UDPConn。
+	// 同端口同时维护 h3ByCID（QUIC 1-RTT 会话）与 udpByCID（纯加密无特征 UDP 会话）。
+	h3Mode   bool
+	h3Conn   *net.UDPConn
+	h3Demux  *h3DemuxConn
+	h3ByCID  map[[h3DCIDLen]byte]*Session
+	udpByCID map[[h3DCIDLen]byte]*Session
 	// creds 是凭据表（authID → 该凭据的编解码器）。
 	//
 	// 叫 creds 而不是 users：本轮改动去掉了用户名，服务端认识的是
@@ -197,8 +199,8 @@ func NewListener(cfg ServerConfig, opts ListenerOptions) (*Listener, error) {
 	// 日志出口先归一：后面 newRawSocket 与收包协程都要用。
 	logger := loggerOr(cfg.Logger)
 
-	// H3 (QUIC/UDP) 模式：零特权、零防火墙规则，直接监听标准 UDP 并提供同端口 HTTP/3 伪装分流。
-	if cfg.Transport == TransportH3 {
+	// 纯 UDP 零特权模式（h3 或 udp）：不申请 raw socket，直接监听标准 UDP 并同时支持 h3 + udp + HTTP/3 伪装。
+	if cfg.Transport == TransportH3 || cfg.Transport == TransportUDP {
 		return newH3Listener(cfg, opts, creds, logger)
 	}
 
@@ -533,8 +535,12 @@ func (l *Listener) RemovePasswords(passwords []string) error {
 	for addr, s := range l.byAddr {
 		if _, hit := gone[s.credentialPassword]; hit {
 			delete(l.byAddr, addr)
-			if s.h3Mode && l.h3ByCID != nil {
-				delete(l.h3ByCID, s.h3DCID)
+			if s.h3Mode {
+				if s.h3RawUDP && l.udpByCID != nil {
+					delete(l.udpByCID, s.h3DCID)
+				} else if l.h3ByCID != nil {
+					delete(l.h3ByCID, s.h3DCID)
+				}
 			}
 			victims = append(victims, s)
 		}
@@ -630,6 +636,9 @@ func (l *Listener) Close() error {
 	l.pending = make(map[netip.AddrPort]*synState)
 	if l.h3ByCID != nil {
 		l.h3ByCID = make(map[[h3DCIDLen]byte]*Session)
+	}
+	if l.udpByCID != nil {
+		l.udpByCID = make(map[[h3DCIDLen]byte]*Session)
 	}
 	l.mu.Unlock()
 

@@ -161,11 +161,12 @@ local function build(m, s, s1)
 	-- 传输伪装模式 ----------------------------------------------------------
 	-- 使用独立 UCI 键 flowtls_transport，避免与 PassWall 其它协议的 transport 控件冲突。
 	o = opt(ListValue, "flowtls_transport", tr("传输伪装"),
-		tr("tcptls 为默认 FakeTCP + TLS 1.3；h3 为 UDP + QUIC/HTTP3（绕过 TCP 透明代理与限速，无需防火墙规则）。"))
+		tr("tcptls 为默认 FakeTCP + TLS 1.3；h3 为 RFC 9001 QUIC/HTTP3 (带 SNI)；udp 为纯加密 UDP (无 QUIC 特征，绕过 QUIC 阻断)。"))
 	if o then
 		o.default = "tcptls"
 		o:value("tcptls", "TCP/TLS (FakeTCP 默认)")
-		o:value("h3", "H3 (QUIC/UDP)")
+		o:value("h3", "H3 (QUIC/HTTP3 + SNI)")
+		o:value("udp", "UDP (纯加密 无 QUIC 特征)")
 	end
 
 	-- 握手方式 --------------------------------------------------------------

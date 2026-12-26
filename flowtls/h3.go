@@ -1,21 +1,24 @@
 package flowtls
 
-// 本文件实现 FlowTLS 的可选 H3（QUIC v1 / HTTP/3）UDP 伪装传输模式。
+// 本文件实现 FlowTLS 的两种零特权 UDP 传输模式（服务端同端口自动同时支持两种 + TCP FakeTCP）：
 //
-// 为什么提供 H3 模式（与默认 tcptls 模式二选一）：
-//   - 在机房入口存在 Split-TCP 透明代理或 TCP QoS 限速的节点（如部分香港/跨境机房），
-//     UDP 流量完全绕过 TCP 透明代理，吞吐与稳定性显著优于 TCP；
-//   - 走标准用户态 UDP socket，完全不需要 root / CAP_NET_RAW / nftables / WinDivert 驱动，
-//     全平台零特权即开即用；
-//   - 外层报文严格遵循 RFC 9000 QUIC v1 形态（首包为 >=1200B 的 QUIC Initial Long Header，
-//     稳态为 Fixed Bit=1 + 8B DCID 的 QUIC 1-RTT Short Header），外层开销仅 37 字节且 0-RTT；
-//   - 服务端同端口接收的所有未认证 UDP 探测报文（如 `curl --http3` / 浏览器探测），
-//     通过 h3DemuxConn（net.PacketConn）零修改转交给同端口真实 HTTP/3 伪装站应答。
+//  1. h3（RFC 9001 QUIC v1 / HTTP/3 伪装，携带真实 SNI 与 h3 ALPN）：
+//     - 客户端首包发送 100% 合规的 RFC 9001 QUIC v1 Initial（>=1200B，CRYPTO 帧内含带真实 SNI 与
+//       32B legacy_session_id HMAC 鉴权的 TLS 1.3 ClientHello，经公开 Initial Salt + DCID 加密与
+//       Header Protection 保护），任何深度 QUIC DPI 解密后看到的都是真 Chrome HTTP/3 ClientHello + SNI；
+//     - 服务端解密 CRYPTO 帧验签 HMAC 命中即建立会话并回 1-RTT 确认帧（1 RTT 完成握手），
+//       未命中则将原始 UDP 包原封不动转交同端口真实 HTTP/3 伪装站（h3DemuxConn）；
+//     - 稳态数据包走标准 QUIC 1-RTT Short Header（Fixed Bit=1 + 8B DCID + AES-128-GCM，仅 37B 开销）。
+//
+//  2. udp（无 QUIC/H3 特征纯加密 UDP，应对阻断 QUIC 的防火墙）：
+//     - 零固定标志位、零 QUIC Version、零明文协议头：首字节为完全随机的 8B CID 首字节（均匀分布 0x00..0xFF）；
+//     - 0-RTT 建连：首包为 [8B 随机 CID] + SealFirstRawInto，稳态包为 [8B CID] + SealRawInto（仅 36B 开销）；
+//     - 服务端同端口自动区分 h3 稳态包、udp 稳态包、RFC 9001 Initial（与真实 HTTP/3 探测）及 udp 首包。
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -36,74 +39,23 @@ const (
 	h3NonceLen              = 12
 	h3TagLen                = 16
 
-	// h3UDPSockBufSize 是 H3 模式 UDP 收发缓冲目标大小（8MB），防止高吞吐突发丢包。
+	// h3UDPSockBufSize 是 UDP 模式收发缓冲目标大小（8MB），防止高吞吐突发丢包。
 	h3UDPSockBufSize = 8 << 20
 	// h3DemuxQueueDepth 是转交同端口 HTTP/3 伪装站的未认证包队列深度；
 	// 满时直接丢弃探测包，绝不阻塞主收包协程影响合法隧道。
 	h3DemuxQueueDepth = 2048
 	// h3MaxUDPPacket 是单次 ReadFromUDPAddrPort 的接收缓冲大小（兼容巨帧与 QUIC 合并包）。
 	h3MaxUDPPacket = 4096
+
+	// h3HandshakeRetryInterval 是 H3 Initial 首包握手重传间隔。
+	h3HandshakeRetryInterval = 250 * time.Millisecond
 )
 
-// encodeH3Initial 将带首包头的密文封装为符合 RFC 9000 的 QUIC v1 Initial 数据报（>= 1200B）。
-func encodeH3Initial(dst []byte, dcid, scid [h3DCIDLen]byte, sealedFirst []byte) []byte {
-	payLen := len(sealedFirst)
-	total := h3InitialHdrLen + payLen
-	if total < h3InitialMinSize {
-		total = h3InitialMinSize
-	}
-	if cap(dst) < total {
-		dst = make([]byte, total)
-	} else {
-		dst = dst[:total]
-	}
-	// Long Header(1) | Fixed Bit(1) | Type=00 Initial | Reserved=00 | PN Len=11 (4B)
-	dst[0] = 0xC3
-	binary.BigEndian.PutUint32(dst[1:5], h3QUICVersionV1)
-	dst[5] = h3DCIDLen
-	copy(dst[6:14], dcid[:])
-	dst[14] = h3SCIDLen
-	copy(dst[15:23], scid[:])
-	dst[23] = 0 // Token Length = 0
-	// 2 字节 QUIC VarInt（前 2 位 01 表示 14 位无符号长度）
-	binary.BigEndian.PutUint16(dst[24:26], 0x4000|uint16(payLen))
-	copy(dst[26:26+payLen], sealedFirst)
-	// 不足 1200B 部分填 0x00（合法 QUIC PADDING 帧），同时清除复用缓冲尾部残留字节。
-	if 26+payLen < total {
-		clear(dst[26+payLen : total])
-	}
-	return dst
-}
+// h3AckPayload 是服务端收到合法 RFC 9001 Initial 后回给客户端的 1-RTT 建连确认明文。
+// 内部不会与 tsubasa（magic='T','S'）混淆，客户端收到后立刻结束握手进入稳态。
+var h3AckPayload = []byte{'H', '3', 'O', 'K'}
 
-// parseH3Initial 解析 QUIC v1 Initial 伪装首包，提取 DCID 与内嵌密文载荷。
-func parseH3Initial(pkt []byte) (dcid [h3DCIDLen]byte, payload []byte, ok bool) {
-	if len(pkt) < h3InitialHdrLen {
-		return dcid, nil, false
-	}
-	// 必须是 Long Header + Fixed Bit=1 + Type=00 (Initial)
-	if pkt[0]&0xF0 != 0xC0 {
-		return dcid, nil, false
-	}
-	if binary.BigEndian.Uint32(pkt[1:5]) != h3QUICVersionV1 {
-		return dcid, nil, false
-	}
-	if pkt[5] != h3DCIDLen || pkt[14] != h3SCIDLen || pkt[23] != 0 {
-		return dcid, nil, false
-	}
-	// 2 字节 VarInt 校验
-	if pkt[24]&0xC0 != 0x40 {
-		return dcid, nil, false
-	}
-	payLen := int(binary.BigEndian.Uint16(pkt[24:26]) & 0x3FFF)
-	if payLen < FirstHeaderLen+h3NonceLen+h3TagLen || h3InitialHdrLen+payLen > len(pkt) {
-		return dcid, nil, false
-	}
-	copy(dcid[:], pkt[6:14])
-	return dcid, pkt[h3InitialHdrLen : h3InitialHdrLen+payLen], true
-}
-
-// encodeH3Short 将稳态密文封装为符合 RFC 9000 的 QUIC 1-RTT Short Header 数据报。
-// 总外层开销仅 9B 头 + 12B Nonce + 16B Tag = 37 字节。
+// encodeH3Short 将稳态密文封装为符合 RFC 9000 的 QUIC 1-RTT Short Header 数据报（开销 37B）。
 func encodeH3Short(dst []byte, dcid [h3DCIDLen]byte, sealed []byte, spin bool) []byte {
 	total := h3ShortHdrLen + len(sealed)
 	if cap(dst) < total {
@@ -135,16 +87,29 @@ func parseH3Short(pkt []byte) (dcid [h3DCIDLen]byte, payload []byte, ok bool) {
 	return dcid, pkt[h3ShortHdrLen:], true
 }
 
-// randomH3CID 生成随机 8 字节 QUIC Connection ID。
+// encodeRawUDP 将密文封装为无 QUIC/H3 特征的纯随机加密 UDP 包：[8B CID] + sealed（稳态开销仅 36B）。
+func encodeRawUDP(dst []byte, cid [h3DCIDLen]byte, sealed []byte) []byte {
+	total := h3DCIDLen + len(sealed)
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
+	}
+	copy(dst[0:h3DCIDLen], cid[:])
+	copy(dst[h3DCIDLen:total], sealed)
+	return dst
+}
+
+// randomH3CID 生成随机 8 字节连接 ID。
 func randomH3CID() [h3DCIDLen]byte {
 	var cid [h3DCIDLen]byte
 	_, _ = rand.Read(cid[:])
 	return cid
 }
 
-// ---- 客户端 H3 拨号与收发 ----
+// ---- 客户端 H3 / 纯加密 UDP 拨号与收发 ----
 
-// dialH3 建立 H3 (QUIC/UDP) 伪装客户端会话（零特权，无需 raw socket 与防火墙规则）。
+// dialH3 建立 H3 (RFC 9001 QUIC/HTTP3 + SNI) 或纯加密 UDP 客户端会话（零特权）。
 func dialH3(ctx context.Context, cfg ClientConfig) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -166,7 +131,7 @@ func dialH3(ctx context.Context, cfg ClientConfig) (*Session, error) {
 	}
 	conn, err := net.DialUDP(network, laddr, raddr)
 	if err != nil {
-		return nil, fmt.Errorf("flowtls(h3): 连接 UDP 失败: %w", err)
+		return nil, fmt.Errorf("flowtls(%s): 连接 UDP 失败: %w", cfg.Transport, err)
 	}
 	_ = conn.SetReadBuffer(h3UDPSockBufSize)
 	_ = conn.SetWriteBuffer(h3UDPSockBufSize)
@@ -176,50 +141,108 @@ func dialH3(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		localAP = la.AddrPort()
 	}
 
+	rawUDP := cfg.Transport == TransportUDP
 	dcid := randomH3CID()
 	scid := randomH3CID()
+	// 纯加密 UDP 模式下主动避开 QUIC Long/Short Header 特征高位（0xC0/0x40），
+	// 确保即使首字节也不会被误判成 QUIC 报文。
+	if rawUDP && (dcid[0]&0x40 != 0) {
+		dcid[0] &^= 0x40
+	}
+
 	s := &Session{
-		codec:      codec,
-		logger:     logger,
-		ownsRaw:    true,
-		h3Mode:     true,
-		h3Conn:     conn,
-		h3DCID:     dcid,
-		h3SCID:     scid,
-		peer:       cfg.Server,
-		localIP:    localAP.Addr(),
-		localPort:  localAP.Port(),
-		remotePort: cfg.Server.Port(),
-		rx:         make(chan []byte, rxQueueDepth),
-		closeCh:    make(chan struct{}),
-		wPkt:       make([]byte, 0, txBufCap),
+		codec:         codec,
+		logger:        logger,
+		ownsRaw:       true,
+		h3Mode:        true,
+		h3RawUDP:      rawUDP,
+		h3Conn:        conn,
+		h3DCID:        dcid,
+		h3SCID:        scid,
+		peer:          cfg.Server,
+		localIP:       localAP.Addr(),
+		localPort:     localAP.Port(),
+		remotePort:    cfg.Server.Port(),
+		sni:           cfg.SNI,
+		rx:            make(chan []byte, rxQueueDepth),
+		closeCh:       make(chan struct{}),
+		handshakeDone: make(chan struct{}),
+		wPkt:          make([]byte, 0, txBufCap),
 	}
 	s.h3Peer.Store(&cfg.Server)
 
-	logger.Info("H3(QUIC/UDP) 通道已就绪 server=", cfg.Server,
-		" local=", localAP, " 模式=udp_h3")
-
-	// 启动客户端 UDP 收包协程（0-RTT：首个 tsubasa 数据报即以 QUIC Initial 发出并鉴权）。
 	go s.h3RecvLoop()
+
+	if !rawUDP {
+		// H3 模式：发送 100% 合规的 RFC 9001 QUIC v1 Initial（含真实 SNI + h3 ALPN + HMAC 鉴权），
+		// 等待服务端回 1 个 1-RTT 确认包（仅 1 RTT）后即进入 37B 极速 1-RTT 稳态。
+		sni := cfg.SNI
+		if sni == "" {
+			sni = "www.cloudflare.com"
+		}
+		initPkt := buildRFC9001InitialPacket(dcid, scid, sni, codec.AuthID(), codec.ClientHelloKey())
+		if err := s.exchangeH3Initial(ctx, initPkt); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
+		codec.MarkEstablished()
+		logger.Info("H3(QUIC/HTTP3) 通道已就绪 server=", cfg.Server,
+			" local=", localAP, " sni=", sni, " 模式=udp_h3")
+		return s, nil
+	}
+
+	// 纯加密 UDP 模式：0-RTT 建连，首包即以纯随机无特征密文发出。
+	logger.Info("纯加密 UDP 通道已就绪 server=", cfg.Server,
+		" local=", localAP, " 模式=udp_plain")
 	return s, nil
 }
 
-// h3WritePacket 将单个内层明文数据报封装为 QUIC Initial（首包阶段）或 1-RTT Short Header 发出。
+// exchangeH3Initial 发送 RFC 9001 QUIC Initial 并等待服务端回 1-RTT 确认帧（超时退避重传）。
+func (s *Session) exchangeH3Initial(ctx context.Context, initPkt []byte) error {
+	if _, err := s.h3Conn.Write(initPkt); err != nil {
+		return fmt.Errorf("flowtls(h3): 发送 Initial 失败: %w", err)
+	}
+	s.pktsSent.Add(1)
+
+	retry := time.NewTicker(h3HandshakeRetryInterval)
+	defer retry.Stop()
+	for {
+		select {
+		case <-s.handshakeDone:
+			return nil
+		case <-ctx.Done():
+			return fmt.Errorf("flowtls(h3): Initial 握手超时: %w", ctx.Err())
+		case <-s.closeCh:
+			return ErrSessionClosed
+		case <-retry.C:
+			if _, err := s.h3Conn.Write(initPkt); err == nil {
+				s.pktsSent.Add(1)
+			}
+		}
+	}
+}
+
+// h3WritePacket 将单个内层明文数据报按当前 UDP 模式封装发出：
+//   - h3 模式：37B QUIC 1-RTT Short Header；
+//   - udp 模式：首包带 authID，稳态为 36B 无特征纯加密 UDP。
 func (s *Session) h3WritePacket(p []byte) error {
 	if s.closed.Load() {
 		return net.ErrClosed
 	}
 	s.mu.Lock()
 	var pkt []byte
-	if !s.codec.IsEstablished() {
-		s.wRecord = s.codec.SealFirstRawInto(s.wRecord[:0], p)
-		pkt = encodeH3Initial(s.wPkt[:0], s.h3DCID, s.h3SCID, s.wRecord)
+	if s.h3RawUDP {
+		if !s.codec.IsEstablished() {
+			s.wRecord = s.codec.SealFirstRawInto(s.wRecord[:0], p)
+		} else {
+			s.wRecord = s.codec.SealRawInto(s.wRecord[:0], p)
+		}
+		pkt = encodeRawUDP(s.wPkt[:0], s.h3DCID, s.wRecord)
 	} else {
 		s.wRecord = s.codec.SealRawInto(s.wRecord[:0], p)
 		spin := (s.pktsSent.Load()>>4)&1 == 1
 		pkt = encodeH3Short(s.wPkt[:0], s.h3DCID, s.wRecord, spin)
 	}
-	// 发送在锁内完成，复用 wPkt 避免每包堆分配；UDP Write 非阻塞快速返回。
 	var err error
 	if s.ownsRaw {
 		_, err = s.h3Conn.Write(pkt)
@@ -237,7 +260,7 @@ func (s *Session) h3WritePacket(p []byte) error {
 	return nil
 }
 
-// h3RecvLoop 是客户端 H3 模式的收包协程：读取服务端回包，解 QUIC 1-RTT 封装后交付给 tsubasa。
+// h3RecvLoop 是客户端 UDP 模式（h3 / udp）的收包协程。
 func (s *Session) h3RecvLoop() {
 	buf := make([]byte, h3MaxUDPPacket)
 	for {
@@ -249,28 +272,46 @@ func (s *Session) h3RecvLoop() {
 			if s.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			s.logger.Error("flowtls(h3): UDP 读取失败: ", err)
+			s.logger.Error("flowtls(udp): 读取失败: ", err)
 			continue
 		}
-		dcid, sealed, ok := parseH3Short(buf[:n])
-		if !ok || dcid != s.h3DCID {
-			continue
+		var sealed []byte
+		if s.h3RawUDP {
+			if n < h3DCIDLen+h3NonceLen+h3TagLen {
+				continue
+			}
+			var cid [h3DCIDLen]byte
+			copy(cid[:], buf[:h3DCIDLen])
+			if cid != s.h3DCID {
+				continue
+			}
+			sealed = buf[h3DCIDLen:n]
+		} else {
+			dcid, pay, ok := parseH3Short(buf[:n])
+			if !ok || dcid != s.h3DCID {
+				continue
+			}
+			sealed = pay
 		}
 		plain, ok := s.codec.Open(sealed)
 		if !ok {
 			continue
 		}
-		// 收到服务端首个合法回包即标记通道已建立，后续发送切换为 37B 轻量 1-RTT Short Header。
+		s.lastSeenAt.Store(time.Now().UnixNano())
+		s.pktsRecv.Add(1)
+		if !s.h3RawUDP && bytes.Equal(plain, h3AckPayload) {
+			// 服务端 1-RTT 握手确认包：唤醒 exchangeH3Initial，不投递给 tsubasa。
+			s.onceHandshake.Do(func() { close(s.handshakeDone) })
+			continue
+		}
 		if !s.codec.IsEstablished() {
 			s.codec.MarkEstablished()
 		}
-		s.lastSeenAt.Store(time.Now().UnixNano())
-		s.pktsRecv.Add(1)
 		s.deliverOwned(plain)
 	}
 }
 
-// ---- 服务端 H3 监听与同端口 HTTP/3 伪装分流 ----
+// ---- 服务端 H3 + 纯加密 UDP 监听与同端口 HTTP/3 伪装分流 ----
 
 // h3DemuxPacket 是转交给同端口真实 HTTP/3 伪装站的一条未认证 UDP 数据报。
 type h3DemuxPacket struct {
@@ -370,9 +411,8 @@ func (d *h3DemuxConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// startH3Overlay 在已有 FakeTCP Listener 上叠加同端口 H3 (QUIC/UDP) 监听与 HTTP/3 伪装分流，
-// 使服务端默认同端口同时支持 tcptls (TCP) + h3 (UDP) 双模接入，且对外展现完整的 HTTPS + HTTP/3 伪装站。
-// 若同端口 UDP 绑定失败（如被其它进程占用），仅返回错误由调用方记录告警，不影响 FakeTCP 主路径。
+// startH3Overlay 在已有 FakeTCP Listener 上叠加同端口 UDP 监听（同时支持 h3 + udp + HTTP/3 伪装分流），
+// 使服务端默认同端口同时兼容 tcptls / h3 / udp 三种客户端。
 func (l *Listener) startH3Overlay(listen netip.AddrPort) error {
 	listenAddr := listen.Addr().Unmap()
 	network := "udp"
@@ -391,17 +431,18 @@ func (l *Listener) startH3Overlay(listen netip.AddrPort) error {
 	l.h3Conn = udpConn
 	l.h3Demux = newH3DemuxConn(udpConn)
 	l.h3ByCID = make(map[[h3DCIDLen]byte]*Session, 64)
+	l.udpByCID = make(map[[h3DCIDLen]byte]*Session, 64)
 
 	l.wg.Add(2)
 	go l.h3RecvLoop()
 	go l.h3MaintainLoop()
 
-	l.logger.Info("flowtls(h3) 同端口 UDP 通道已叠加就绪 ", udpConn.LocalAddr(),
-		" (TCP+UDP 双模共存，支持同端口 HTTP/3 伪装分流)")
+	l.logger.Info("flowtls(h3/udp) 同端口 UDP 通道已叠加就绪 ", udpConn.LocalAddr(),
+		" (同端口同时支持 tcptls + h3 + udp 三模客户端与 HTTP/3 伪装分流)")
 	return nil
 }
 
-// newH3Listener 创建纯 H3 (QUIC/UDP) 服务端监听（零特权、零防火墙规则、同端口支持 HTTP/3 伪装站）。
+// newH3Listener 创建纯 UDP 零特权服务端监听（同时支持 h3 + udp 客户端与同端口 HTTP/3 伪装站）。
 func newH3Listener(cfg ServerConfig, opts ListenerOptions, creds *userTable, logger Logger) (*Listener, error) {
 	listenAddr := cfg.Listen.Addr().Unmap()
 	network := "udp"
@@ -412,7 +453,7 @@ func newH3Listener(cfg ServerConfig, opts ListenerOptions, creds *userTable, log
 	}
 	udpConn, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(cfg.Listen))
 	if err != nil {
-		return nil, fmt.Errorf("flowtls(h3): 监听 UDP %s 失败: %w", cfg.Listen, err)
+		return nil, fmt.Errorf("flowtls(h3/udp): 监听 UDP %s 失败: %w", cfg.Listen, err)
 	}
 	_ = udpConn.SetReadBuffer(h3UDPSockBufSize)
 	_ = udpConn.SetWriteBuffer(h3UDPSockBufSize)
@@ -424,6 +465,7 @@ func newH3Listener(cfg ServerConfig, opts ListenerOptions, creds *userTable, log
 		h3Conn:           udpConn,
 		h3Demux:          demux,
 		h3ByCID:          make(map[[h3DCIDLen]byte]*Session, 64),
+		udpByCID:         make(map[[h3DCIDLen]byte]*Session, 64),
 		creds:            creds,
 		port:             cfg.Listen.Port(),
 		logger:           logger,
@@ -440,14 +482,14 @@ func newH3Listener(cfg ServerConfig, opts ListenerOptions, creds *userTable, log
 	go l.h3RecvLoop()
 	go l.h3MaintainLoop()
 
-	logger.Info("flowtls(h3) 服务端已就绪 ", udpConn.LocalAddr(), " (模式: udp_h3, 同端口支持 HTTP/3 伪装分流)")
+	logger.Info("flowtls(h3/udp) 服务端已就绪 ", udpConn.LocalAddr(), " (同时支持 h3 + udp 与同端口 HTTP/3 伪装分流)")
 	return l, nil
 }
 
-// h3RecvLoop 是 H3 服务端的唯一 UDP 收包分发协程：
-//   - 稳态 1-RTT Short Header 按 DCID O(1) 查表路由（支持客户端 NAT 漂移漫游）；
-//   - QUIC v1 Initial 首包验签通过则 0-RTT 建立新会话并交付首包；
-//   - 其余所有未认证 UDP 报文原封不动投递给 h3Demux（同端口真实 HTTP/3 伪装站）。
+// h3RecvLoop 是服务端唯一的 UDP 收包分发协程，按 O(1) 无歧义顺序同时服务 3 类流量：
+//  1. 已建立的 h3 (QUIC 1-RTT) 与 udp (纯加密无特征) 会话（自动支持 NAT 漂移漫游）；
+//  2. RFC 9001 QUIC v1 Initial 首包（解密 CRYPTO 帧验签 HMAC → 命中建 h3 会话，未命中转交 HTTP/3 伪装站）；
+//  3. 纯加密 UDP 0-RTT 首包（验签 OpenFirst → 命中建 udp 会话，未命中则非 QUIC 垃圾包静默丢弃）。
 func (l *Listener) h3RecvLoop() {
 	defer l.wg.Done()
 	buf := make([]byte, h3MaxUDPPacket)
@@ -460,7 +502,7 @@ func (l *Listener) h3RecvLoop() {
 			if l.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			l.logger.Error("flowtls(h3): UDP 收包失败: ", err)
+			l.logger.Error("flowtls(h3/udp): UDP 收包失败: ", err)
 			continue
 		}
 		if n <= 0 {
@@ -469,19 +511,17 @@ func (l *Listener) h3RecvLoop() {
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		pkt := buf[:n]
 
-		// 1) 热路径：QUIC 1-RTT Short Header 按 DCID 路由
+		// 1a) 热路径：h3 QUIC 1-RTT Short Header 按 DCID 路由
 		if dcid, sealed, ok := parseH3Short(pkt); ok {
 			l.mu.RLock()
 			sess := l.h3ByCID[dcid]
 			l.mu.RUnlock()
 			if sess != nil {
 				if sess.closed.Load() {
-					l.dropH3Session(dcid, sess)
+					l.dropUDPSession(dcid, sess, false)
 					continue
 				}
-				plain, decOK := sess.codec.Open(sealed)
-				if decOK {
-					// 客户端 NAT 端口或 IP 漂移时自动更新回包地址（QUIC Connection Migration）。
+				if plain, decOK := sess.codec.Open(sealed); decOK {
 					if cur := sess.h3Peer.Load(); cur == nil || *cur != from {
 						cp := from
 						sess.h3Peer.Store(&cp)
@@ -491,24 +531,85 @@ func (l *Listener) h3RecvLoop() {
 					sess.deliverOwned(plain)
 					continue
 				}
-				// DCID 撞巧但验签失败：当作未认证包交给伪装站
 			}
 		}
 
-		// 2) 首包路径：QUIC v1 Initial 0-RTT 鉴权建连
-		if dcid, sealedFirst, ok := parseH3Initial(pkt); ok {
-			if l.handleH3Initial(from, dcid, sealedFirst) {
+		// 1b) 热路径：纯加密无特征 UDP 稳态包按前 8B CID 路由
+		if len(pkt) >= h3DCIDLen+h3NonceLen+h3TagLen {
+			var cid [h3DCIDLen]byte
+			copy(cid[:], pkt[:h3DCIDLen])
+			l.mu.RLock()
+			sess := l.udpByCID[cid]
+			l.mu.RUnlock()
+			if sess != nil {
+				if sess.closed.Load() {
+					l.dropUDPSession(cid, sess, true)
+					continue
+				}
+				if plain, decOK := sess.codec.Open(pkt[h3DCIDLen:]); decOK {
+					if cur := sess.h3Peer.Load(); cur == nil || *cur != from {
+						cp := from
+						sess.h3Peer.Store(&cp)
+					}
+					sess.lastSeenAt.Store(time.Now().UnixNano())
+					sess.pktsRecv.Add(1)
+					sess.deliverOwned(plain)
+					continue
+				}
+			}
+		}
+
+		// 2) 首包路径 A：RFC 9001 QUIC v1 Initial（含 SNI + session_id HMAC 鉴权）
+		if dcid, rnd, sid, _, ok := parseRFC9001InitialClientHello(pkt); ok {
+			if l.handleH3RFC9001Initial(from, dcid, rnd, sid) {
 				continue
 			}
 		}
 
-		// 3) 未认证流量（真实浏览器/探测器 HTTP/3 请求）：无损转发给同端口 HTTP/3 伪装站
+		// 3) 首包路径 B：纯加密无特征 UDP 0-RTT 首包鉴权
+		if len(pkt) >= h3DCIDLen+FirstHeaderLen+h3NonceLen+h3TagLen {
+			var cid [h3DCIDLen]byte
+			copy(cid[:], pkt[:h3DCIDLen])
+			if l.handleRawUDPFirst(from, cid, pkt[h3DCIDLen:]) {
+				continue
+			}
+		}
+
+		// 4) 其余所有未认证 UDP 包（真实浏览器/探测器 HTTP/3 请求）原样交给同端口 HTTP/3 伪装站
 		l.h3Demux.push(pkt, from)
 	}
 }
 
-// handleH3Initial 尝试按 FlowTLS H3 首包鉴权并 0-RTT 建立会话。
-func (l *Listener) handleH3Initial(from netip.AddrPort, dcid [h3DCIDLen]byte, sealedFirst []byte) bool {
+// handleH3RFC9001Initial 校验 RFC 9001 QUIC Initial 中的 ClientHello HMAC，命中即建连并回 1-RTT 确认。
+func (l *Listener) handleH3RFC9001Initial(from netip.AddrPort, dcid [h3DCIDLen]byte, rnd, sid [32]byte) bool {
+	entry, matched := l.creds.verifyClientHello(rnd, sid)
+	if !matched {
+		return false
+	}
+
+	// 客户端重传 Initial：直接复用已有会话并重发 1-RTT 确认。
+	l.mu.RLock()
+	existing := l.h3ByCID[dcid]
+	l.mu.RUnlock()
+	if existing != nil && !existing.closed.Load() {
+		if cur := existing.h3Peer.Load(); cur == nil || *cur != from {
+			cp := from
+			existing.h3Peer.Store(&cp)
+		}
+		existing.lastSeenAt.Store(time.Now().UnixNano())
+		_ = existing.h3WritePacket(h3AckPayload)
+		return true
+	}
+
+	sess := l.newServerUDPSession(from, dcid, entry, false)
+	l.registerUDPSession(from, dcid, sess, false)
+	// 立即回复 1-RTT 确认包唤醒客户端 exchangeH3Initial
+	_ = sess.h3WritePacket(h3AckPayload)
+	return true
+}
+
+// handleRawUDPFirst 校验纯加密无特征 UDP 首包并 0-RTT 建连交付首包。
+func (l *Listener) handleRawUDPFirst(from netip.AddrPort, cid [h3DCIDLen]byte, sealedFirst []byte) bool {
 	ver, authID, ok := ParseFirstHeader(sealedFirst)
 	if !ok || ver != ProtocolVersion {
 		return false
@@ -521,13 +622,11 @@ func (l *Listener) handleH3Initial(from netip.AddrPort, dcid [h3DCIDLen]byte, se
 	if !ok {
 		return false
 	}
-	// 拷贝独立明文切片移交 Session
 	owned := make([]byte, len(plain))
 	copy(owned, plain)
 
-	// 若同 DCID 会话已存在（客户端在收到首个回包前重发了多条 Initial 帧），直接复用并投递！
 	l.mu.RLock()
-	existing := l.h3ByCID[dcid]
+	existing := l.udpByCID[cid]
 	l.mu.RUnlock()
 	if existing != nil && !existing.closed.Load() {
 		if cur := existing.h3Peer.Load(); cur == nil || *cur != from {
@@ -540,7 +639,14 @@ func (l *Listener) handleH3Initial(from netip.AddrPort, dcid [h3DCIDLen]byte, se
 		return true
 	}
 
-	// 新建服务端 H3 会话（服务端发送直接走 1-RTT Short Header，客户端收到即标记 established）。
+	sess := l.newServerUDPSession(from, cid, entry, true)
+	sess.pktsRecv.Add(1)
+	sess.deliverOwned(owned)
+	l.registerUDPSession(from, cid, sess, true)
+	return true
+}
+
+func (l *Listener) newServerUDPSession(from netip.AddrPort, cid [h3DCIDLen]byte, entry *userEntry, rawUDP bool) *Session {
 	srvCodec := entry.codec.CloneEstablished()
 	localAP := netip.AddrPort{}
 	if la, ok := l.h3Conn.LocalAddr().(*net.UDPAddr); ok {
@@ -551,8 +657,9 @@ func (l *Listener) handleH3Initial(from netip.AddrPort, dcid [h3DCIDLen]byte, se
 		logger:             l.logger,
 		ownsRaw:            false,
 		h3Mode:             true,
+		h3RawUDP:           rawUDP,
 		h3Conn:             l.h3Conn,
-		h3DCID:             dcid,
+		h3DCID:             cid,
 		peer:               from,
 		localIP:            localAP.Addr(),
 		localPort:          l.port,
@@ -565,36 +672,48 @@ func (l *Listener) handleH3Initial(from netip.AddrPort, dcid [h3DCIDLen]byte, se
 	cp := from
 	sess.h3Peer.Store(&cp)
 	sess.lastSeenAt.Store(time.Now().UnixNano())
-	sess.pktsRecv.Add(1)
-	sess.deliverOwned(owned)
+	return sess
+}
 
+func (l *Listener) registerUDPSession(from netip.AddrPort, cid [h3DCIDLen]byte, sess *Session, rawUDP bool) {
 	l.mu.Lock()
-	if old := l.h3ByCID[dcid]; old != nil {
-		delete(l.h3ByCID, dcid)
-		delete(l.byAddr, old.peer)
+	targetMap := l.h3ByCID
+	if rawUDP {
+		targetMap = l.udpByCID
+	}
+	if old := targetMap[cid]; old != nil {
+		delete(targetMap, cid)
+		if l.byAddr[old.peer] == old {
+			delete(l.byAddr, old.peer)
+		}
 		l.mu.Unlock()
 		_ = old.Close()
 		l.mu.Lock()
 	}
-	l.h3ByCID[dcid] = sess
+	targetMap[cid] = sess
 	l.byAddr[from] = sess
 	l.mu.Unlock()
 
 	select {
 	case l.acceptCh <- sess:
 	case <-l.ctx.Done():
-		l.dropH3Session(dcid, sess)
+		l.dropUDPSession(cid, sess, rawUDP)
 	default:
-		l.logger.Warn("flowtls(h3): accept 队列已满，丢弃新连接 ", from)
-		l.dropH3Session(dcid, sess)
+		l.logger.Warn("flowtls(h3/udp): accept 队列已满，丢弃新连接 ", from)
+		l.dropUDPSession(cid, sess, rawUDP)
 	}
-	return true
 }
 
-func (l *Listener) dropH3Session(dcid [h3DCIDLen]byte, sess *Session) {
+func (l *Listener) dropUDPSession(cid [h3DCIDLen]byte, sess *Session, rawUDP bool) {
 	l.mu.Lock()
-	if l.h3ByCID[dcid] == sess {
-		delete(l.h3ByCID, dcid)
+	if rawUDP {
+		if l.udpByCID[cid] == sess {
+			delete(l.udpByCID, cid)
+		}
+	} else {
+		if l.h3ByCID[cid] == sess {
+			delete(l.h3ByCID, cid)
+		}
 	}
 	if sess != nil && l.byAddr[sess.peer] == sess {
 		delete(l.byAddr, sess.peer)
@@ -605,7 +724,7 @@ func (l *Listener) dropH3Session(dcid [h3DCIDLen]byte, sess *Session) {
 	}
 }
 
-// h3MaintainLoop 定期回收空闲超时的 H3 会话。
+// h3MaintainLoop 定期回收空闲超时的 h3 与 udp 会话。
 func (l *Listener) h3MaintainLoop() {
 	defer l.wg.Done()
 	ticker := time.NewTicker(10 * time.Second)
@@ -620,6 +739,15 @@ func (l *Listener) h3MaintainLoop() {
 			for cid, s := range l.h3ByCID {
 				if s.closed.Load() || s.idleFor() > l.idleTimeout {
 					delete(l.h3ByCID, cid)
+					if l.byAddr[s.peer] == s {
+						delete(l.byAddr, s.peer)
+					}
+					expired = append(expired, s)
+				}
+			}
+			for cid, s := range l.udpByCID {
+				if s.closed.Load() || s.idleFor() > l.idleTimeout {
+					delete(l.udpByCID, cid)
 					if l.byAddr[s.peer] == s {
 						delete(l.byAddr, s.peer)
 					}
