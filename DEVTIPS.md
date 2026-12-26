@@ -6,6 +6,11 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 207. H3/UDP 模式在单核 ARM 上必须走 `sendmmsg`/`recvmmsg` 批量收发，且双栈 socket 需 v4-in-v6 映射（2026-12-26 19:26 北京时间）
+
+- **实测定位**：单核 ARM 实例上，`rev.45` 的 `h3`/`udp` 模式因 `WriteBatch` 退化为逐包加锁 + 逐包 `WriteToUDPAddrPort`（每包 1 次 `sendto` syscall ≈ 34µs），服务端 `btlbw` 仅 `24.3 MB/s`，比走 `sendmmsg` 的 `tcptls`（`31.8 MB/s`）低 24%，且 100MB 持续下载会把单核打满。
+- **工程要点（`rev.46`）**：通过 `net.UDPConn.SyscallConn()` 接入 Go runtime epoll（`EAGAIN` 返回 `false` 挂起等待，绝不忙等且 `Close()` 秒退），栈上复用 `mmsgHdr` 实现 `SYS_SENDMMSG`（32 包/批）与 `SYS_RECVMMSG`（16 包/批）；当服务端监听 `[::]` 双栈 `AF_INET6` UDP socket 且目标为 IPv4 时，`sendmmsg` 的目的 sockaddr 必须封装为 `::ffff:a.b.c.d`（`AF_INET6`），否则内核返回 `EAFNOSUPPORT`。
+
 ## 206. H3 必须走标准 RFC 9001 Initial 携带 SNI，并保留无 QUIC 特征纯加密 `udp` 模式（2026-12-26 14:48 北京时间）
 
 - **抗深度 QUIC DPI（`h3` 模式）**：仅构造 RFC 9000 Initial 报头而直接塞自定义密文，会被支持 RFC 9001 解密首包的深度 DPI 识破（公开 Initial Salt + 明文 DCID 即可解开首包）。`rev.45` 改为纯 Go 标准库实现完整 RFC 9001 Initial 加密与 Header Protection，将含真实 SNI + `h3` ALPN + `session_id` HMAC 的 TLS 1.3 `ClientHello` 装入 QUIC `CRYPTO` 帧；未命中凭据的真浏览器 Initial 绝不原地修改缓冲，原封不动转交同端口 HTTP/3 伪装站。

@@ -260,14 +260,74 @@ func (s *Session) h3WritePacket(p []byte) error {
 	return nil
 }
 
-// h3RecvLoop 是客户端 UDP 模式（h3 / udp）的收包协程。
+// h3WriteBatch 将一批内层明文数据报在单次持锁内批量加密封装，再经 udpSendBatch（Linux 下
+// SYS_SENDMMSG 最多 32 包/次系统调用）一次性发出，彻底消除 1 核 ARM 上逐包 sendto 与加锁瓶颈。
+func (s *Session) h3WriteBatch(pkts [][]byte) error {
+	if len(pkts) == 0 {
+		return nil
+	}
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	if len(pkts) == 1 {
+		return s.h3WritePacket(pkts[0])
+	}
+
+	built := s.getTxBatch(len(pkts))
+	s.mu.Lock()
+	established := s.codec.IsEstablished()
+	rawUDP := s.h3RawUDP
+	cid := s.h3DCID
+	spin := (s.pktsSent.Load()>>4)&1 == 1
+	for _, p := range pkts {
+		buf := s.getTxBuf()
+		if rawUDP {
+			if !established {
+				s.wRecord = s.codec.SealFirstRawInto(s.wRecord[:0], p)
+			} else {
+				s.wRecord = s.codec.SealRawInto(s.wRecord[:0], p)
+			}
+			buf = encodeRawUDP(buf[:0], cid, s.wRecord)
+		} else {
+			s.wRecord = s.codec.SealRawInto(s.wRecord[:0], p)
+			buf = encodeH3Short(buf[:0], cid, s.wRecord, spin)
+		}
+		built = append(built, buf)
+	}
+	s.mu.Unlock()
+
+	var peer netip.AddrPort
+	if !s.ownsRaw {
+		if ap := s.h3Peer.Load(); ap != nil {
+			peer = *ap
+		}
+	}
+	sent, err := udpSendBatch(s.h3Conn, s.ownsRaw, peer, built)
+	for _, b := range built {
+		s.putTxBuf(b)
+	}
+	s.putTxBatch(built)
+	if sent > 0 {
+		s.pktsSent.Add(uint64(sent))
+	}
+	if err != nil {
+		s.noteSendError(err)
+	}
+	return nil
+}
+
+// h3RecvLoop 是客户端 UDP 模式（h3 / udp）的收包协程（Linux 下走 recvmmsg 批量收包）。
 func (s *Session) h3RecvLoop() {
-	buf := make([]byte, h3MaxUDPPacket)
+	bufs := make([][]byte, h3RecvBatchSize)
+	for i := range bufs {
+		bufs[i] = make([]byte, h3MaxUDPPacket)
+	}
+	lens := make([]int, h3RecvBatchSize)
 	for {
 		if s.closed.Load() {
 			return
 		}
-		n, err := s.h3Conn.Read(buf)
+		cnt, err := udpRecvBatch(s.h3Conn, bufs, nil, lens)
 		if err != nil {
 			if s.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return
@@ -275,39 +335,47 @@ func (s *Session) h3RecvLoop() {
 			s.logger.Error("flowtls(udp): 读取失败: ", err)
 			continue
 		}
-		var sealed []byte
-		if s.h3RawUDP {
-			if n < h3DCIDLen+h3NonceLen+h3TagLen {
+		nowNano := time.Now().UnixNano()
+		for i := 0; i < cnt; i++ {
+			n := lens[i]
+			if n <= 0 {
 				continue
 			}
-			var cid [h3DCIDLen]byte
-			copy(cid[:], buf[:h3DCIDLen])
-			if cid != s.h3DCID {
+			buf := bufs[i][:n]
+			var sealed []byte
+			if s.h3RawUDP {
+				if n < h3DCIDLen+h3NonceLen+h3TagLen {
+					continue
+				}
+				var cid [h3DCIDLen]byte
+				copy(cid[:], buf[:h3DCIDLen])
+				if cid != s.h3DCID {
+					continue
+				}
+				sealed = buf[h3DCIDLen:n]
+			} else {
+				dcid, pay, ok := parseH3Short(buf)
+				if !ok || dcid != s.h3DCID {
+					continue
+				}
+				sealed = pay
+			}
+			plain, ok := s.codec.Open(sealed)
+			if !ok {
 				continue
 			}
-			sealed = buf[h3DCIDLen:n]
-		} else {
-			dcid, pay, ok := parseH3Short(buf[:n])
-			if !ok || dcid != s.h3DCID {
+			s.lastSeenAt.Store(nowNano)
+			s.pktsRecv.Add(1)
+			if !s.h3RawUDP && bytes.Equal(plain, h3AckPayload) {
+				// 服务端 1-RTT 握手确认包：唤醒 exchangeH3Initial，不投递给 tsubasa。
+				s.onceHandshake.Do(func() { close(s.handshakeDone) })
 				continue
 			}
-			sealed = pay
+			if !s.codec.IsEstablished() {
+				s.codec.MarkEstablished()
+			}
+			s.deliverOwned(plain)
 		}
-		plain, ok := s.codec.Open(sealed)
-		if !ok {
-			continue
-		}
-		s.lastSeenAt.Store(time.Now().UnixNano())
-		s.pktsRecv.Add(1)
-		if !s.h3RawUDP && bytes.Equal(plain, h3AckPayload) {
-			// 服务端 1-RTT 握手确认包：唤醒 exchangeH3Initial，不投递给 tsubasa。
-			s.onceHandshake.Do(func() { close(s.handshakeDone) })
-			continue
-		}
-		if !s.codec.IsEstablished() {
-			s.codec.MarkEstablished()
-		}
-		s.deliverOwned(plain)
 	}
 }
 
@@ -486,18 +554,24 @@ func newH3Listener(cfg ServerConfig, opts ListenerOptions, creds *userTable, log
 	return l, nil
 }
 
-// h3RecvLoop 是服务端唯一的 UDP 收包分发协程，按 O(1) 无歧义顺序同时服务 3 类流量：
+// h3RecvLoop 是服务端唯一的 UDP 收包分发协程（Linux 下走 SYS_RECVMMSG 批量收包），
+// 按 O(1) 无歧义顺序同时服务 3 类流量：
 //  1. 已建立的 h3 (QUIC 1-RTT) 与 udp (纯加密无特征) 会话（自动支持 NAT 漂移漫游）；
 //  2. RFC 9001 QUIC v1 Initial 首包（解密 CRYPTO 帧验签 HMAC → 命中建 h3 会话，未命中转交 HTTP/3 伪装站）；
 //  3. 纯加密 UDP 0-RTT 首包（验签 OpenFirst → 命中建 udp 会话，未命中则非 QUIC 垃圾包静默丢弃）。
 func (l *Listener) h3RecvLoop() {
 	defer l.wg.Done()
-	buf := make([]byte, h3MaxUDPPacket)
+	bufs := make([][]byte, h3RecvBatchSize)
+	for i := range bufs {
+		bufs[i] = make([]byte, h3MaxUDPPacket)
+	}
+	addrs := make([]netip.AddrPort, h3RecvBatchSize)
+	lens := make([]int, h3RecvBatchSize)
 	for {
 		if l.ctx.Err() != nil {
 			return
 		}
-		n, from, err := l.h3Conn.ReadFromUDPAddrPort(buf)
+		cnt, err := udpRecvBatch(l.h3Conn, bufs, addrs, lens)
 		if err != nil {
 			if l.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
@@ -505,78 +579,85 @@ func (l *Listener) h3RecvLoop() {
 			l.logger.Error("flowtls(h3/udp): UDP 收包失败: ", err)
 			continue
 		}
-		if n <= 0 {
-			continue
-		}
-		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		pkt := buf[:n]
-
-		// 1a) 热路径：h3 QUIC 1-RTT Short Header 按 DCID 路由
-		if dcid, sealed, ok := parseH3Short(pkt); ok {
-			l.mu.RLock()
-			sess := l.h3ByCID[dcid]
-			l.mu.RUnlock()
-			if sess != nil {
-				if sess.closed.Load() {
-					l.dropUDPSession(dcid, sess, false)
-					continue
-				}
-				if plain, decOK := sess.codec.Open(sealed); decOK {
-					if cur := sess.h3Peer.Load(); cur == nil || *cur != from {
-						cp := from
-						sess.h3Peer.Store(&cp)
-					}
-					sess.lastSeenAt.Store(time.Now().UnixNano())
-					sess.pktsRecv.Add(1)
-					sess.deliverOwned(plain)
-					continue
-				}
-			}
-		}
-
-		// 1b) 热路径：纯加密无特征 UDP 稳态包按前 8B CID 路由
-		if len(pkt) >= h3DCIDLen+h3NonceLen+h3TagLen {
-			var cid [h3DCIDLen]byte
-			copy(cid[:], pkt[:h3DCIDLen])
-			l.mu.RLock()
-			sess := l.udpByCID[cid]
-			l.mu.RUnlock()
-			if sess != nil {
-				if sess.closed.Load() {
-					l.dropUDPSession(cid, sess, true)
-					continue
-				}
-				if plain, decOK := sess.codec.Open(pkt[h3DCIDLen:]); decOK {
-					if cur := sess.h3Peer.Load(); cur == nil || *cur != from {
-						cp := from
-						sess.h3Peer.Store(&cp)
-					}
-					sess.lastSeenAt.Store(time.Now().UnixNano())
-					sess.pktsRecv.Add(1)
-					sess.deliverOwned(plain)
-					continue
-				}
-			}
-		}
-
-		// 2) 首包路径 A：RFC 9001 QUIC v1 Initial（含 SNI + session_id HMAC 鉴权）
-		if dcid, rnd, sid, _, ok := parseRFC9001InitialClientHello(pkt); ok {
-			if l.handleH3RFC9001Initial(from, dcid, rnd, sid) {
+		nowNano := time.Now().UnixNano()
+		for i := 0; i < cnt; i++ {
+			n := lens[i]
+			if n <= 0 {
 				continue
 			}
-		}
-
-		// 3) 首包路径 B：纯加密无特征 UDP 0-RTT 首包鉴权
-		if len(pkt) >= h3DCIDLen+FirstHeaderLen+h3NonceLen+h3TagLen {
-			var cid [h3DCIDLen]byte
-			copy(cid[:], pkt[:h3DCIDLen])
-			if l.handleRawUDPFirst(from, cid, pkt[h3DCIDLen:]) {
+			from := addrs[i]
+			if !from.IsValid() {
 				continue
 			}
-		}
+			pkt := bufs[i][:n]
 
-		// 4) 其余所有未认证 UDP 包（真实浏览器/探测器 HTTP/3 请求）原样交给同端口 HTTP/3 伪装站
-		l.h3Demux.push(pkt, from)
+			// 1a) 热路径：h3 QUIC 1-RTT Short Header 按 DCID 路由
+			if dcid, sealed, ok := parseH3Short(pkt); ok {
+				l.mu.RLock()
+				sess := l.h3ByCID[dcid]
+				l.mu.RUnlock()
+				if sess != nil {
+					if sess.closed.Load() {
+						l.dropUDPSession(dcid, sess, false)
+						continue
+					}
+					if plain, decOK := sess.codec.Open(sealed); decOK {
+						if cur := sess.h3Peer.Load(); cur == nil || *cur != from {
+							cp := from
+							sess.h3Peer.Store(&cp)
+						}
+						sess.lastSeenAt.Store(nowNano)
+						sess.pktsRecv.Add(1)
+						sess.deliverOwned(plain)
+						continue
+					}
+				}
+			}
+
+			// 1b) 热路径：纯加密无特征 UDP 稳态包按前 8B CID 路由
+			if len(pkt) >= h3DCIDLen+h3NonceLen+h3TagLen {
+				var cid [h3DCIDLen]byte
+				copy(cid[:], pkt[:h3DCIDLen])
+				l.mu.RLock()
+				sess := l.udpByCID[cid]
+				l.mu.RUnlock()
+				if sess != nil {
+					if sess.closed.Load() {
+						l.dropUDPSession(cid, sess, true)
+						continue
+					}
+					if plain, decOK := sess.codec.Open(pkt[h3DCIDLen:]); decOK {
+						if cur := sess.h3Peer.Load(); cur == nil || *cur != from {
+							cp := from
+							sess.h3Peer.Store(&cp)
+						}
+						sess.lastSeenAt.Store(nowNano)
+						sess.pktsRecv.Add(1)
+						sess.deliverOwned(plain)
+						continue
+					}
+				}
+			}
+
+			// 2) 首包路径 A：RFC 9001 QUIC v1 Initial（含 SNI + session_id HMAC 鉴权）
+			if dcid, rnd, sid, _, ok := parseRFC9001InitialClientHello(pkt); ok {
+				if l.handleH3RFC9001Initial(from, dcid, rnd, sid) {
+					continue
+				}
+			}
+
+			// 3) 首包路径 B：纯加密无特征 UDP 0-RTT 首包鉴权
+			if len(pkt) >= h3DCIDLen+FirstHeaderLen+h3NonceLen+h3TagLen {
+				var cid [h3DCIDLen]byte
+				copy(cid[:], pkt[:h3DCIDLen])
+				if l.handleRawUDPFirst(from, cid, pkt[h3DCIDLen:]) {
+					continue
+				}
+			}
+
+			// 4) 其余所有未认证 UDP 包（真实浏览器/探测器 HTTP/3 请求）原样交给同端口 HTTP/3 伪装站
+			l.h3Demux.push(pkt, from)
+		}
 	}
 }
 

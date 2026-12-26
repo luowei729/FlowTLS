@@ -1160,6 +1160,8 @@ curl -k https://<server>:8443/
 - **rev.45（2026-12-26，H3 升级 RFC 9001 真 QUIC Initial + SNI，新增纯加密无特征 `udp` 模式）**：
   - `h3` 首包改用标准 RFC 9001 Initial Key/HP 加密 QUIC `CRYPTO(ClientHello + 真实 SNI + h3 ALPN + HMAC)`，深度 QUIC DPI 解密后与真 Chrome HTTP/3 无异；
   - 新增 `transport: "udp"` 无 QUIC 特征纯加密 UDP（0-RTT、36B 开销），应对阻断 QUIC 的防火墙；服务端同端口自动同时支持 `tcptls` + `h3` + `udp` 三模接入，全生态（`sing-box`/`V2bX`/`v2board`/`PassWall`/`plugin-node-convert.js`）同步三选一适配。
+- **rev.46（2026-12-26，H3/UDP 补齐 Linux `sendmmsg`/`recvmmsg` 批量收发加速）**：
+  - `flowtls/h3_linux.go` 基于 `SyscallConn()` + `SYS_SENDMMSG`（32 包/批）/ `SYS_RECVMMSG`（16 包/批）消除单核 ARM 逐包 syscall 瓶颈，自动处理 `[::]` 双栈 socket 的 `v4-in-v6` 映射；非 Linux 通过 `h3_other.go` 干净回退。
 
 ### 已验证但未部署的兼容方案
 

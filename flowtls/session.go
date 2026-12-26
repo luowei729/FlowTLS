@@ -574,12 +574,7 @@ func (s *Session) WriteBatch(pkts [][]byte) error {
 		return net.ErrClosed
 	}
 	if s.h3Mode {
-		for _, p := range pkts {
-			if err := s.h3WritePacket(p); err != nil {
-				return err
-			}
-		}
-		return nil
+		return s.h3WriteBatch(pkts)
 	}
 	if len(pkts) == 1 {
 		_, err := s.WriteTo(pkts[0], nil)

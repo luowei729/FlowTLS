@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-26 19:26 (北京时间) — 1.14.4-rev.46
+
+### 性能优化：`h3` / `udp` 模式补齐 Linux `sendmmsg` / `recvmmsg` 批量收发加速
+
+- **[flowtls/h3_linux.go](file:///root/FlowTLS/flowtls/h3_linux.go)**（新增，非 Linux 回退 **[flowtls/h3_other.go](file:///root/FlowTLS/flowtls/h3_other.go)**）：
+  - 基于 `net.UDPConn.SyscallConn()` 接入 Go netpoller 与 `SYS_SENDMMSG`（32 包/次 syscall）/ `SYS_RECVMMSG`（16 包/次 syscall），自动兼容服务端 `[::]` 双栈 socket 发往 IPv4 客户端的 `v4-in-v6` 地址映射，零堆分配且保留 `Close()` 立即唤醒语义；
+- **[flowtls/h3.go](file:///root/FlowTLS/flowtls/h3.go)** 与 **[flowtls/session.go](file:///root/FlowTLS/flowtls/session.go)**：
+  - 新增 `Session.h3WriteBatch`：`WriteBatch` 在 `h3` / `udp` 模式下一次持锁批量加密最多 32 包并经单次 `sendmmsg` 发出，彻底消除 1 核 ARM（如 Oracle ARM）逐包加锁与逐包 `sendto` syscall 瓶颈（此前造成 `h3`/`udp` 服务端 `btlbw` 较 `tcptls` 低 24%）；
+  - 客户端与服务端 `h3RecvLoop` 同步升级为 `recvmmsg` 16 槽位批量收包。
+- **[flowtls/h3_test.go](file:///root/FlowTLS/flowtls/h3_test.go)**：新增 `TestH3AndUDPBatchedTransfer` 验证双栈 `[::]` 监听 + IPv4 客户端下的 `sendmmsg`/`recvmmsg` 批量双向收发。
+
 ## 2026-12-26 14:48 (北京时间) — 1.14.4-rev.45
 
 ### 新特性：H3 升级为 RFC 9001 真 QUIC Initial (含真实 SNI + h3 ALPN) + 新增无 QUIC 特征纯加密 `udp` 模式

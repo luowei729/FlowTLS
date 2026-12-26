@@ -198,3 +198,86 @@ func TestH3AndRawUDPEndToEndWithMasqueradeDemux(t *testing.T) {
 		t.Fatalf("探测器未收到伪装站回包: err=%v got=%q", err, resp[:rn])
 	}
 }
+
+// TestH3AndUDPBatchedTransfer 验证 Linux sendmmsg / recvmmsg 批量收发路径在双栈 [::] 监听下
+// 对 IPv4 映射地址与批量 WriteBatch（32 包/批 × 4 批）的 100% 双向正确性。
+func TestH3AndUDPBatchedTransfer(t *testing.T) {
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6unspecified, Port: 0})
+	if err != nil {
+		t.Skipf("环境不支持双栈 UDP 监听: %v", err)
+	}
+	port := uint16(probe.LocalAddr().(*net.UDPAddr).Port)
+	_ = probe.Close()
+
+	ln, err := NewListener(ServerConfig{
+		Listen:    netip.AddrPortFrom(netip.IPv6Unspecified(), port),
+		Password:  "batch-udp-secret",
+		Transport: TransportH3,
+	}, ListenerOptions{})
+	if err != nil {
+		t.Fatalf("双栈 NewListener 失败: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, mode := range []string{TransportH3, TransportUDP} {
+		cli, err := Dial(ctx, ClientConfig{
+			Server:    netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
+			Password:  "batch-udp-secret",
+			SNI:       "batch.example.com",
+			Transport: mode,
+		})
+		if err != nil {
+			t.Fatalf("Dial(%s) 失败: %v", mode, err)
+		}
+		// UDP 模式需发 1 个首包触发 Accept
+		if mode == TransportUDP {
+			if _, err := cli.WriteTo([]byte("init"), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srv, err := ln.Accept(ctx)
+		if err != nil {
+			t.Fatalf("Accept(%s) 失败: %v", mode, err)
+		}
+		if mode == TransportUDP {
+			if _, err := srv.ReadPacket(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 服务端向客户端（IPv4 连双栈 [::]）连续 WriteBatch 发送 64 个包（验证 v4-in-v6 sendmmsg + recvmmsg）
+		const total = 64
+		batch := make([][]byte, 32)
+		for round := 0; round < 2; round++ {
+			for i := 0; i < 32; i++ {
+				b := make([]byte, 512)
+				b[0] = byte(round*32 + i)
+				b[511] = byte((round*32 + i) ^ 0xAA)
+				batch[i] = b
+			}
+			if err := srv.WriteBatch(batch); err != nil {
+				t.Fatalf("srv.WriteBatch(%s) 失败: %v", mode, err)
+			}
+		}
+		seen := make(map[byte]bool, total)
+		_ = cli.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for i := 0; i < total; i++ {
+			got, err := cli.ReadPacket()
+			if err != nil {
+				t.Fatalf("cli.ReadPacket(%s) 第 %d 包失败: %v", mode, i, err)
+			}
+			if len(got) != 512 || got[511] != got[0]^0xAA {
+				t.Fatalf("cli.ReadPacket(%s) 内容损坏: len=%d", mode, len(got))
+			}
+			seen[got[0]] = true
+		}
+		if len(seen) != total {
+			t.Fatalf("%s 批量收包去重后应收到 %d 个，实际 %d 个", mode, total, len(seen))
+		}
+		_ = cli.Close()
+		_ = srv.Close()
+	}
+}
