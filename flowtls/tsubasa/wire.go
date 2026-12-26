@@ -133,10 +133,11 @@ const (
 // rxDeduper 按单调递增的 64 位包序号 ctr 做滑动窗口去重。
 //
 // 为什么必须按 ctr 去重：
-//   在存在 Split-TCP 透明代理（会重传旧 TCP 段）或网络重复包的路径上，
-//   对端可能多次收到同一个 ctr 的合法 AEAD 数据报。若不去重直接 rxPkts++，
-//   会导致 rxPkts > rxHighCtr，从而让对端在校验 pkts <= highCtr 时永久丢弃
-//   此后所有 36B 路径报告，使 cc.Estimator.OnAck 停摆、InFlight 超过 cwnd 锁死整条隧道。
+//
+//	在存在 Split-TCP 透明代理（会重传旧 TCP 段）或网络重复包的路径上，
+//	对端可能多次收到同一个 ctr 的合法 AEAD 数据报。若不去重直接 rxPkts++，
+//	会导致 rxPkts > rxHighCtr，从而让对端在校验 pkts <= highCtr 时永久丢弃
+//	此后所有 36B 路径报告，使 cc.Estimator.OnAck 停摆、InFlight 超过 cwnd 锁死整条隧道。
 type rxDeduper struct {
 	high uint64
 	bits [rxDedupWords]uint64
@@ -259,11 +260,12 @@ func (wt *wireTransport) requestReport(_ uint8, _ bool) {
 // maxStreamPacket 返回当前包可供 stream 层使用的最大净载荷字节数。
 //
 // 始终预留 36 字节路径报告空间（innerMTUBudget - wireHeaderLen - wireReportLen = 1153）：
-//   stream.Conn.sendAll() 在 1024 次发包循环外只调用一次 MaxPacket()，
-//   若动态按 reportPending 在 1189 与 1153 间切换，循环内 c.reporting() 置位后
-//   仍会按 1189 打包，导致 11+1189+36 > 1200 跳过捎带报告，在满速下载时饿死对端
-//   的 cc.Estimator.OnAck 与 InFlight 回收。恒定预留 36B 仅减少 3% 单包净载荷，
-//   却保证任意满速场景下路径报告 100% 即时捎带。
+//
+//	stream.Conn.sendAll() 在 1024 次发包循环外只调用一次 MaxPacket()，
+//	若动态按 reportPending 在 1189 与 1153 间切换，循环内 c.reporting() 置位后
+//	仍会按 1189 打包，导致 11+1189+36 > 1200 跳过捎带报告，在满速下载时饿死对端
+//	的 cc.Estimator.OnAck 与 InFlight 回收。恒定预留 36B 仅减少 3% 单包净载荷，
+//	却保证任意满速场景下路径报告 100% 即时捎带。
 func (wt *wireTransport) maxStreamPacket() int {
 	return innerMTUBudget - wireHeaderLen - wireReportLen
 }

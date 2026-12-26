@@ -149,8 +149,8 @@ func TestDuplicatePacketDoesNotPoisonReport(t *testing.T) {
 	legacyRep[2] = flagHasReport
 	binary.BigEndian.PutUint64(legacyRep[3:11], 2)
 	repOff := wireHeaderLen
-	binary.BigEndian.PutUint64(legacyRep[repOff:repOff+8], 6)      // highCtr=6
-	binary.BigEndian.PutUint64(legacyRep[repOff+8:repOff+16], 9)   // pkts=9 > highCtr（模拟旧版未去重）
+	binary.BigEndian.PutUint64(legacyRep[repOff:repOff+8], 6)        // highCtr=6
+	binary.BigEndian.PutUint64(legacyRep[repOff+8:repOff+16], 9)     // pkts=9 > highCtr（模拟旧版未去重）
 	binary.BigEndian.PutUint64(legacyRep[repOff+16:repOff+24], 2000) // > 前 5 包的累计字节数（980）
 	binary.BigEndian.PutUint64(legacyRep[repOff+24:repOff+32], 50000)
 	binary.BigEndian.PutUint32(legacyRep[repOff+32:repOff+36], 100)
