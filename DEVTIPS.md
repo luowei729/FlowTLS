@@ -6,6 +6,19 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 198. 机房 IPv4 入口改写 SYN ISN/TS 导致 `ft_<port>` 为空与内核狂发 RST 断流，落地「方案 B」彻底弃用 SYN ISN 分流（2026-12-26 09:50 北京时间）
+
+- **现场现象**：某出口机房（`203.0.113.10`）IPv4 节点建立 FlowTLS 隧道后前期可通，但 2~4 分钟内频繁静默中断，服务端日志见连接 2m 空闲超时退出、`nft list set inet flowtls ft_443` 完全为空、`/proc/net/snmp` `OutRsts` 飙升至 47 万+。
+- **双端抓包实锤**：
+  - 无论是 `443` 还是 `8443`，也无论从家宽还是中转机访问该机房 IPv4，客户端发出的 SYN（低 16 位 `0x6c19`）到达服务端时 `seq` 与 `TS val` 均被机房入口有状态清洗网关改写（对照：同机房 IPv6 路径 ISN/TS 完好无损）；
+  - SYN 未命中 `nft` 的 `@th,48,16` 规则导致 `ft_<port>` 为空 → 同端口内核 `masquerade` 抢答 SYN-ACK → 客户端发包后 `flowtls` 靠首包 AEAD 勉强建连，但内核伪装站同步收到加密包后立即回 TLS Alert + `RST`，此后客户端每发 1 包内核回 1 个 `RST`，触发中间状态网关/CGNAT 拆映射断流。
+- **根治方案（方案 B：内核代握 + ClientHello HMAC 静默接管）**：
+  1. 彻底移除服务端与客户端对 SYN ISN 标记及 `csyn_*` 链的依赖；服务端强制开启内置 `masquerade`，让 Linux 原生内核完成三次握手（100% 免疫 ISN/TS 改写与 SYN-Proxy）；
+  2. 客户端在 `ClientHello` 的 32 字节 `legacy_session_id` 中写入 `authID[:8] || HMAC-SHA256(chKey, random)[:24]`；
+  3. 伪装站 `Masquerade.handle` 在 `tls.Server` 前嗅探首条 TLS Record：真浏览器经 `prefixConn` 原样回放，合法 FlowTLS 经 `Listener.TakeoverClientHello` 验签通过后同步写入 `ft_<port>` 并静默关 socket；
+  4. 服务端 `out_<port>` 通过 `meta mark != 0x4654 tcp flags & syn == 0 ... @ft_<port> drop` 彻底拦截内核关 socket 发出的 `FIN`/`RST`（自身 IPv4 `AF_PACKET` 绕过 `output` 钩子，IPv6 / IPv4 `IPPROTO_RAW` 带 `SO_MARK=0x4654` 放行）；
+  5. `Listener.handleFirstPacket` 以首包 `p.Ack` 与 `p.TSecr` 衔接内核 SYN-ACK 的序列号与时间戳，实现全链路无缝接管。
+
 ## 197. 同步适配 `tsubasa v312.25` 核心的接口变化与兼容说明（2026-12-26 07:35 北京时间）
 
 升级 `flowtls/tsubasa/internal/{cc,fec,near,stream}` 至上游 `v312.25`（上游 `go.mod` 虽写 `go 1.27.5`，但 `cc/fec/near/stream` 四个子包在 Go 1.25.5 下零语法改造即可全平台编译通过）。

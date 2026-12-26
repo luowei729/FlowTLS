@@ -518,14 +518,8 @@ func (l *Listener) refreshMarksLocked() {
 		marks = append(marks, m)
 	}
 	l.storeMarks(marks)
-	// 重写防火墙：nft 脚本是「先 flush chain 再整批 add」，
-	// 所以新标记会自动生效，旧标记自动消失。
-	if err := EnsureServerFamilies(l.port, marks, l.firewallV4, l.firewallV6); err != nil {
-		// 这里不能返回错误给调用方：凭据已经加进去了，用户能连上
-		// （Linux 上 AF_PACKET 是内核处理的被动复制，规则只决定
-		// 「内核要不要同时处理同一个包」）。报错会让面板以为整轮同步失败。
-		l.logger.Error("flowtls: 更新防火墙规则失败（新凭据可能需要重启生效）: ", err)
-	}
+	// 方案 B 下服务端 nft 规则不再按用户凭据/ISN 标记分流，
+	// 增删凭据只需刷新内存凭据表，无需重写防火墙规则。
 }
 
 // storeMarks 原子替换标记快照。
@@ -926,20 +920,48 @@ func (l *Listener) marks() []uint16 {
 //   - consumed：本帧是否已归属本协议。**Windows 上未消费的包必须重新注入**，
 //     否则 WinDivert 扣留的包会被销毁（伪装站失效）。
 //     Linux 上 AF_PACKET 是被动复制，未消费即"内核照常处理"，天然正确。
+//
+// TakeoverClientHello 由同端口 Masquerade 在内核完成三次握手并读到首条 ClientHello 后调用。
+//
+// 校验逻辑：
+//  1. 从 ClientHello 提取 random(32B) 与 legacy_session_id(32B)；
+//  2. 用 session_id[:8] 查凭据表并校验 HMAC-SHA256(chKey, random)[:24]；
+//  3. 验签通过后同步写入服务端 nft 动态集合
+//     （in 链丢后续入站包，out 链丢伪装站 Close() 产生的内核 FIN/RST）；
+//  4. 返回 true 通知 Masquerade 静默关闭内核 socket，后续数据由 Listener 无缝接管。
+//
+// **绝不能在这里删除 l.byAddr[client]**：AF_PACKET 路径的 handleFirstPacket 可能比
+// 内核 TCP 栈读完 ClientHello 早不到 1ms，若在此清理会把刚刚建立好的新会话误杀。
+// 旧四元组会话已在纯 SYN 到达时（早 1 RTT）与 handleFirstPacket 建连前清理完毕。
+func (l *Listener) TakeoverClientHello(client netip.AddrPort, record []byte) bool {
+	if !client.IsValid() || client.Port() == 0 {
+		return false
+	}
+	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
+	rnd, sid, ok := ParseClientHelloAuth(record)
+	if !ok {
+		return false
+	}
+	if _, matched := l.creds.verifyClientHello(rnd, sid); !matched {
+		return false
+	}
+	// 同步写入 nft 动态集合，确保 Masquerade 随后 raw.Close() 产生的 FIN/RST 被 out 链拦截。
+	_ = registerServerFlow(l.port, client)
+	return true
+}
+
 func (l *Listener) handlePacket(p ParsedPacket) (*Session, bool) {
 	client := netip.AddrPortFrom(p.Src, p.SrcPort)
 
-	// 1) 纯 SYN：标准握手第一步，立即回 SYN-ACK。
-	//
-	// 判别依据是 TCP ISN 低 16 位的派生标记（见 packet.go 的长注释
-	// 说明为什么不是 IP ID）。**必须同时要求「无载荷」**：ISN 标记
-	// 只在纯 SYN 上有意义，带载荷的 SYN 属于异常流量，交给后面的
-	// 首包鉴权路径处理。
+	// 1) 纯 SYN：方案 B 下三次握手交由同端口内核 Masquerade 原生完成，
+	//    Listener 不再依赖 ISN 标记抢答 SYN-ACK（100% 免疫清洗网关改写 ISN/TS 与 SYN-Proxy）。
+	//    唯一要处理的是四元组复用：若该四元组当前存在旧会话，立即清理旧会话与 nft 集合残留条目，
+	//    确保紧随其后的新 ClientHello 能正常到达内核 Masquerade。
 	if len(p.Payload) == 0 && p.Flags&TCPSYN != 0 {
-		if isnMark := l.isnMarkOf(p); isnMark != 0 {
-			l.handleSYN(client, p, isnMark)
-			return nil, true
+		if sess := l.sessionFor(client); sess != nil && sess.peerISN != p.Seq {
+			l.dropSession(client)
 		}
+		return nil, false
 	}
 
 	// 2) 已有会话
@@ -1193,19 +1215,32 @@ func (l *Listener) handleFirstPacket(client netip.AddrPort, p ParsedPacket) (con
 	l.mu.Unlock()
 
 	var peerISN, ourISN, ts uint32
-	// 回包的 ISN 标记沿用握手时认下的那个。**不能在这里重新判**：
-	// ISN 标记只在 SYN 上有，首包的序列号已经从 ISN+1 递增，
-	// 再取一次会得到无意义的低位值。
-	isnMark := l.isnMarkOf(p)
+	isnMark := uint16(0)
 	if hasPending {
 		peerISN, ourISN, ts = st.peerISN, st.ourISN, st.ts
 		if st.isnMark != 0 {
 			isnMark = st.isnMark
 		}
 	} else {
-		// 客户端跳过了握手：序号与时间戳现取随机值，
-		// 但要满足「后续 TSval 不回退」，所以从一个随机基准起步。
-		peerISN, ourISN, ts = 0, randomUint32(), randomUint32()
+		// 方案 B（内核代握接管）：
+		//   - 客户端首包中的 p.Ack 恰好等于内核 SYN-ACK 的 ServerSeq + 1，
+		//     用 ourISN = p.Ack - 1 使后续 sess.seq = p.Ack，与内核三次握手 100% 连续衔接；
+		//   - 客户端首包中的 p.TSecr 恰好等于内核 SYN-ACK 的 TSval，
+		//     用 ts = p.TSecr 使 TcpClock 从 p.TSecr + 2 起步，避免触发对端/中间设备 PAWS 丢包。
+		peerISN = 0
+		if p.Ack != 0 {
+			ourISN = p.Ack - 1
+		} else {
+			ourISN = randomUint32()
+		}
+		if p.HasTS && p.TSecr != 0 {
+			ts = p.TSecr
+		} else {
+			ts = randomUint32()
+		}
+		// 幂等兜底：防止极罕见竞态下首包 AppData 先于 Masquerade.TakeoverClientHello 到达时
+		// nft 动态集合尚未登记，确保后续数据包立即被内核屏蔽。
+		_ = registerServerFlow(l.port, client)
 	}
 
 	clock := NewTcpClockAt(ts + 2)
@@ -1324,7 +1359,7 @@ func newServerSession(raw *rawSocket, codec *Codec, peer netip.AddrPort,
 	return s
 }
 
-// dropSession 移除并关闭一条会话。
+// dropSession 移除并关闭一条会话，同时即时清理服务端 nft 动态集合中的残留四元组。
 func (l *Listener) dropSession(client netip.AddrPort) {
 	l.mu.Lock()
 	s, ok := l.byAddr[client]
@@ -1334,6 +1369,8 @@ func (l *Listener) dropSession(client netip.AddrPort) {
 	l.mu.Unlock()
 	if ok && s != nil {
 		_ = s.Close()
+		// 即时移除动态集合条目，避免固定源端口快速重连时新 ClientHello 被旧条目误 DROP。
+		_ = unregisterServerFlow(l.port, client)
 	}
 	select {
 	case l.sessionDone <- client:
@@ -1424,22 +1461,15 @@ type userEntry struct {
 type userTable struct {
 	mu       sync.RWMutex
 	byAuthID map[[AuthIDLen]byte]*userEntry
+	// byPrefix 按 authID[:8] 建立 O(1) 索引，供 ClientHello HMAC 鉴权快速查找候选凭据。
+	byPrefix map[[8]byte][]*userEntry
 }
 
-// newUserTable 由密码列表构造查表结构。
-//
-// **重复密码必须报错，不能静默覆盖**：同一条密码派生同一个 authID，
-// 而 map 以 authID 为 key，后一条会覆盖前一条 —— 症状是「配了 5 条、
-// 启动日志只说 3 条」，且不告诉少的是哪条。NormalizePasswords 已经在
-// 明文层面拦了重复，这里只兜底「两条不同密码派生出同一 authID」
-// （概率 2^-128，正常不可能发生）。
-//
-// **允许空列表**：动态用户模式（V2bX 面板下发）先建 Listener 再逐个加用户，
-// 中间必然存在「零凭据」的窗口。空表意味着「暂时谁都不接受」，
-// 不是「谁都能连」——鉴权仍然逐包 AEAD，不会因为表空而放行任何人。
-// 静态配置是否允许空表由 ServerConfig.Validate 决定（它默认拒绝）。
 func newUserTable(passwords []string) (*userTable, error) {
-	t := &userTable{byAuthID: make(map[[AuthIDLen]byte]*userEntry, len(passwords))}
+	t := &userTable{
+		byAuthID: make(map[[AuthIDLen]byte]*userEntry, len(passwords)),
+		byPrefix: make(map[[8]byte][]*userEntry, len(passwords)),
+	}
 	for i, password := range passwords {
 		if err := t.addLocked(password); err != nil {
 			return nil, fmt.Errorf("flowtls: 第 %d 条 password: %w", i+1, err)
@@ -1462,7 +1492,11 @@ func (t *userTable) addLocked(password string) error {
 		return fmt.Errorf(
 			"与凭据 %s 派生出同一个 authID（密码重复？）", prev.id)
 	}
-	t.byAuthID[authID] = &userEntry{id: credentialID(authID), codec: c, password: password}
+	entry := &userEntry{id: credentialID(authID), codec: c, password: password}
+	t.byAuthID[authID] = entry
+	var pfx [8]byte
+	copy(pfx[:], authID[:8])
+	t.byPrefix[pfx] = append(t.byPrefix[pfx], entry)
 	return nil
 }
 
@@ -1487,7 +1521,11 @@ func (t *userTable) add(password string) error {
 		}
 		return fmt.Errorf("flowtls: 新密码与凭据 %s 派生出同一个 authID", prev.id)
 	}
-	t.byAuthID[authID] = &userEntry{id: credentialID(authID), codec: c, password: password}
+	entry := &userEntry{id: credentialID(authID), codec: c, password: password}
+	t.byAuthID[authID] = entry
+	var pfx [8]byte
+	copy(pfx[:], authID[:8])
+	t.byPrefix[pfx] = append(t.byPrefix[pfx], entry)
 	return nil
 }
 
@@ -1503,11 +1541,40 @@ func (t *userTable) remove(password string) bool {
 	authID := c.AuthID()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, ok := t.byAuthID[authID]; !ok {
+	entry, ok := t.byAuthID[authID]
+	if !ok {
 		return false
 	}
 	delete(t.byAuthID, authID)
+	var pfx [8]byte
+	copy(pfx[:], authID[:8])
+	list := t.byPrefix[pfx]
+	for i, e := range list {
+		if e == entry {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
+		delete(t.byPrefix, pfx)
+	} else {
+		t.byPrefix[pfx] = list
+	}
 	return true
+}
+
+// verifyClientHello 按 session_id 前 8 字节查找候选凭据并校验 HMAC 标签。
+func (t *userTable) verifyClientHello(random, sessionID [32]byte) (*userEntry, bool) {
+	var pfx [8]byte
+	copy(pfx[:], sessionID[:8])
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, e := range t.byPrefix[pfx] {
+		if VerifyClientHelloAuth(random, sessionID, e.codec.AuthID(), e.codec.ClientHelloKey()) {
+			return e, true
+		}
+	}
+	return nil, false
 }
 
 // passwords 返回当前全部凭据明文（重算 ISN 标记用）。

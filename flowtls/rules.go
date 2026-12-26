@@ -466,107 +466,106 @@ func nftISNMatch(mark uint16) string {
 	return " @th,48,16 0x" + strconv.FormatUint(uint64(mark), 16)
 }
 
-// nftServerScript 生成服务端 nft 批处理脚本。
+// nftServerScript 生成服务端 nft 批处理脚本（方案 B：内核代握 + 首包 HMAC 接管，不依赖 SYN ISN）。
 //
-// 链（prerouting, priority raw —— 早于 conntrack，也早于内核 TCP 栈）：
+// 链与规则职责：
 //
-//	# 1. 我们的纯 SYN：记下四元组，然后 DROP（内核看不见 → 不会抢答）
-//	fib daddr type local tcp dport <port> tcp flags syn @th,48,16 <mark> \
-//	    update @<set> { ip saddr . tcp sport } drop
-//	# 2. 该流后续的数据包：按集合 DROP（否则内核逐包回 RST）
-//	fib daddr type local tcp dport <port> ip saddr . tcp sport @<set> drop
-//	# 3. 其它（真实浏览器）：notrack 交给内核 → 伪装站正常工作
-//	fib daddr type local tcp dport <port> notrack
+//	out_<port> (output, priority raw):
+//	  1. 对已接管四元组（@ft_<port> / @ft6_<port>）中非本协议发出的非 SYN 包（meta mark != 0x4654）
+//	     直接 DROP —— 彻底拦截伪装站静默 Close() 时内核产生的 FIN / RST / ACK，公网上 0 个 RST；
+//	     IPv4 AF_PACKET 天然绕过 output 钩子，IPv6 / IPv4 IPPROTO_RAW 带 SO_MARK=0x4654 放行。
+//	  2. tcp sport <port> notrack：放行自身伪包与伪装站正常回包，避免被 fw4 ct invalid 误杀。
 //
-// 另有 output 侧的 `tcp sport <port> notrack`：服务端回的 SYN-ACK 与数据
-// 走 raw socket，若被 fw4 判成 ct invalid 会 DROP（sendto 报 EPERM）。
+//	in_<port> (prerouting, priority raw):
+//	  1. 已接管四元组的非 SYN 入站包（tcp flags & syn == 0）直接 update 续期并 DROP，
+//	     内核不再看到任何隧道数据包，仅 AF_PACKET 收到后交给 Listener；
+//	  2. 所有新连接 SYN 与未接管流量（真实浏览器）落到 notrack，由内核 masquerade 正常完成
+//	     标准三次握手 —— 100% 免疫中间清洗网关对 SYN ISN / TS / MSS 的改写与 SYN-Proxy。
 //
-// **入向规则限定 `fib daddr type local`**：服务端通常不转发，但一旦跑在
-// 软路由上，prerouting 会同时看到「替 LAN 主机转发出去」的包。
-// 伪包的目的地址永远是本机（客户端发往的就是这个监听端口），
-// 所以限定 local 不削弱任何防护，却避免误伤转发流量。
-//
-// marks 是一组值（每个用户一个），每个标记各写一条「集合记账」规则，
-// 全部写进同一个集合 —— 集合的键是四元组，与标记无关。
-//
-// 用 `add table` / `add chain` + `flush chain` 而不是 `delete table`：
-// 前者在表已存在时幂等，后者在表不存在时会让整批 abort。
-// 先 flush 再 add rule 保证重复执行不叠加重复规则。
-func nftServerScript(port uint16, marks []uint16) string {
+// marks 参数保留以兼容函数签名，不再用于生成任何 SYN ISN 匹配规则。
+func nftServerScript(port uint16, _ []uint16) string {
 	outChain, inChain, set := notrackChains(port)
 	set6 := notrackChains6(port)
 	portStr := strconv.Itoa(int(port))
 	inLocal := " fib daddr type local tcp dport " + portStr
+	markHex := fmt.Sprintf("0x%x", flowtlsSocketMark)
 
 	lines := []string{
 		"add table inet " + notrackTable,
-		// 动态集合：键是「客户端 IP . 客户端源端口」，条目带超时自动回收。
-		//
-		// 超时必须 ≥ 会话空闲回收时间（默认 120s）：QUIC 连接在低流量时
-		// 可能几十秒没有数据包，集合提前过期会让内核重新看到数据包并回 RST。
-		// 这里取 10 分钟。
-		//
-		// **超时是「多久没刷新」而不是「创建后多久」**：下面的记账规则（SYN）
-		// 与查表规则（后续数据包）**都带 update**，所以只要这条流还在跑，
-		// 条目就会被每个包推到 10 分钟之后。
-		// 只在 SYN 上 update 是不够的 —— QUIC 长连接不会再有 SYN，条目必然在
-		// 「建连 + 10 分钟」过期，然后伪包落到内核 TCP 栈、内核开始逐包回 RST，
-		// 表现为隧道每 10 分钟断一次、重连后恢复正常（DEVTIPS 第 205 条）。
-		// **绝不能 flush set**：运行期 AddPasswords/RemovePasswords（面板增删用户）
-		// 与双栈同端口启动第二个 inbound 都会重跑 EnsureServer。一旦 flush set，
-		// 当前所有在线客户端的四元组瞬间失去 DROP 保护，内核逐包回 RST，导致全服
-		// 在线用户同时断线。条目自带 10 分钟无流量超时，死会话会自动回收。
+		// 动态集合：键是「客户端 IP . 客户端源端口」，条目带 10 分钟无流量自动回收。
+		// **绝不能 flush set**：运行期面板增删用户或重载配置时必须保留在线客户端条目。
 		"add set inet " + notrackTable + " " + set +
 			" { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
-		// IPv6 集合同端口共存，类型必须是 ipv6_addr。
 		"add set inet " + notrackTable + " " + set6 +
 			" { type ipv6_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
 
 		"add chain inet " + notrackTable + " " + outChain +
 			" { type filter hook output priority raw; policy accept; }",
 		"flush chain inet " + notrackTable + " " + outChain,
-		// `tcp sport <port>` 在两族上都命中（不是 `ip` 限定），
-		// 所以服务端的回包在 v4/v6 下都能被 notrack。
+		// 拦截内核向已接管四元组发出的 FIN/RST/ACK；带 SO_MARK=0x4654 的自身 raw 包与新连接 SYN-ACK 放行。
+		"add rule inet " + notrackTable + " " + outChain +
+			" meta mark != " + markHex + " tcp sport " + portStr + " tcp flags & syn == 0" +
+			" ip daddr . tcp dport @" + set + " drop",
+		"add rule inet " + notrackTable + " " + outChain +
+			" meta mark != " + markHex + " tcp sport " + portStr + " tcp flags & syn == 0" +
+			" ip6 daddr . tcp dport @" + set6 + " drop",
 		"add rule inet " + notrackTable + " " + outChain +
 			" tcp sport " + portStr + " notrack",
 
 		"add chain inet " + notrackTable + " " + inChain +
 			" { type filter hook prerouting priority raw; policy accept; }",
 		"flush chain inet " + notrackTable + " " + inChain,
+		// 已接管四元组的非 SYN 数据包：刷新 10 分钟超时并 DROP（内核不再回 RST）。
+		// 限定 tcp flags & syn == 0：四元组复用重连时，新 SYN 仍能直达内核重新握手。
+		"add rule inet " + notrackTable + " " + inChain + inLocal +
+			" tcp flags & syn == 0 ip saddr . tcp sport @" + set +
+			" update @" + set + " { ip saddr . tcp sport } drop",
+		"add rule inet " + notrackTable + " " + inChain + inLocal +
+			" tcp flags & syn == 0 ip6 saddr . tcp sport @" + set6 +
+			" update @" + set6 + " { ip6 saddr . tcp sport } drop",
+		// 其余包（所有新连接 SYN 与真浏览器流量）交给内核 masquerade 处理。
+		"add rule inet " + notrackTable + " " + inChain + inLocal + " notrack",
 	}
-	for _, m := range marks {
-		if m == 0 {
-			// 防御：标记为 0 时匹配片段是 `@th,48,16 0x0`，会命中所有
-			// ISN 低 16 位为 0 的流量。Validate 已挡住，这里再兜一层。
-			continue
-		}
-		// 两条记账规则：v4 与 v6 各一条。
-		//
-		// `meta nfproto` 不是多余的：`update @set { ip saddr ... }`
-		// 在 v6 包上取不到 `ip saddr`，nft 会整条规则不命中，
-		// 而显式声明 nfproto 能让内核把不相关的规则直接跳过（性能也更好）。
-		lines = append(lines,
-			"add rule inet "+notrackTable+" "+inChain+inLocal+
-				" meta nfproto ipv4 tcp flags syn"+nftISNMatch(m)+
-				" update @"+set+" { ip saddr . tcp sport } drop",
-			"add rule inet "+notrackTable+" "+inChain+inLocal+
-				" meta nfproto ipv6 tcp flags syn"+nftISNMatch(m)+
-				" update @"+set6+" { ip6 saddr . tcp sport } drop",
-		)
-	}
-	lines = append(lines,
-		// 查表规则同时**刷新**条目：每次命中都把过期时间推到 10 分钟后。
-		// 不带 update 时条目只在 SYN 时记账，长连接必然在 10 分钟后过期
-		// （2026-11-28 真机：每条 QUIC 连接恰好活 10.7 分钟）。
-		"add rule inet "+notrackTable+" "+inChain+inLocal+
-			" ip saddr . tcp sport @"+set+
-			" update @"+set+" { ip saddr . tcp sport } drop",
-		"add rule inet "+notrackTable+" "+inChain+inLocal+
-			" ip6 saddr . tcp sport @"+set6+
-			" update @"+set6+" { ip6 saddr . tcp sport } drop",
-		"add rule inet "+notrackTable+" "+inChain+inLocal+" notrack",
-	)
 	return strings.Join(append(lines, ""), "\n")
+}
+
+// nftServerAddElementScript 生成把单个已鉴权客户端四元组写入服务端动态集合的 nft 脚本。
+func nftServerAddElementScript(port uint16, client netip.AddrPort) string {
+	addr := client.Addr().Unmap()
+	_, _, set := notrackChains(port)
+	if addr.Is6() {
+		set = notrackChains6(port)
+	}
+	return fmt.Sprintf("add element inet %s %s { %s . %d }\n",
+		notrackTable, set, addr.String(), client.Port())
+}
+
+// nftServerDeleteElementScript 生成从服务端动态集合移除已关闭/复用四元组的 nft 脚本。
+func nftServerDeleteElementScript(port uint16, client netip.AddrPort) string {
+	addr := client.Addr().Unmap()
+	_, _, set := notrackChains(port)
+	if addr.Is6() {
+		set = notrackChains6(port)
+	}
+	return fmt.Sprintf("delete element inet %s %s { %s . %d }\n",
+		notrackTable, set, addr.String(), client.Port())
+}
+
+// registerServerFlow 将已通过 ClientHello/首包鉴权的客户端四元组写入服务端 nft 动态集合。
+// 写入成功后，内核不再收到该四元组后续入站数据包，且内核关 socket 发出的 FIN/RST 会被 out 链 DROP。
+func registerServerFlow(port uint16, client netip.AddrPort) bool {
+	if !rulesBackendEnabled || !client.IsValid() || client.Port() == 0 {
+		return false
+	}
+	return runNftScript(nftServerAddElementScript(port, client))
+}
+
+// unregisterServerFlow 在会话关闭或同四元组新 SYN 到达时，即时清理服务端 nft 动态集合残留条目。
+func unregisterServerFlow(port uint16, client netip.AddrPort) bool {
+	if !rulesBackendEnabled || !client.IsValid() || client.Port() == 0 {
+		return false
+	}
+	return runNftScript(nftServerDeleteElementScript(port, client))
 }
 
 // nftClientScript 生成客户端 nft 批处理脚本，按服务端地址匹配。
@@ -634,21 +633,10 @@ func nftClientScript(server netip.AddrPort, sourcePort, magic uint16) string {
 			" { type filter hook output priority raw; policy accept; }",
 		"flush chain inet " + notrackTable + " " + outChain,
 	}
-	// 记账规则单独挂在按 (server, magic) 命名的出向链上：
-	// 同机若配置了多条不同密码的 outbound 连同一台服务端，共用 outChain 会在
-	// flush chain 时把其他密码的 SYN 记账规则清掉；按 magic 拆链后彼此互不覆盖，
-	// 而与密码无关的 rst drop / notrack / input drop 仍共享 outChain / inChain / set。
-	if magic != 0 {
-		synChain := "csyn_" + strings.TrimPrefix(outChain, "cout_") + "_" + strconv.FormatUint(uint64(magic), 16)
-		lines = append(lines,
-			"add chain inet "+notrackTable+" "+synChain+
-				" { type filter hook output priority raw; policy accept; }",
-			"flush chain inet "+notrackTable+" "+synChain,
-			"add rule inet "+notrackTable+" "+synChain+dst+
-				" tcp flags syn"+nftISNMatch(magic)+
-				" update @"+set+" { "+addrKey+" . tcp sport }",
-		)
-	}
+	// 不再生成依赖 SYN ISN 标记的 csyn_* 链：客户端在 Dial 发 SYN 之前直接调用
+	// registerClientFlow 把 (serverIP . localPort) 预写入动态集合 @<set>，
+	// 让 SYN 保持 100% 纯随机 ISN，同时简化路由器 nft 表结构。
+	_ = magic
 	lines = append(lines,
 		"add rule inet "+notrackTable+" "+outChain+dst+
 			" tcp flags & rst == rst drop",

@@ -1,0 +1,274 @@
+package flowtls
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"io"
+	"math/big"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestClientHelloAuthRoundTripAndTamper 验证方案 B 的 ClientHello HMAC 鉴权编解码、
+// 错密码拒绝与篡改检测。
+func TestClientHelloAuthRoundTripAndTamper(t *testing.T) {
+	c, err := NewClientCodec("secret-plan-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewServerCodec("other-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServerCodec("secret-plan-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ch := BuildClientHelloWithAuth("example.com", c.AuthID(), c.ClientHelloKey())
+	rnd, sid, ok := ParseClientHelloAuth(ch)
+	if !ok {
+		t.Fatalf("ParseClientHelloAuth 应成功解析带鉴权的 ClientHello（len=%d）", len(ch))
+	}
+	if !VerifyClientHelloAuth(rnd, sid, srv.AuthID(), srv.ClientHelloKey()) {
+		t.Fatal("同密码服务端应通过 ClientHello HMAC 校验")
+	}
+	if VerifyClientHelloAuth(rnd, sid, other.AuthID(), other.ClientHelloKey()) {
+		t.Fatal("不同密码绝不应通过 ClientHello HMAC 校验")
+	}
+
+	// 篡改 random 任意 1 bit，HMAC 必须失败（防重放与完整性保护）
+	badRnd := rnd
+	badRnd[15] ^= 0x01
+	if VerifyClientHelloAuth(badRnd, sid, srv.AuthID(), srv.ClientHelloKey()) {
+		t.Fatal("篡改 random 后 HMAC 必须失败")
+	}
+	// 篡改 session_id 的 HMAC 段，必须失败
+	badSid := sid
+	badSid[31] ^= 0x80
+	if VerifyClientHelloAuth(rnd, badSid, srv.AuthID(), srv.ClientHelloKey()) {
+		t.Fatal("篡改 session_id 后 HMAC 必须失败")
+	}
+
+	// 无鉴权的普通随机 ClientHello 不应通过校验
+	plainCH := BuildClientHello("example.com")
+	pRnd, pSid, ok := ParseClientHelloAuth(plainCH)
+	if !ok {
+		t.Fatal("普通 ClientHello 也应能解析出 random 与 session_id")
+	}
+	if VerifyClientHelloAuth(pRnd, pSid, srv.AuthID(), srv.ClientHelloKey()) {
+		t.Fatal("随机 session_id 不应误通过 HMAC 校验")
+	}
+}
+
+// TestUserTableVerifyClientHello 验证多凭据表在增删用户后 ClientHello HMAC 查表准确无误。
+func TestUserTableVerifyClientHello(t *testing.T) {
+	tbl, err := newUserTable([]string{"pw-alpha", "pw-beta"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cAlpha, _ := NewClientCodec("pw-alpha")
+	cGamma, _ := NewClientCodec("pw-gamma")
+
+	chAlpha := BuildClientHelloWithAuth("example.com", cAlpha.AuthID(), cAlpha.ClientHelloKey())
+	rndA, sidA, ok := ParseClientHelloAuth(chAlpha)
+	if !ok {
+		t.Fatal("解析 chAlpha 失败")
+	}
+	e, hit := tbl.verifyClientHello(rndA, sidA)
+	if !hit || e.password != "pw-alpha" {
+		t.Fatalf("应命中 pw-alpha，得到 hit=%v entry=%v", hit, e)
+	}
+
+	// 动态添加 pw-gamma 后应能命中
+	if err := tbl.add("pw-gamma"); err != nil {
+		t.Fatal(err)
+	}
+	chGamma := BuildClientHelloWithAuth("example.com", cGamma.AuthID(), cGamma.ClientHelloKey())
+	rndG, sidG, _ := ParseClientHelloAuth(chGamma)
+	if e, hit := tbl.verifyClientHello(rndG, sidG); !hit || e.password != "pw-gamma" {
+		t.Fatalf("动态添加后应命中 pw-gamma，得到 hit=%v", hit)
+	}
+
+	// 删除 pw-alpha 后应立即拒绝
+	if !tbl.remove("pw-alpha") {
+		t.Fatal("删除 pw-alpha 应返回 true")
+	}
+	if _, hit := tbl.verifyClientHello(rndA, sidA); hit {
+		t.Fatal("删除后的凭据不应再通过 ClientHello 鉴权")
+	}
+}
+
+// TestMasqueradeTakeoverVsRealBrowser 验证方案 B 同端口伪装站双路径：
+//  1. 携带合法 HMAC 的 ClientHello 被 Takeover 静默接管，伪装站不发送 TLS Alert（客户端立即读到 0 字节 EOF）；
+//  2. 真实浏览器 TLS 1.3 连接经 prefixConn 回放后，正常完成握手并拿到 HTTP 200 nginx 响应。
+func TestMasqueradeTakeoverVsRealBrowser(t *testing.T) {
+	certPath, keyPath := writeSelfSignedCert(t)
+	cliCodec, err := NewClientCodec("masq-takeover-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTable, err := newUserTable([]string{"masq-takeover-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tookOver := make(chan netip.AddrPort, 4)
+	masq, err := NewMasquerade("127.0.0.1", 0, MasqueradeConfig{
+		CertificatePath: certPath,
+		KeyPath:         keyPath,
+		Takeover: func(client netip.AddrPort, hello []byte) bool {
+			rnd, sid, ok := ParseClientHelloAuth(hello)
+			if !ok {
+				return false
+			}
+			if _, matched := srvTable.verifyClientHello(rnd, sid); !matched {
+				return false
+			}
+			tookOver <- client
+			return true
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer masq.Close()
+	go masq.Serve()
+
+	addr := masq.Addr().String()
+
+	// 场景 1：FlowTLS 客户端发送带 HMAC 的 ClientHello → 被 Takeover 静默接管，绝无 TLS Alert
+	rawConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := BuildClientHelloWithAuth("example.com", cliCodec.AuthID(), cliCodec.ClientHelloKey())
+	if _, err := rawConn.Write(ch); err != nil {
+		_ = rawConn.Close()
+		t.Fatal(err)
+	}
+	_ = rawConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	resp, readErr := io.ReadAll(rawConn)
+	_ = rawConn.Close()
+	if readErr != nil {
+		t.Fatalf("静默接管后应干净 EOF，不应出错: %v", readErr)
+	}
+	if len(resp) != 0 {
+		t.Fatalf("静默接管绝不能发送 TLS Alert 或响应数据，实际收到 %d 字节: %x", len(resp), resp)
+	}
+	select {
+	case got := <-tookOver:
+		if !got.IsValid() || got.Port() == 0 {
+			t.Fatalf("Takeover 收到的客户端地址非法: %v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("未收到预期的 Takeover 回调")
+	}
+
+	// 场景 2：真实浏览器 TLS 1.3 请求 → 放行并正常返回 nginx 欢迎页
+	tlsConn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+	})
+	if err != nil {
+		t.Fatalf("真实浏览器 TLS 1.3 握手失败: %v", err)
+	}
+	defer tlsConn.Close()
+	_ = tlsConn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := tlsConn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(tlsConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "HTTP/1.1 200 OK") || !strings.Contains(string(body), "Server: nginx") {
+		t.Fatalf("真实浏览器未收到预期的伪装站响应:\n%s", string(body))
+	}
+}
+
+// TestTakeoverDoesNotKillNewSession 回归测试：若 AF_PACKET 的 handleFirstPacket
+// 先于 Masquerade.TakeoverClientHello 建立新会话，TakeoverClientHello 绝不能误杀它。
+func TestTakeoverDoesNotKillNewSession(t *testing.T) {
+	tbl, err := newUserTable([]string{"race-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCodec, err := NewClientCodec("race-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := netip.MustParseAddrPort("198.51.100.7:54321")
+	sess := &Session{
+		peer:    peer,
+		closeCh: make(chan struct{}),
+		rx:      make(chan []byte, 4),
+	}
+	l := &Listener{
+		port:   443,
+		creds:  tbl,
+		byAddr: map[netip.AddrPort]*Session{peer: sess},
+	}
+
+	prev := rulesBackendEnabled
+	rulesBackendEnabled = false
+	defer func() { rulesBackendEnabled = prev }()
+
+	ch := BuildClientHelloWithAuth("example.com", cliCodec.AuthID(), cliCodec.ClientHelloKey())
+	if !l.TakeoverClientHello(peer, ch) {
+		t.Fatal("合法 ClientHello 应返回 true")
+	}
+	if sess.closed.Load() {
+		t.Fatal("TakeoverClientHello 绝不能关闭刚刚建立的新会话")
+	}
+	if got := l.sessionFor(peer); got != sess {
+		t.Fatal("TakeoverClientHello 绝不能把刚建立的新会话从 byAddr 移除")
+	}
+}
+
+// writeSelfSignedCert 为本地伪装站单测生成临时 ECDSA 证书。
+func writeSelfSignedCert(t *testing.T) (string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "example.com"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"example.com"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "cert.pem")
+	keyPath := filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}

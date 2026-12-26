@@ -184,10 +184,8 @@ func TestClientNftRulesByServerAddr(t *testing.T) {
 		// 入向规则必须落在 **input** 钩子：prerouting 阶段看不到 NAT 还原后的
 		// 目的地址，无法区分「本机回程」与「替 LAN 转发的回程」。
 		"add chain inet flowtls cin_",
-		// 入向按动态集合匹配（键含本端源端口），不再依赖 IP ID
+		// 入向按动态集合匹配（键含本端源端口），不再依赖 SYN ISN / IP ID
 		"ip saddr 203.0.113.9 tcp sport 8443 ip saddr . tcp dport @cft_",
-		// 记账规则：只在我们自己的 SYN 上命中（ISN 低 16 位 = 标记）
-		"tcp flags syn @th,48,16 0xf107 update @cft_",
 		"add set inet flowtls cft_",
 		// 入向查表规则必须同时刷新条目（否则长连接在 10 分钟后丢保护）
 		"ip saddr . tcp dport @cft_",
@@ -195,6 +193,10 @@ func TestClientNftRulesByServerAddr(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Fatalf("nft 脚本缺少：%s\n实际：\n%s", want, script)
 		}
+	}
+	// 方案 B 不再依赖 SYN ISN 标记，不得生成 @th,48,16 或 csyn_* 链
+	if strings.Contains(script, "@th,48,16") || strings.Contains(script, "csyn_") {
+		t.Fatalf("客户端 nft 脚本不得再包含 SYN ISN 规则：\n%s", script)
 	}
 	// 链名按服务端地址生成，不同服务端必须得到不同链名
 	outA, inA, _ := clientChains(netip.MustParseAddrPort("203.0.113.9:8443"))
@@ -306,27 +308,29 @@ func TestNftServerScriptShape(t *testing.T) {
 	musts := []string{
 		"add table inet flowtls",
 		"add chain inet flowtls out_8443 { type filter hook output priority raw; policy accept; }",
+		// out 链必须拦截内核对已接管四元组发出的非 SYN 包（FIN/RST/ACK），并放行带 SO_MARK=0x4654 的自身 raw 包
+		"add rule inet flowtls out_8443 meta mark != 0x4654 tcp sport 8443 tcp flags & syn == 0 ip daddr . tcp dport @ft_8443 drop",
+		"add rule inet flowtls out_8443 meta mark != 0x4654 tcp sport 8443 tcp flags & syn == 0 ip6 daddr . tcp dport @ft6_8443 drop",
 		"add rule inet flowtls out_8443 tcp sport 8443 notrack",
 		"add chain inet flowtls in_8443 { type filter hook prerouting priority raw; policy accept; }",
 		// 入向必须限定「发给本机」：路由器上的 prerouting 会看到转发流量
 		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 notrack",
-		// 动态集合：只有 ISN 标记的 SYN 才记账，数据包的 DROP 全靠它
+		// 动态集合：由 Masquerade ClientHello 鉴权通过后写入，数据包的 DROP 全靠它
 		"add set inet flowtls ft_8443 { type ipv4_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
 		// IPv6 集合与链共存：同端口可能同时有 v4/v6 两个 inbound
 		"add set inet flowtls ft6_8443 { type ipv6_addr . inet_service; flags dynamic,timeout; timeout 10m; }",
-		// 每条凭据的 ISN 标记各两条记账规则（v4 + v6，多凭据部署的核心）
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv4 tcp flags syn @th,48,16 0x1e00 update @ft_8443 { ip saddr . tcp sport } drop",
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv6 tcp flags syn @th,48,16 0x1e00 update @ft6_8443 { ip6 saddr . tcp sport } drop",
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv4 tcp flags syn @th,48,16 0xc500 update @ft_8443 { ip saddr . tcp sport } drop",
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 meta nfproto ipv6 tcp flags syn @th,48,16 0xc500 update @ft6_8443 { ip6 saddr . tcp sport } drop",
-		// 该流后续包按集合丢弃（否则内核逐包回 RST），同时刷新条目
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 ip saddr . tcp sport @ft_8443 update @ft_8443 { ip saddr . tcp sport } drop",
-		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 ip6 saddr . tcp sport @ft6_8443 update @ft6_8443 { ip6 saddr . tcp sport } drop",
+		// 该流后续非 SYN 包按集合丢弃（否则内核逐包回 RST），同时刷新条目；新 SYN 放行给内核 masquerade
+		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 tcp flags & syn == 0 ip saddr . tcp sport @ft_8443 update @ft_8443 { ip saddr . tcp sport } drop",
+		"add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 tcp flags & syn == 0 ip6 saddr . tcp sport @ft6_8443 update @ft6_8443 { ip6 saddr . tcp sport } drop",
 	}
 	for _, m := range musts {
 		if !strings.Contains(s, m) {
 			t.Errorf("nft 脚本缺少: %s\n实际:\n%s", m, s)
 		}
+	}
+	// 方案 B 不再依赖 SYN ISN 标记，服务端脚本绝不能出现 @th,48,16
+	if strings.Contains(s, "@th,48,16") {
+		t.Errorf("方案 B 服务端脚本不得再包含 SYN ISN 规则：\n%s", s)
 	}
 
 	// priority raw 必须是 raw：要早于 conntrack(-200)，否则规则没机会生效。
@@ -351,21 +355,27 @@ func TestNftServerScriptShape(t *testing.T) {
 	}
 }
 
-// TestClientNftMultiPasswordNoOverwrite 钉住同机不同密码连同一服务端互不覆盖 SYN 记账链。
+// TestClientNftMultiPasswordNoOverwrite 钉住方案 B 下客户端与服务端动态集合增删脚本格式正确且不依赖 csyn_*。
 func TestClientNftMultiPasswordNoOverwrite(t *testing.T) {
 	server := netip.MustParseAddrPort("203.0.113.9:8443")
 	sA := nftClientScript(server, 50001, 0x1111)
 	sB := nftClientScript(server, 50002, 0x2222)
-	if !strings.Contains(sA, "add chain inet flowtls csyn_") || !strings.Contains(sA, "_1111") {
-		t.Fatalf("密码 A 应使用独立的 csyn_*_1111 链：\n%s", sA)
+	if sA != sB {
+		t.Fatalf("方案 B 客户端规则应与密码/ISN 标记无关：\nA:\n%s\nB:\n%s", sA, sB)
 	}
-	if !strings.Contains(sB, "add chain inet flowtls csyn_") || !strings.Contains(sB, "_2222") {
-		t.Fatalf("密码 B 应使用独立的 csyn_*_2222 链：\n%s", sB)
-	}
-	// 预插元素脚本（HandshakeNone）
+	// 客户端预插元素脚本
 	elem := nftClientAddElementScript(server, 50001)
 	if !strings.Contains(elem, "add element inet flowtls cft_") || !strings.Contains(elem, "{ 203.0.113.9 . 50001 }") {
-		t.Fatalf("HandshakeNone 预插集合元素脚本格式不对：%s", elem)
+		t.Fatalf("客户端预插集合元素脚本格式不对：%s", elem)
+	}
+	// 服务端动态集合增删元素脚本（v4 与 v6）
+	srvV4 := nftServerAddElementScript(443, netip.MustParseAddrPort("198.51.100.7:54321"))
+	if srvV4 != "add element inet flowtls ft_443 { 198.51.100.7 . 54321 }\n" {
+		t.Fatalf("服务端 v4 集合写入脚本不对：%q", srvV4)
+	}
+	srvV6Del := nftServerDeleteElementScript(443, netip.MustParseAddrPort("[2001:db8::1]:54321"))
+	if srvV6Del != "delete element inet flowtls ft6_443 { 2001:db8::1 . 54321 }\n" {
+		t.Fatalf("服务端 v6 集合删除脚本不对：%q", srvV6Del)
 	}
 }
 
@@ -408,9 +418,9 @@ func TestServerRulesNoDuplicateRcheck(t *testing.T) {
 // 空闲流依然会正常回收，活跃流永不过期。
 func TestNftSetMatchRulesRefresh(t *testing.T) {
 	server := nftServerScript(8443, []uint16{0x1E00})
-	// 服务端：按集合匹配的 DROP 必须带 update，且键与匹配键一致。
+	// 服务端：按集合匹配的 DROP 必须带 update 与 tcp flags & syn == 0，且键与匹配键一致。
 	want := "add rule inet flowtls in_8443 fib daddr type local tcp dport 8443 " +
-		"ip saddr . tcp sport @ft_8443 update @ft_8443 { ip saddr . tcp sport } drop"
+		"tcp flags & syn == 0 ip saddr . tcp sport @ft_8443 update @ft_8443 { ip saddr . tcp sport } drop"
 	if !strings.Contains(server, want) {
 		t.Errorf("服务端查表规则必须刷新集合条目（否则长连接 10 分钟后断线）\n实际:\n%s", server)
 	}

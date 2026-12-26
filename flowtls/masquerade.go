@@ -36,9 +36,12 @@ package flowtls
 import (
 	"crypto/tls"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,6 +90,10 @@ type MasqueradeConfig struct {
 	// 自签证书等于自报家门：探测者能直接看到证书链。
 	CertificatePath string
 	KeyPath         string
+	// Takeover 是内核完成三次握手后、在 TLS 握手之前对首条 TLS Record（ClientHello）的
+	// 鉴权接管回调（方案 B）。返回 true 表示该连接已确认是合法 FlowTLS 客户端且已同步
+	// 写入服务端 nft 动态集合，伪装站必须静默关闭内核 socket（绝不发送 TLS Alert 或数据）。
+	Takeover func(client netip.AddrPort, clientHello []byte) bool
 }
 
 // Masquerade 是同端口伪装站点。
@@ -95,6 +102,7 @@ type Masquerade struct {
 	logger   Logger
 	siteDir  string
 	certs    []tls.Certificate
+	takeover func(client netip.AddrPort, clientHello []byte) bool
 
 	closeOnce sync.Once
 	mu        sync.Mutex
@@ -137,6 +145,7 @@ func NewMasquerade(host string, port uint16, cfg MasqueradeConfig, logger Logger
 		logger:   logger,
 		siteDir:  cfg.SiteDir,
 		certs:    []tls.Certificate{cert},
+		takeover: cfg.Takeover,
 		conns:    make(map[net.Conn]struct{}),
 	}, nil
 }
@@ -202,7 +211,45 @@ func (m *Masquerade) untrack(conn net.Conn) {
 	m.mu.Unlock()
 }
 
-// handle 完成 TLS 握手并处理 HTTP/1.1 请求。
+// prefixConn 把嗅探阶段已从底层连接读出的前缀字节原样回放给后续的 tls.Server，
+// 保证真浏览器 / 探测器走完完整的原生 TLS 1.3 握手。
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
+
+// readFirstTLSRecord 尝试读取首条完整 TLS Record 供 ClientHello 鉴权。
+// 返回已读出的原始字节（无论是否是合法 Handshake Record，都会原样返回以便回放给 tls.Server）。
+func readFirstTLSRecord(conn net.Conn, maxLen int) (rawBytes []byte, isHandshake bool, err error) {
+	var hdr [tlsRecordHeaderLen]byte
+	n, err := io.ReadFull(conn, hdr[:])
+	if err != nil {
+		return hdr[:n], false, err
+	}
+	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+	// 仅对长度合理的 TLS Handshake Record (0x16) 完整读取，非 TLS 或超长记录直接交回 tls.Server。
+	if hdr[0] != RecHandshake || recLen < 71 || recLen > maxLen {
+		return hdr[:], false, nil
+	}
+	buf := make([]byte, tlsRecordHeaderLen+recLen)
+	copy(buf[:tlsRecordHeaderLen], hdr[:])
+	n, err = io.ReadFull(conn, buf[tlsRecordHeaderLen:])
+	if err != nil {
+		return buf[:tlsRecordHeaderLen+n], false, err
+	}
+	return buf, true, nil
+}
+
+// handle 完成 ClientHello 嗅探分流、TLS 握手并处理 HTTP/1.1 请求。
 func (m *Masquerade) handle(raw net.Conn) {
 	defer raw.Close()
 	if !m.track(raw) {
@@ -212,8 +259,29 @@ func (m *Masquerade) handle(raw net.Conn) {
 
 	// TLS 握手失败通常说明对方不是浏览器（或指纹异常），直接断开即可。
 	// 不记录 Info 级日志：扫描器会刷满日志。
-	_ = raw.SetDeadline(time.Now().Add(masqueradeConnTimeout))
-	tlsConn := tls.Server(raw, m.tlsConfigFor())
+	_ = raw.SetDeadline(time.Now().Add(masqueradeTLSTimeout))
+
+	conn := raw
+	if m.takeover != nil {
+		peeked, isHS, err := readFirstTLSRecord(raw, masqueradeMaxHeaderSize)
+		if err != nil {
+			return
+		}
+		if isHS {
+			if tcpAddr, ok := raw.RemoteAddr().(*net.TCPAddr); ok {
+				ap := tcpAddr.AddrPort()
+				client := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+				if m.takeover(client, peeked) {
+					// 鉴权通过：nft 动态集合已由 Takeover 同步写入（in 链丢入站包，out 链丢内核 FIN/RST）。
+					// 静默返回触发 defer raw.Close() 回收内核 socket，绝不发送任何 TLS Alert。
+					return
+				}
+			}
+		}
+		conn = &prefixConn{Conn: raw, prefix: peeked}
+	}
+
+	tlsConn := tls.Server(conn, m.tlsConfigFor())
 	_ = tlsConn.SetDeadline(time.Now().Add(masqueradeTLSTimeout))
 	if err := tlsConn.Handshake(); err != nil {
 		return

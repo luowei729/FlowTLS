@@ -1147,6 +1147,10 @@ curl -k https://<server>:8443/
    `awk '/^Tcp:/{getline;print}' /proc/net/snmp` 的 `OutRsts` 是否在涨。
    详见 `DEVTIPS.md` 第 174 条。
 
+### 已落地的高兼容分流架构（2026-12-26 09:50 北京时间）
+
+- **方案 B（内核代握 + ClientHello HMAC 静默接管）已落地**：彻底弃用 SYN ISN 标记分流，服务端默认必选内置 `masquerade` 完成原生 Linux 三次握手，首条 `ClientHello` 校验 `legacy_session_id` 中的 HMAC-SHA256 标签后同步登记 `ft_<port>`（`in` 链丢非 SYN 入站包、`out` 链用 `meta mark != 0x4654` 拦截内核 `FIN`/`RST`），`Listener` 直接以首包 `p.Ack` / `p.TSecr` 衔接内核序列号与时间戳。100% 免疫机房清洗网关改写 ISN/TS 与 SYN-Proxy。
+
 ### 已验证但未部署的兼容方案
 
 `hk1→tk3` 的 IPv4 透明代理无法靠头字段识别绕过。当前验证过的方案是

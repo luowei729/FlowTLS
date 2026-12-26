@@ -104,11 +104,9 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		_ = raw.Close()
 		return nil, err
 	}
-	// HandshakeNone 模式不发 SYN，客户端 nft 无法靠出向 SYN 记账；
-	// 提前把本次四元组键（serverIP . sourcePort）写入动态集合，确保入向回包被 DROP。
-	if cfg.Handshake == HandshakeNone {
-		_ = registerClientFlow(cfg.Server, sourcePort)
-	}
+	// 不再依赖 SYN ISN 记账：在发送首个 SYN 之前直接将本次 (serverIP . sourcePort)
+	// 预写入客户端 nft 动态集合，确保内核在 input 链 DROP 所有回程包而不发 RST。
+	_ = registerClientFlow(cfg.Server, sourcePort)
 	// 把实际生效的规则打出来。这一层出问题时现象极隐蔽，
 	// 不写日志就永远查不到。
 	for _, r := range ClientNftRules(cfg.Server, sourcePort, cfg.ISNMark) {
@@ -120,14 +118,9 @@ func Dial(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		_ = raw.Close()
 		return nil, err
 	}
-	// 随机初始序列号，低 16 位写入分流标记。
-	//
-	// **标记必须在 SYN 上**：服务端在内核层（nft）和用户态（listener）
-	// 都要在解密之前判断「这个 SYN 是不是我们的」，而 nft 能静态匹配的
-	// 只有 IP ID / 序列号 / 端口这些字段。IP ID 会被中间设备随机化
-	// （实测 hk1→tk3 路径如此），序列号不会 —— 改写它 TCP 就废了。
-	// 完整论证见 packet.go 的 `---- TCP ISN 分流标记 ----`。
-	isn := ApplyISNMark(RandomISN(), cfg.ISNMark)
+	// 纯随机初始序列号（不再写 ISN 分流标记）：与真实 Linux 客户端完全一致，
+	// 彻底免疫中间清洗网关对 SYN ISN 的改写。
+	isn := RandomISN()
 	s := &Session{
 		raw:   raw,
 		codec: codec,
@@ -270,10 +263,15 @@ func (s *Session) exchangeSYN(ctx context.Context) error {
 //	发送伪 ClientHello（payload = hello）;
 //	awaiting_syn_ack = false;
 func (s *Session) handleSYNACK(p ParsedPacket) {
-	// 三次握手第 3 包（纯 ACK）与伪 ClientHello 必须严格按先后顺序同步发出：
-	// 若纯 ACK 进异步 txLoop 而 ClientHello 直接调 raw.Send，新协程调度延迟会让
-	// ClientHello（PSH+ACK）在线路上抢跑于握手 ACK，易被严格状态防火墙拦截或被 DPI 识别。
-	hello := BuildClientHello(s.sni)
+	// 三次握手第 3 包（纯 ACK）与带 HMAC 鉴权的伪 ClientHello 必须严格按先后顺序同步发出：
+	// 服务端内核 masquerade 收到该 ClientHello 后校验 session_id 中的 HMAC 标签，
+	// 验签通过即静默写入 nft 动态集合并移交连接给 FlowTLS Listener。
+	var hello []byte
+	if s.codec != nil {
+		hello = BuildClientHelloWithAuth(s.sni, s.codec.AuthID(), s.codec.ClientHelloKey())
+	} else {
+		hello = BuildClientHello(s.sni)
+	}
 	s.mu.Lock()
 	s.peerSeq = p.Seq + 1
 	s.clock.Observe(p.TSVal, p.HasTS)

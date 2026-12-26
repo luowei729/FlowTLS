@@ -52,6 +52,13 @@ type socketRole struct {
 	sourcePort uint16
 }
 
+// flowtlsSocketMark 是 FlowTLS 自身 IPPROTO_RAW 发送 socket 的 SO_MARK 标记（"FT"）。
+//
+// 服务端在内核代握模式下，nft out_<port> 链会 DROP 内核向已接管四元组发出的
+// FIN/RST/ACK；IPv4 走 AF_PACKET 天然绕过 output 钩子，而 IPv6 与 IPv4 回退
+// 路径走 IPPROTO_RAW 会经过 output 钩子，靠这个 SO_MARK 放行自身发包。
+const flowtlsSocketMark = 0x4654
+
 // errSocketClosed 在 raw socket 已关闭后返回。
 //
 // 必须与真实发送失败区分：Close 与「收包协程仍在发纯 ACK」天然存在竞态，

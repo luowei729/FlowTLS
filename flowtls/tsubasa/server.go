@@ -110,6 +110,11 @@ func (s *Server) RemovePasswords(passwords []string) error {
 	return s.listener.RemovePasswords(passwords)
 }
 
+// TakeoverClientHello 供同端口 Masquerade 在内核完成三次握手后校验首条 ClientHello 并静默接管。
+func (s *Server) TakeoverClientHello(client netip.AddrPort, record []byte) bool {
+	return s.listener.TakeoverClientHello(client, record)
+}
+
 // Close 停止服务并关闭所有连接。
 func (s *Server) Close() error {
 	var err error

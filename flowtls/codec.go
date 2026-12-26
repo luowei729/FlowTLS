@@ -89,6 +89,9 @@ type Codec struct {
 	// 与 AEAD 密钥用**不同的 HKDF info** 派生，两者在密码学上无关：
 	// 即使抓包拿到 authID，也无法借此解开任何密文。
 	authID [AuthIDLen]byte
+	// chKey 是 ClientHello 鉴权密钥（32 字节），用于计算/校验 legacy_session_id
+	// 里的 HMAC-SHA256 标签。与 AEAD 密钥、authID 用不同 HKDF info 派生，互不相关。
+	chKey [32]byte
 	// noncePrefix 是发送侧 nonce 的 4 字节固定前缀，进程启动时随机生成。
 	// 与下面的 64 位计数器拼成 12 字节 nonce：同一密钥下计数器严格单调，
 	// nonce 永不重复。
@@ -211,6 +214,11 @@ func deriveCodec(password string) *Codec {
 	if err != nil {
 		panic("flowtls: hkdf auth id: " + err.Error())
 	}
+	chKey, err := hkdf.Key(sha256.New, []byte(password), []byte(hkdfSalt),
+		"flowtls clienthello auth v1", 32)
+	if err != nil {
+		panic("flowtls: hkdf clienthello auth key: " + err.Error())
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		panic("flowtls: aes.NewCipher: " + err.Error())
@@ -223,6 +231,7 @@ func deriveCodec(password string) *Codec {
 	}
 	c := &Codec{aead: aead}
 	copy(c.authID[:], authID)
+	copy(c.chKey[:], chKey)
 	// nonce 前缀只需一次随机，之后全部走计数器
 	c.noncePrefix = newNoncePrefix()
 	return c
@@ -237,6 +246,9 @@ func (c *Codec) IsEstablished() bool { return c.established.Load() }
 
 // AuthID 返回该用户的明文身份标识（服务端建表用）。
 func (c *Codec) AuthID() [AuthIDLen]byte { return c.authID }
+
+// ClientHelloKey 返回用于 ClientHello session_id HMAC 鉴权的 32 字节密钥。
+func (c *Codec) ClientHelloKey() [32]byte { return c.chKey }
 
 // nextNonce 取下一个发送 nonce：4 字节固定前缀 + 8 字节递增计数器（大端）。
 func (c *Codec) nextNonce() [12]byte {

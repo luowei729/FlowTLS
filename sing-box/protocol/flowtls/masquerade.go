@@ -13,6 +13,8 @@ package flowtls
 // Server: nginx 响应头 / 16KB 请求头上限 / 30s 连接超时）全部在库里。
 
 import (
+	"net/netip"
+
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 
@@ -21,11 +23,16 @@ import (
 
 // newMasquerade 把 sing-box 的配置结构搬成库结构并启动监听。
 //
+// takeover 是方案 B 的核心接管回调（来自 *tsubasa.Server.TakeoverClientHello）：
+// 内核完成三次握手后，伪装站对首条 ClientHello 做 HMAC 鉴权，命中即写入 nft
+// 动态集合并静默关闭内核 socket，由 FlowTLS Listener 无缝接管。
+//
 // 返回的 *ft.Masquerade 由调用方负责 Serve() 与 Close()。
-func newMasquerade(host string, port uint16, opts *option.FlowTLSMasqueradeOptions, logger log.ContextLogger) (*ft.Masquerade, error) {
+func newMasquerade(host string, port uint16, opts *option.FlowTLSMasqueradeOptions, takeover func(netip.AddrPort, []byte) bool, logger log.ContextLogger) (*ft.Masquerade, error) {
 	return ft.NewMasquerade(host, port, ft.MasqueradeConfig{
 		SiteDir:         opts.SiteDir,
 		CertificatePath: opts.CertificatePath,
 		KeyPath:         opts.KeyPath,
+		Takeover:        takeover,
 	}, logger)
 }

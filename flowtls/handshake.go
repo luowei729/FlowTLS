@@ -11,7 +11,10 @@ package flowtls
 //	build_server_hello      → BuildServerHello
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"net/netip"
 )
@@ -80,7 +83,73 @@ const clientHelloTarget = 512
 //
 // 另外补了 GREASE（RFC 8701）和 padding：前者是真实浏览器的固定特征，
 // 后者让长度落在真实区间内。
+// BuildClientHello 构造一个结构完整的 TLS 1.3 ClientHello（Chrome 风格，随机 session_id）。
+// 供单测与无鉴权场景使用；正式握手请使用 BuildClientHelloWithAuth。
 func BuildClientHello(sni string) []byte {
+	return buildClientHello(sni, nil, nil)
+}
+
+// BuildClientHelloWithAuth 构造带 HMAC 鉴权 session_id 的 TLS 1.3 ClientHello。
+//
+// 为什么把鉴权放在 legacy_session_id（32 字节）而不是 SYN ISN：
+//   - 中间清洗网关 / SYN-Proxy 会改写 SYN 的 ISN、TS、MSS 等 TCP 头字段，
+//     导致服务端无法在 SYN 阶段识别 FlowTLS；
+//   - TLS 1.3 middlebox compatibility 规范要求客户端发送 32 字节随机
+//     legacy_session_id，且任何中间设备都不会改写 TLS 应用层载荷；
+//   - 这里将 session_id 设为 authID[:8] || HMAC-SHA256(chKey, random)[:24]，
+//     外观与密码学真随机完全不可区分，且每次握手 random 不同，天然防重放。
+func BuildClientHelloWithAuth(sni string, authID [AuthIDLen]byte, chKey [32]byte) []byte {
+	return buildClientHello(sni, authID[:8], chKey[:])
+}
+
+// computeClientHelloTag 计算 ClientHello 鉴权标签（24 字节）。
+func computeClientHelloTag(chKey, random []byte) [24]byte {
+	mac := hmac.New(sha256.New, chKey)
+	mac.Write(random)
+	var sum [32]byte
+	mac.Sum(sum[:0])
+	var tag [24]byte
+	copy(tag[:], sum[:24])
+	return tag
+}
+
+// ParseClientHelloAuth 从一条完整的 TLS ClientHello 记录中提取 random(32B) 与
+// legacy_session_id(32B)。非标准 ClientHello 或 session_id 长度不是 32 时返回 false。
+func ParseClientHelloAuth(record []byte) (random [32]byte, sessionID [32]byte, ok bool) {
+	// TLS Record 头(5B) + Handshake 头(4B) + legacy_version(2B) + random(32B) + sid_len(1B) + sid(32B) = 76B
+	if len(record) < 76 {
+		return random, sessionID, false
+	}
+	if record[0] != RecHandshake {
+		return random, sessionID, false
+	}
+	recLen := int(binary.BigEndian.Uint16(record[3:5]))
+	if recLen < 71 || 5+recLen > len(record) {
+		return random, sessionID, false
+	}
+	// Handshake type 必须是 client_hello (0x01)
+	if record[5] != 0x01 {
+		return random, sessionID, false
+	}
+	// legacy_session_id 长度位于偏移 5+4+2+32 = 43，必须为 32
+	if record[43] != 32 {
+		return random, sessionID, false
+	}
+	copy(random[:], record[11:43])
+	copy(sessionID[:], record[44:76])
+	return random, sessionID, true
+}
+
+// VerifyClientHelloAuth 用指定凭据的 authID 与 chKey 校验 ClientHello 的 HMAC 标签。
+func VerifyClientHelloAuth(random, sessionID [32]byte, authID [AuthIDLen]byte, chKey [32]byte) bool {
+	if subtle.ConstantTimeCompare(sessionID[:8], authID[:8]) != 1 {
+		return false
+	}
+	want := computeClientHelloTag(chKey[:], random[:])
+	return subtle.ConstantTimeCompare(sessionID[8:32], want[:]) == 1
+}
+
+func buildClientHello(sni string, authPrefix, chKey []byte) []byte {
 	name := []byte(sni)
 	// 用 IP 直连时真实浏览器/curl **不发送 SNI 扩展**（RFC 6066 要求
 	// HostName 必须是域名，放 IP 属于协议违规）。
@@ -238,9 +307,17 @@ func BuildClientHello(sni string) []byte {
 	fillRandom(rnd)
 	hs = append(hs, rnd...)
 	// legacy_session_id：Chrome/Firefox 都发 32 字节，用于 middlebox 兼容。
+	// 若提供了 authPrefix(8B) 与 chKey(32B)，则写入 authPrefix || HMAC(chKey, rnd)[:24]，
+	// 供同端口伪装站在内核完成三次握手后静默识别并交接给 FlowTLS。
 	hs = append(hs, 32)
 	sid := make([]byte, 32)
-	fillRandom(sid)
+	if len(authPrefix) == 8 && len(chKey) == 32 {
+		copy(sid[:8], authPrefix)
+		tag := computeClientHelloTag(chKey, rnd)
+		copy(sid[8:32], tag[:])
+	} else {
+		fillRandom(sid)
+	}
 	hs = append(hs, sid...)
 	// cipher suites：GREASE + TLS 1.3 三个 + 常见 ECDHE 四个
 	hs = binary.BigEndian.AppendUint16(hs, 16)

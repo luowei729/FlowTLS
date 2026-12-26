@@ -122,10 +122,14 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	if _, err := ft.ParseHandshake(options.Handshake); err != nil {
 		return nil, err
 	}
-	if options.Masquerade != nil {
-		if options.Masquerade.CertificatePath == "" || options.Masquerade.KeyPath == "" {
-			return nil, E.New("flowtls: masquerade 需要 certificate_path 与 key_path（必须是真证书）")
-		}
+	// 方案 B（内核代握 + ClientHello HMAC 静默接管）必须启用内置伪装站：
+	// 三次握手由内核伪装站原生完成，首条 ClientHello 验签通过后再静默移交 FlowTLS，
+	// 彻底摆脱对 SYN ISN 标记的依赖。
+	if options.Masquerade == nil {
+		return nil, E.New("flowtls: 服务端必须配置 masquerade（含 certificate_path 与 key_path，用于内核三次握手与伪装站分流）")
+	}
+	if options.Masquerade.CertificatePath == "" || options.Masquerade.KeyPath == "" {
+		return nil, E.New("flowtls: masquerade 需要 certificate_path 与 key_path（必须是真证书）")
 	}
 
 	udpIdle := time.Duration(options.UDPSessionTimeout) * time.Second
@@ -252,10 +256,10 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	h.logger.Info("flowtls 服务端已就绪 ", srv.Addr(),
 		"（凭据 ", srv.Credentials(), " 条）; 发送路径: ", srv.SendMode())
 
-	// 伪装网站：与 Rust 一样**真 bind 内核 TCP 端口**。
-	// 伪包在 raw 表被 DROP，剩下的包才落到这个站点上。
+	// 同端口内置伪装网站（必选）：内核原生完成三次握手，首条 ClientHello 经
+	// srv.TakeoverClientHello 校验 HMAC 命中后静默移交 FlowTLS，未命中则正常展示真网站。
 	if h.opts.Masquerade != nil {
-		m, merr := newMasquerade(h.masqueradeHost(), h.opts.ListenPort, h.opts.Masquerade, h.logger)
+		m, merr := newMasquerade(h.masqueradeHost(), h.opts.ListenPort, h.opts.Masquerade, srv.TakeoverClientHello, h.logger)
 		if merr != nil {
 			_ = srv.Close()
 			return merr

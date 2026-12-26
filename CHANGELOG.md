@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## 2026-12-26 09:55 (北京时间) — 1.14.4-rev.38
+
+### 破坏性升级（方案 B）：彻底移除 SYN ISN 分流标记，改为内核代握 + ClientHello HMAC 静默接管
+
+**破坏性变更（彻底移除旧版 SYN ISN 分流与兼容，客户端与服务端需同步升级，服务端默认强制开启同端口内置伪装站）**；外层 AEAD 数据面 wire format v3 未变（`docs/interop_check.sh` 冻结向量门禁 PASS）。
+
+### 改动
+
+- **`flowtls/codec.go`、`flowtls/handshake.go`**：
+  - `Codec` 新增从密码独立派生的 32 字节 `chKey`（HKDF info `"flowtls clienthello auth v1"`）；
+  - 新增 `BuildClientHelloWithAuth` / `ParseClientHelloAuth` / `VerifyClientHelloAuth`：客户端在 TLS 1.3 `ClientHello` 的 32 字节 `legacy_session_id` 中写入 `authID[:8] || HMAC-SHA256(chKey, random)[:24]`（外观与随机值不可区分，天然防重放）。
+- **`flowtls/socket_common.go`、`flowtls/socket_linux.go`、`flowtls/rules.go`**：
+  - 给 `IPPROTO_RAW` 发送 socket（IPv6 及 IPv4 回退路径）设置 `SO_MARK = 0x4654`；
+  - 彻底移除服务端与客户端 `nft` 脚本中所有 `@th,48,16` SYN ISN 标记规则及 `csyn_*` 链：
+    - 服务端 `in_<port>` 仅对 `@ft_<port>` 集合中非 SYN 包（`tcp flags & syn == 0`）做 `update + drop`，所有新连接 SYN 直达内核伪装站原生握手，100% 免疫机房清洗网关改写 ISN/TS 与 SYN-Proxy；
+    - 服务端 `out_<port>` 对 `@ft_<port>` 集合中 `meta mark != 0x4654` 且非 SYN 包执行 `drop`，彻底拦截伪装站静默关连接时内核发出的 `FIN`/`RST`；
+    - 客户端 `Dial` 改为纯随机 ISN，并在发 SYN 前直接调用 `registerClientFlow` 预写入 `cft_*` 集合。
+- **`flowtls/masquerade.go`、`flowtls/listener.go`、`flowtls/client.go`、`flowtls/tsubasa/server.go`**：
+  - `MasqueradeConfig` 新增 `Takeover` 回调：`handle()` 先读首条 TLS Record，若 `Listener.TakeoverClientHello` 验签通过则同步写入 `ft_<port>` 并静默关闭内核 socket（绝不发 TLS Alert）；否则经 `prefixConn` 原样回放给 `tls.Server` 正常提供真网站；
+  - `Listener.handleFirstPacket` 直接以首包 `p.Ack` 衔接内核 SYN-ACK 的 `ServerSeq+1`、以 `p.TSecr` 衔接内核 `TSval`，实现与内核三次握手的 100% 序列号/时间戳连续衔接；
+  - `dropSession` 与同四元组新 SYN 到达时即时调用 `unregisterServerFlow` 清理残留集合条目。
+- **`sing-box/protocol/flowtls/{inbound.go,masquerade.go}`、`V2bX/core/flowtls/node.go`**：
+  - 服务端强制开启同端口内置伪装站并将 `srv.TakeoverClientHello` 接入 `MasqueradeConfig.Takeover`。
+- **`flowtls/takeover_test.go`、`flowtls/rules_test.go`**：
+  - 新增 ClientHello HMAC 鉴权/篡改检测、多凭据表增删查表、本地真伪装站静默接管 vs 真实浏览器 TLS 1.3 200 OK 回归单测；更新 nft 规则断言并在 `nftables v1.0.2` 实机 `nft -c` 验证通过。
+
 ## 2026-12-26 07:36 (北京时间) — 1.14.4-rev.37
 
 ### 升级：内层核心适配 `AFK-in-RL/tsubasa v312.25`

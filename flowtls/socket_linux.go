@@ -279,6 +279,8 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 				return nil, os.NewSyscallError("setsockopt IPV6_HDRINCL", err)
 			}
 			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)
+			// 打上 SO_MARK，使服务端 nft out_<port> 链放行自身发包、仅拦截内核 FIN/RST。
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, flowtlsSocketMark)
 			sendFD = fd
 		} else {
 			fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_RAW)
@@ -291,6 +293,8 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 				return nil, os.NewSyscallError("setsockopt IP_HDRINCL", err)
 			}
 			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4*1024*1024)
+			// 同 IPv6：IPv4 回退 IPPROTO_RAW 时靠 SO_MARK 与内核自身回包区分。
+			_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_MARK, flowtlsSocketMark)
 			// **不加 O_NONBLOCK**：与 Rust 一致。
 			// 非阻塞 + EAGAIN 静默丢弃会让握手包随机丢失（实测握手 851ms，
 			// 而链路 RTT 只有 73ms），因为伪 TCP 层没有任何重传。
