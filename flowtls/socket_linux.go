@@ -277,9 +277,11 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 
 				// 尝试再开一个启用 PACKET_VNET_HDR 的专用 GSO 发送 fd：
 				// 批量发送连续 TCPv4 数据包时合并为单次 sendto（最多 48 包 / 60KB），
-				// 由内核/virtio-net 驱动自动切分并硬件计算 IP/TCP 校验和；失败时静默降级回 sendFD。
+				// 由内核/virtio-net 驱动自动切分并硬件计算 IP/TCP 校验和；失败时记日志并降级回 sendFD。
 				if gfd, gerr := openAFPacketGSOFD(ifindex, qdiscBypass, bpfFilterEnabled()); gerr == nil {
 					gsoFD = gfd
+				} else {
+					logger.Warn("AF_PACKET gsoFD 开启 PACKET_VNET_HDR 失败（自动降级 sendmmsg）: ", gerr)
 				}
 			} else {
 				_ = syscall.Close(fd)
@@ -1390,8 +1392,16 @@ func setRawSockBuf(fd, optForce, optNormal, size int) {
 
 // openAFPacketGSOFD 创建并初始化带 PACKET_VNET_HDR 的专用 IPv4 AF_PACKET 发送 fd。
 func openAFPacketGSOFD(ifindex int, qdiscBypass, attachDropBPF bool) (int, error) {
-	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM, int(htons(syscall.ETH_P_IP)))
+	// 注意 Linux packet_create() 语义：创建 socket 时 protocol 必须传 0，否则内核会立刻
+	// register_prot_hook 置位 po->running=1，导致随后 setsockopt(PACKET_VNET_HDR) 返回 EBUSY。
+	// 先开启 PACKET_VNET_HDR，再在 Bind 时指定 ETH_P_IP 与 ifindex。
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM, 0)
 	if err != nil {
+		return -1, err
+	}
+	// 开启 PACKET_VNET_HDR：允许在报文前附加 10 字节 virtio_net_hdr 指示内核/网卡做 TCPv4 GSO/TSO。
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetVnetHdr, 1); err != nil {
+		_ = syscall.Close(fd)
 		return -1, err
 	}
 	sll := &syscall.SockaddrLinklayer{
@@ -1399,11 +1409,6 @@ func openAFPacketGSOFD(ifindex int, qdiscBypass, attachDropBPF bool) (int, error
 		Ifindex:  ifindex,
 	}
 	if err := syscall.Bind(fd, sll); err != nil {
-		_ = syscall.Close(fd)
-		return -1, err
-	}
-	// 开启 PACKET_VNET_HDR：允许在报文前附加 10 字节 virtio_net_hdr 指示内核/网卡做 TCPv4 GSO/TSO。
-	if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetVnetHdr, 1); err != nil {
 		_ = syscall.Close(fd)
 		return -1, err
 	}

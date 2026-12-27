@@ -10,7 +10,7 @@
 
 - **背景**：`rev.48` 的 `UDP_SEGMENT` GSO 将 `h3` 单核 ARM 服务端 `btlbw` 拉到 `74.8 MB/s`（`599 Mbps`），但 `tcptls` 仍受限于逐包 L2 帧 `sendmmsg` 与接收 fd 过滤出向包，清晨在单核 ARM 上仅跑 `22.2 MB/s`（`178 Mbps`）即打满 `83%` 的 `sy+si`。
 - **工程要点（`rev.49`）**：
-  1. 独立维护开启 `PACKET_VNET_HDR` 的 IPv4 `AF_PACKET` 专用 `gsoFD`（原 `sendFD` 继续处理握手与零散控制包），`SendBatch` 仅合并同四元组、同 Ack/Flags、`seq` 严格递增、等长（允许短尾）的纯数据包，前挂 10B `virtio_net_hdr`（`VIRTIO_NET_HDR_F_NEEDS_CSUM` + `VIRTIO_NET_HDR_GSO_TCPV4`），TCP checksum 预填不含长度的伪首部正和，由内核/网卡硬件自动切分并算校验和；遇到不支持驱动（`EINVAL`/`EIO`/`EOPNOTSUPP`/`EMSGSIZE`）自动原子降级回 `sendmmsg`；
+  1. 独立维护开启 `PACKET_VNET_HDR` 的 IPv4 `AF_PACKET` 专用 `gsoFD`（原 `sendFD` 继续处理握手与零散控制包）：**`socket(AF_PACKET, SOCK_DGRAM, 0)` 时 `protocol` 必须先传 0，先 `setsockopt(PACKET_VNET_HDR)` 再 `Bind(ETH_P_IP)`**（否则 `packet_create`/`bind` 后内核 `po->running=1` 会使 `PACKET_VNET_HDR` 返回 `EBUSY`，见 `rev.50` 修复）；`SendBatch` 仅合并同四元组、同 Ack/Flags、`seq` 严格递增、等长（允许短尾）的纯数据包，前挂 10B `virtio_net_hdr`（`VIRTIO_NET_HDR_F_NEEDS_CSUM` + `VIRTIO_NET_HDR_GSO_TCPV4`），TCP checksum 预填不含长度的伪首部正和，由内核/网卡硬件自动切分并算校验和；遇到不支持驱动（`EINVAL`/`EIO`/`EOPNOTSUPP`/`EMSGSIZE`）自动原子降级回 `sendmmsg`；
   2. `recvFD`/`sendFD`/`gsoFD` 开启 `PACKET_IGNORE_OUTGOING`（Linux 4.20+，值 23），跳过本机出向包以降低 `si` 软中断；
   3. 同步改用 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 突破路由器 `208KB` 截断。
 

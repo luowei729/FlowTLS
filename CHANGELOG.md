@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 2026-12-27 08:15 (北京时间) — 1.14.4-rev.50
+
+### 修复：`AF_PACKET` `PACKET_VNET_HDR` 开启顺序修复，使 `tcptls` TCPv4 GSO/TSO (`+tso`) 真正生效
+
+- **[flowtls/socket_linux.go](file:///root/FlowTLS/flowtls/socket_linux.go)**：
+  - 修复 `openAFPacketGSOFD` 初始化顺序：创建 `AF_PACKET/SOCK_DGRAM` 时 `protocol` 先传 `0`，在 `Bind()` 之前调用 `setsockopt(SOL_PACKET, PACKET_VNET_HDR, 1)`，随后再 `Bind(ifindex, ETH_P_IP)`，消除此前 `Bind` 后 `po->running=1` 返回 `EBUSY` 导致 `+tso` 未启用的问题，并补充失败时的 Warn 日志。
+
 ## 2026-12-27 08:08 (北京时间) — 1.14.4-rev.49
 
 ### 性能突破：`tcptls` (FakeTCP) 补齐三重 Linux 内核加速（`PACKET_VNET_HDR` TCPv4 GSO/TSO + `PACKET_IGNORE_OUTGOING` + 强制 8MB 缓冲）
