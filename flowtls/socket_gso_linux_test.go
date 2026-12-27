@@ -5,7 +5,10 @@ package flowtls
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"net/netip"
+	"os"
+	"syscall"
 	"testing"
 	"unsafe"
 )
@@ -54,18 +57,26 @@ func TestTCPv4GSOCoalescePacket(t *testing.T) {
 		t.Fatalf("扫描参数异常: hdrLen=%d segSize=%d totalPay=%d", hdrLen, segSize, totalPay)
 	}
 
-	gso := buildTCPv4GSOPacket(nil, pkts[:end], hdrLen, segSize, totalPay)
-	if len(gso) != virtioNetHdrLen+52+4000 {
-		t.Fatalf("GSO 报文长度异常: got %d, want %d", len(gso), virtioNetHdrLen+52+4000)
+	dstMAC := [6]byte{0x02, 0x00, 0x17, 0x01, 0x02, 0x03}
+	srcMAC := [6]byte{0x02, 0x00, 0x17, 0x04, 0x05, 0x06}
+	gso := buildTCPv4GSOPacket(nil, dstMAC, srcMAC, pkts[:end], hdrLen, segSize, totalPay)
+	if len(gso) != virtioNetHdrLen+ethHdrLen+52+4000 {
+		t.Fatalf("GSO 报文长度异常: got %d, want %d", len(gso), virtioNetHdrLen+ethHdrLen+52+4000)
 	}
 
 	vh := (*virtioNetHdr)(unsafe.Pointer(&gso[0]))
 	if vh.Flags != virtioNetHdrFNeedsCsum || vh.GSOType != virtioNetHdrGSOTCPv4 ||
-		vh.HdrLen != 52 || vh.GSOSize != 1200 || vh.CsumStart != 20 || vh.CsumOffset != 16 {
+		vh.HdrLen != ethHdrLen+52 || vh.GSOSize != 1200 || vh.CsumStart != ethHdrLen+20 || vh.CsumOffset != 16 {
 		t.Fatalf("virtio_net_hdr 字段不符: %+v", *vh)
 	}
 
-	ipHdr := gso[virtioNetHdrLen : virtioNetHdrLen+20]
+	eth := gso[virtioNetHdrLen : virtioNetHdrLen+ethHdrLen]
+	if !bytes.Equal(eth[0:6], dstMAC[:]) || !bytes.Equal(eth[6:12], srcMAC[:]) || eth[12] != 0x08 || eth[13] != 0x00 {
+		t.Fatalf("以太网头不符: %x", eth)
+	}
+
+	ipOff := virtioNetHdrLen + ethHdrLen
+	ipHdr := gso[ipOff : ipOff+20]
 	if got := binary.BigEndian.Uint16(ipHdr[2:4]); got != 52+4000 {
 		t.Fatalf("IPv4 TotalLength 错误: got %d, want %d", got, 52+4000)
 	}
@@ -74,7 +85,7 @@ func TestTCPv4GSOCoalescePacket(t *testing.T) {
 	}
 
 	// 验证载荷拼接顺序：A*1200 + B*1200 + C*1200 + D*400
-	pay := gso[virtioNetHdrLen+52:]
+	pay := gso[ipOff+52:]
 	if pay[0] != 'A' || pay[1199] != 'A' || pay[1200] != 'B' || pay[2400] != 'C' || pay[3600] != 'D' || pay[3999] != 'D' {
 		t.Fatalf("GSO 载荷拼接顺序错误")
 	}
@@ -84,4 +95,20 @@ func TestTCPv4GSOCoalescePacket(t *testing.T) {
 	if end2 != 5 {
 		t.Fatalf("seq 跳变包被误合并: end2=%d, want 5", end2)
 	}
+}
+
+// TestOpenAFPacketGSOFD 在有 root 权限的 Linux 环境验证 SOCK_RAW + PACKET_VNET_HDR 能真实开启。
+func TestOpenAFPacketGSOFD(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("需要 root 权限验证 AF_PACKET PACKET_VNET_HDR")
+	}
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skipf("无 lo 网卡: %v", err)
+	}
+	fd, err := openAFPacketGSOFD(lo.Index, false, true)
+	if err != nil {
+		t.Fatalf("openAFPacketGSOFD(lo) 失败: %v", err)
+	}
+	_ = syscall.Close(fd)
 }

@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 2026-12-27 08:18 (北京时间) — 1.14.4-rev.51
+
+### 修复：`AF_PACKET` `PACKET_VNET_HDR` 改用 `SOCK_RAW` + 14 字节以太网头，使 `tcptls` `+tso` 在 Linux 内核真正生效
+
+- **[flowtls/socket_linux.go](file:///root/FlowTLS/flowtls/socket_linux.go)**：
+  - Linux 内核 `packet_setsockopt(PACKET_VNET_HDR)` 仅支持 `SOCK_RAW`（`SOCK_DGRAM` 返回 `EINVAL`）；将 `openAFPacketGSOFD` 改为 `AF_PACKET/SOCK_RAW` 并在 `virtio_net_hdr` 后补齐 14 字节以太网头（`nextHopMAC + srcMAC + 0x0800`，`HdrLen += 14`，`CsumStart = 34`）；
+- **[flowtls/socket_gso_linux_test.go](file:///root/FlowTLS/flowtls/socket_gso_linux_test.go)**：新增真内核单测 `TestOpenAFPacketGSOFD` 断言 `SOCK_RAW + PACKET_VNET_HDR` 开启成功。
+
 ## 2026-12-27 08:15 (北京时间) — 1.14.4-rev.50
 
 ### 修复：`AF_PACKET` `PACKET_VNET_HDR` 开启顺序修复，使 `tcptls` TCPv4 GSO/TSO (`+tso`) 真正生效

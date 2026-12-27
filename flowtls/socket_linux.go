@@ -127,8 +127,10 @@ type rawSocket struct {
 	// AF_PACKET/SOCK_DGRAM 只让内核帮我们加以太网头，**但内核不会替我们做 ARP**：
 	// 不给目的 MAC 就会发成全零地址，包在网关直接被丢。
 	nextHopMAC [6]byte
-	recvMu     sync.RWMutex
-	recvFD     int
+	// srcMAC 是本机出口网卡的 MAC，供 SOCK_RAW + PACKET_VNET_HDR 构造 14 字节以太网头使用。
+	srcMAC [6]byte
+	recvMu sync.RWMutex
+	recvFD int
 	// localIP 是本机出口 IP，构造 IP 头时作为源地址
 	localIP netip.Addr
 	// closed 保证 Close 幂等（Go 没有析构函数，Close 可能被多条路径调用）。
@@ -229,6 +231,7 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 
 	sendFD := -1
 	gsoFD := -1
+	var srcMAC [6]byte
 	sendIsPacket := false
 	// qdiscBypass 仅用于向启动日志如实报告实际生效的设置。
 	qdiscBypass := false
@@ -275,13 +278,16 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 				sendFD = fd
 				sendIsPacket = true
 
-				// 尝试再开一个启用 PACKET_VNET_HDR 的专用 GSO 发送 fd：
+				// 尝试再开一个启用 PACKET_VNET_HDR 的专用 SOCK_RAW GSO 发送 fd：
 				// 批量发送连续 TCPv4 数据包时合并为单次 sendto（最多 48 包 / 60KB），
 				// 由内核/virtio-net 驱动自动切分并硬件计算 IP/TCP 校验和；失败时记日志并降级回 sendFD。
-				if gfd, gerr := openAFPacketGSOFD(ifindex, qdiscBypass, bpfFilterEnabled()); gerr == nil {
-					gsoFD = gfd
-				} else {
-					logger.Warn("AF_PACKET gsoFD 开启 PACKET_VNET_HDR 失败（自动降级 sendmmsg）: ", gerr)
+				if ifi, ierr := net.InterfaceByIndex(ifindex); ierr == nil && len(ifi.HardwareAddr) >= 6 {
+					copy(srcMAC[:], ifi.HardwareAddr[:6])
+					if gfd, gerr := openAFPacketGSOFD(ifindex, qdiscBypass, bpfFilterEnabled()); gerr == nil {
+						gsoFD = gfd
+					} else {
+						logger.Warn("AF_PACKET gsoFD 开启 PACKET_VNET_HDR 失败（自动降级 sendmmsg）: ", gerr)
+					}
 				}
 			} else {
 				_ = syscall.Close(fd)
@@ -387,6 +393,7 @@ func newRawSocket(dst netip.Addr, local netip.Addr, logger Logger, wantAFPacket 
 		isV6:         isV6,
 		ifindex:      ifindex,
 		nextHopMAC:   nextHop,
+		srcMAC:       srcMAC,
 		recvFD:       recvFD,
 		localIP:      localIP,
 		// logger 已在函数开头归一，这里直接复用。
@@ -1390,16 +1397,17 @@ func setRawSockBuf(fd, optForce, optNormal, size int) {
 	}
 }
 
-// openAFPacketGSOFD 创建并初始化带 PACKET_VNET_HDR 的专用 IPv4 AF_PACKET 发送 fd。
+// openAFPacketGSOFD 创建并初始化带 PACKET_VNET_HDR 的专用 IPv4 AF_PACKET(SOCK_RAW) 发送 fd。
 func openAFPacketGSOFD(ifindex int, qdiscBypass, attachDropBPF bool) (int, error) {
-	// 注意 Linux packet_create() 语义：创建 socket 时 protocol 必须传 0，否则内核会立刻
-	// register_prot_hook 置位 po->running=1，导致随后 setsockopt(PACKET_VNET_HDR) 返回 EBUSY。
-	// 先开启 PACKET_VNET_HDR，再在 Bind 时指定 ETH_P_IP 与 ifindex。
-	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM, 0)
+	// 注意 Linux net/packet/af_packet.c 两条硬约束：
+	//   1. PACKET_VNET_HDR 仅允许 SOCK_RAW（SOCK_DGRAM 返回 EINVAL）；
+	//   2. socket() 时 protocol 必须传 0，先 setsockopt(PACKET_VNET_HDR) 再 Bind，
+	//      否则内核 packet_create() 会立刻置位 po->running=1 导致返回 EBUSY。
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, 0)
 	if err != nil {
 		return -1, err
 	}
-	// 开启 PACKET_VNET_HDR：允许在报文前附加 10 字节 virtio_net_hdr 指示内核/网卡做 TCPv4 GSO/TSO。
+	// 开启 PACKET_VNET_HDR：允许在以太网帧前附加 10 字节 virtio_net_hdr 指示内核/网卡做 TCPv4 GSO/TSO。
 	if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetVnetHdr, 1); err != nil {
 		_ = syscall.Close(fd)
 		return -1, err
@@ -1436,10 +1444,12 @@ type virtioNetHdr struct {
 	CsumOffset uint16
 }
 
+const ethHdrLen = 14
+
 // tcpGSOBufPool 复用 64KB 连续拼接缓冲，消除 TCPv4 GSO 发送热路径堆分配。
 var tcpGSOBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, virtioNetHdrLen+tcpGSOMaxPayload+2048)
+		b := make([]byte, virtioNetHdrLen+ethHdrLen+tcpGSOMaxPayload+2048)
 		return &b
 	},
 }
@@ -1518,38 +1528,46 @@ func scanTCPv4GSOChunk(pkts [][]byte, start int) (end, hdrLen, segSize, totalPay
 	return end, hdrLen, segSize, totalPay
 }
 
-// buildTCPv4GSOPacket 将连续的 IPv4/TCP 数据包切片合并为一个带 10 字节 virtio_net_hdr 的大包。
-func buildTCPv4GSOPacket(dst []byte, chunk [][]byte, hdrLen, segSize, totalPay int) []byte {
-	totalLen := virtioNetHdrLen + hdrLen + totalPay
+// buildTCPv4GSOPacket 将连续的 IPv4/TCP 数据包切片合并为一个带 10 字节 virtio_net_hdr
+// 和 14 字节以太网头的 SOCK_RAW 大包。
+func buildTCPv4GSOPacket(dst []byte, dstMAC, srcMAC [6]byte, chunk [][]byte, hdrLen, segSize, totalPay int) []byte {
+	totalLen := virtioNetHdrLen + ethHdrLen + hdrLen + totalPay
 	if cap(dst) < totalLen {
 		dst = make([]byte, totalLen)
 	} else {
 		dst = dst[:totalLen]
 	}
-	// 1. 写入 10 字节 virtio_net_hdr（主机字节序）
+	// 1. 写入 10 字节 virtio_net_hdr（主机字节序，SOCK_RAW 偏移包含 14 字节以太网头）
 	vh := (*virtioNetHdr)(unsafe.Pointer(&dst[0]))
 	*vh = virtioNetHdr{
 		Flags:      virtioNetHdrFNeedsCsum,
 		GSOType:    virtioNetHdrGSOTCPv4,
-		HdrLen:     uint16(hdrLen),
+		HdrLen:     uint16(ethHdrLen + hdrLen),
 		GSOSize:    uint16(segSize),
-		CsumStart:  20,
+		CsumStart:  ethHdrLen + 20,
 		CsumOffset: 16,
 	}
-	// 2. 复制首包 IPv4+TCP 头，并顺次拼接所有分段载荷
-	copy(dst[virtioNetHdrLen:virtioNetHdrLen+hdrLen], chunk[0][:hdrLen])
-	off := virtioNetHdrLen + hdrLen
+	// 2. 写入 14 字节以太网头（dstMAC + srcMAC + EtherType IPv4 0x0800）
+	eth := dst[virtioNetHdrLen : virtioNetHdrLen+ethHdrLen]
+	copy(eth[0:6], dstMAC[:])
+	copy(eth[6:12], srcMAC[:])
+	eth[12], eth[13] = 0x08, 0x00
+
+	// 3. 复制首包 IPv4+TCP 头，并顺次拼接所有分段载荷
+	ipOff := virtioNetHdrLen + ethHdrLen
+	copy(dst[ipOff:ipOff+hdrLen], chunk[0][:hdrLen])
+	off := ipOff + hdrLen
 	for _, p := range chunk {
 		n := copy(dst[off:], p[hdrLen:])
 		off += n
 	}
-	// 3. 更新 IPv4 TotalLength 与头校验和，TCP Checksum 置为不含长度的伪首部正和（CHECKSUM_PARTIAL）
-	ipHdr := dst[virtioNetHdrLen : virtioNetHdrLen+20]
+	// 4. 更新 IPv4 TotalLength 与头校验和，TCP Checksum 置为不含长度的伪首部正和（CHECKSUM_PARTIAL）
+	ipHdr := dst[ipOff : ipOff+20]
 	binary.BigEndian.PutUint16(ipHdr[2:4], uint16(hdrLen+totalPay))
 	ipHdr[10], ipHdr[11] = 0, 0
 	binary.BigEndian.PutUint16(ipHdr[10:12], fold(sum16(ipHdr)))
 	tcpCsum := tcpPseudoHeaderPartialSum(ipHdr[12:16], ipHdr[16:20])
-	binary.BigEndian.PutUint16(dst[virtioNetHdrLen+20+16:virtioNetHdrLen+20+18], tcpCsum)
+	binary.BigEndian.PutUint16(dst[ipOff+20+16:ipOff+20+18], tcpCsum)
 	return dst
 }
 
@@ -1563,7 +1581,7 @@ func (s *rawSocket) sendBatchGSOLocked(pkts [][]byte, dst netip.Addr) (int, erro
 		end, hdrLen, segSize, totalPay := scanTCPv4GSOChunk(pkts, i)
 		if end-i >= 2 {
 			bp := tcpGSOBufPool.Get().(*[]byte)
-			gsoPkt := buildTCPv4GSOPacket(*bp, pkts[i:end], hdrLen, segSize, totalPay)
+			gsoPkt := buildTCPv4GSOPacket(*bp, s.nextHopMAC, s.srcMAC, pkts[i:end], hdrLen, segSize, totalPay)
 			var err error
 			for {
 				err = syscall.Sendto(s.gsoFD, gsoPkt, 0, sa)
