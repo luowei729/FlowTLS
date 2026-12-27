@@ -10,6 +10,7 @@
 - 每次更改变动要按照格式中文写入项目对应根目录下的DEVTIPS.md CHANGELOG.md DEPLOY_CREDENTIALS.md PROJECT_PLAN.md 和其他所有md文档，记录写入北京时间和日期，方便后期再开发修改的时候快速定位问题
 - ssh命令已经加入免密了，不需要输入密码，输入明文密码的命令会被拦截导致对话中断，如果发现没免密告诉用户添加命令要求添加
 - 写完代码必须自己先审查一遍,排除bug
+- 6./root/FlowTLS /root/v2board /root/V2bX /root/LkzBox /root/FlowTLS/passwall-flowtls-patchpackage 是一套依赖项目组 修改要做各个项目的匹配 
 
 ## 项目是什么
 

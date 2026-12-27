@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 2026-12-27 12:55 (北京时间) — 多项目联动：LkzBox 全平台客户端与 v2board UA 匹配
+
+- **联动 `/root/LkzBox`（v2.0.0）**：基于本仓库 `sing-box 1.14.4-rev.53` 重构为 Flutter + Go (`core-go`) 全平台客户端（Windows / macOS / Linux / Android / Android TV / HarmonyOS 7），统一注册 `with_flowtls`（三模 `tcptls`/`h3`/`udp`）与 `hysteria` (Hy1)，对接 `luowei729/LkzBox` 自动更新；
+- **联动 `/root/v2board`**（`app/Http/Controllers/V1/Client/ClientController.php`）：新增 `lkzbox` UA 识别（直出新版 `Singbox` 订阅，含 `flowtls` 三模与 `hysteria` Hy1），并修复 `sing-box` 版本比较逻辑为 `version_compare`。
+
 ## 2026-12-27 12:20 (北京时间) — 1.14.4-rev.53
 
 ### 新特性：`h3` / `udp` 完整支持全平台 TUN VPN 防回环 + `detour` 链式代理 + 新增 macOS/FreeBSD 官方预编译发布
