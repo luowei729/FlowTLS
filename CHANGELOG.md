@@ -1,5 +1,17 @@
 # CHANGELOG
 
+## 2026-12-27 12:20 (北京时间) — 1.14.4-rev.53
+
+### 新特性：`h3` / `udp` 完整支持全平台 TUN VPN 防回环 + `detour` 链式代理 + 新增 macOS/FreeBSD 官方预编译发布
+
+- **[flowtls/config.go](file:///root/FlowTLS/flowtls/config.go)**、[flowtls/session.go](file:///root/FlowTLS/flowtls/session.go)、[flowtls/h3.go](file:///root/FlowTLS/flowtls/h3.go)：
+  - `ClientConfig` 新增可选 `ListenUDP` 回调，允许上层注入自定义 UDP `net.PacketConn`；
+  - `Session` 新增 `h3Connected`（区分已 `DialUDP` 连接态与 `ListenPacket` 未连接态）与 `h3PktConn`（兼容 `detour` 链式代理封装），直连 TUN 场景下底层 `*net.UDPConn` 依然 100% 享受 8MB 缓冲 + Linux `UDP_SEGMENT` GSO + `recvmmsg` 满速路径，`Close()` 同步释放零泄漏；
+- **[sing-box/protocol/flowtls/outbound.go](file:///root/FlowTLS/sing-box/protocol/flowtls/outbound.go)**：
+  - `NewOutbound` 接入 `dialer.NewWithOptions`，并在 `h3` / `udp` 拨号时注入 `o.dialer.ListenPacket`：自动支持 Linux `SO_BINDTODEVICE`/`routing_mark`、macOS/iOS `IP_BOUND_IF`、Windows `IP_UNICAST_IF`、Android `protect(fd)` 等全平台 TUN VPN 防回环机制以及 `detour` 链式代理；
+- **[flowtls/h3_test.go](file:///root/FlowTLS/flowtls/h3_test.go)**：新增 `TestH3AndUDPWithCustomListenUDP` 回归验证自定义未连接 `PacketConn` 下的双向批量收发；
+- **[.github/workflows/build.yml](file:///root/FlowTLS/.github/workflows/build.yml)**：全平台发布矩阵新增 **`darwin/arm64`**（Apple Silicon macOS）、**`darwin/amd64`**（Intel macOS）与 **`freebsd/amd64`** 预编译产物。
+
 ## 2026-12-27 08:56 (北京时间) — 1.14.4-rev.52
 
 ### 紧急修复：`h3` / `udp` 客户端上传批量发送（UDP GSO）报错 `invalid AddrPort` 导致上传卡死

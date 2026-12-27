@@ -310,3 +310,86 @@ func TestH3AndUDPBatchedTransfer(t *testing.T) {
 		_ = srv.Close()
 	}
 }
+
+// TestH3AndUDPWithCustomListenUDP 验证通过 ClientConfig.ListenUDP 注入未连接 UDP PacketConn
+// （对应 sing-box 全平台 TUN 防回环与 detour 场景）时，h3 与 udp 模式的握手及双向批量收发正确性。
+func TestH3AndUDPWithCustomListenUDP(t *testing.T) {
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(probe.LocalAddr().(*net.UDPAddr).Port)
+	_ = probe.Close()
+
+	ln, err := NewListener(ServerConfig{
+		Listen:    netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
+		Password:  "tun-dialer-secret",
+		Transport: TransportH3,
+	}, ListenerOptions{})
+	if err != nil {
+		t.Fatalf("NewListener 失败: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, mode := range []string{TransportH3, TransportUDP} {
+		cli, err := Dial(ctx, ClientConfig{
+			Server:    netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
+			Password:  "tun-dialer-secret",
+			SNI:       "tun.example.com",
+			Transport: mode,
+			ListenUDP: func(ctx context.Context, server netip.AddrPort) (net.PacketConn, error) {
+				// 模拟 sing-box N.Dialer.ListenPacket 返回未连接 *net.UDPConn
+				return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+			},
+		})
+		if err != nil {
+			t.Fatalf("Dial(%s, ListenUDP) 失败: %v", mode, err)
+		}
+		if mode == TransportUDP {
+			if _, err := cli.WriteTo([]byte("tun-init"), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		srv, err := ln.Accept(ctx)
+		if err != nil {
+			t.Fatalf("Accept(%s) 失败: %v", mode, err)
+		}
+		if mode == TransportUDP {
+			if _, err := srv.ReadPacket(); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 客户端批量上行 16 包
+		batch := make([][]byte, 16)
+		for i := range batch {
+			b := make([]byte, 400)
+			b[0] = byte(i)
+			batch[i] = b
+		}
+		if err := cli.WriteBatch(batch); err != nil {
+			t.Fatalf("cli.WriteBatch(%s) 失败: %v", mode, err)
+		}
+		_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for i := 0; i < len(batch); i++ {
+			if _, err := srv.ReadPacket(); err != nil {
+				t.Fatalf("srv.ReadPacket(%s) 第 %d 包失败: %v", mode, i, err)
+			}
+		}
+		// 服务端批量下行 16 包
+		if err := srv.WriteBatch(batch); err != nil {
+			t.Fatalf("srv.WriteBatch(%s) 失败: %v", mode, err)
+		}
+		_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for i := 0; i < len(batch); i++ {
+			if _, err := cli.ReadPacket(); err != nil {
+				t.Fatalf("cli.ReadPacket(%s) 第 %d 包失败: %v", mode, i, err)
+			}
+		}
+		_ = cli.Close()
+		_ = srv.Close()
+	}
+}

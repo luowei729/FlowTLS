@@ -65,14 +65,17 @@ func RxQueueCapacity() int { return rxQueueDepth * minQUICPayload }
 type Session struct {
 	raw   *rawSocket
 	codec *Codec
-	// H3 / UDP 伪装模式字段：仅在 h3Mode=true 时启用，零特权走标准 UDPConn。
+	// H3 / UDP 伪装模式字段：仅在 h3Mode=true 时启用，零特权走标准 UDPConn 或自定义 PacketConn（TUN/detour）。
 	// h3RawUDP=false 表示 RFC 9001 QUIC/HTTP3 伪装；h3RawUDP=true 表示纯随机无 QUIC 特征加密 UDP。
-	h3Mode   bool
-	h3RawUDP bool
-	h3Conn   *net.UDPConn
-	h3DCID   [h3DCIDLen]byte
-	h3SCID   [h3SCIDLen]byte
-	h3Peer   atomic.Pointer[netip.AddrPort]
+	// h3Connected=true 表示 h3Conn 为已 DialUDP 的连接态 socket（无需传目的地址）；false 表示未连接态（ListenPacket/服务端共享）。
+	h3Mode      bool
+	h3RawUDP    bool
+	h3Connected bool
+	h3Conn      *net.UDPConn
+	h3PktConn   net.PacketConn
+	h3DCID      [h3DCIDLen]byte
+	h3SCID      [h3SCIDLen]byte
+	h3Peer      atomic.Pointer[netip.AddrPort]
 	// logger 是诊断日志出口，恒非 nil（构造时经 loggerOr 归一）。
 	//
 	// 它来自 ClientConfig/ServerConfig.Logger，也就是 sing-box 的 logger，
@@ -1023,9 +1026,14 @@ func (s *Session) Close() error {
 			s.closed.Store(true)
 			s.readDeadline.stop()
 			close(s.closeCh)
-			// 客户端独占 h3Conn，必须关闭；服务端共享 Listener 的 h3Conn，绝不在这里关。
-			if s.ownsRaw && s.h3Conn != nil {
-				_ = s.h3Conn.Close()
+			// 客户端独占 h3Conn/h3PktConn，必须关闭；服务端共享 Listener 的 h3Conn，绝不在这里关。
+			if s.ownsRaw {
+				if s.h3Conn != nil {
+					_ = s.h3Conn.Close()
+				}
+				if s.h3PktConn != nil {
+					_ = s.h3PktConn.Close()
+				}
 			}
 			return
 		}

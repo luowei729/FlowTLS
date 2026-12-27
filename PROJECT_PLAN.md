@@ -1170,6 +1170,8 @@ curl -k https://<server>:8443/
   - `flowtls/socket_linux.go` 新增独立 `SOCK_RAW + PACKET_VNET_HDR` TCPv4 GSO/TSO 发送 fd（`gsoFD`，`protocol=0` 先开 `PACKET_VNET_HDR` 再 `Bind`，补齐 14B 以太网头，最多合并 48 包 / 60KB 交由内核/网卡切分并硬件算校验和，不支持自动降级 `sendmmsg`）、`PACKET_IGNORE_OUTGOING` 跳过本机出向包降低 `si` 软中断、以及 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 强制 8MB 缓冲。
 - **rev.52（2026-12-27，修复 `h3`/`udp` 客户端批量上传 `invalid AddrPort` 卡死）**：
   - `flowtls/h3_linux.go` 对已连接 UDP socket（`connected=true`）改调 `conn.WriteMsgUDP(buf, oob, nil)` 并将 `EMSGSIZE` 纳入 GSO 降级防线，`h3_test.go` 补齐客户端 64 包批量上传回归单测。
+- **rev.53（2026-12-27，`h3`/`udp` 全平台 TUN VPN 防回环 + `detour` + macOS/FreeBSD 全平台发布）**：
+  - `ClientConfig` 新增 `ListenUDP` 回调，`sing-box` 出站接入 `dialer.NewWithOptions` 注入 `o.dialer.ListenPacket`（支持全平台 TUN 防回环、Android `protect(fd)` 与 `detour`），直连 TUN 仍走 `*net.UDPConn` 全速路径；CI 发行矩阵新增 `darwin/arm64`、`darwin/amd64`、`freebsd/amd64`。
 
 ### 已验证但未部署的兼容方案
 

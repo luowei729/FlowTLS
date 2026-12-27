@@ -6,6 +6,10 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 212. `h3` / `udp` 模式接入 `sing-box` `N.Dialer.ListenPacket` 以支持全平台 TUN VPN 防回环与 `detour`（2026-12-27 12:20 北京时间）
+
+- **设计要点（`rev.53`）**：此前 `dialH3` 直接调用 Go 标准库 `net.DialUDP`，绕过了 `sing-box` 的 `InterfaceFinder` / `Control`（Linux `SO_BINDTODEVICE`/`routing_mark`、macOS/iOS `IP_BOUND_IF`、Windows `IP_UNICAST_IF`、Android `protect(fd)`）与 `detour`；在 `ClientConfig` 新增 `ListenUDP` 回调并由 `sing-box/protocol/flowtls/outbound.go` 注入 `o.dialer.ListenPacket` 后，直连 TUN 场景底层仍断言还原为 `*net.UDPConn`（标记 `h3Connected=false`），保留全部 Linux GSO/recvmmsg/8MB 缓冲加速，而 `detour` 包装的 `net.PacketConn` 自动走通用 `WriteTo`/`ReadFrom`。同时 `.github/workflows/build.yml` 新增 `darwin/arm64`、`darwin/amd64`、`freebsd/amd64` 正式发行产物。
+
 ## 211. Go `WriteMsgUDPAddrPort` 对已连接 UDP socket 不接受空 `AddrPort{}`，客户端 GSO 必须调 `WriteMsgUDP(..., nil)`（2026-12-27 08:56 北京时间）
 
 - **踩坑现象**：`rev.48~51` 的 `h3` / `udp` 模式在 Speedtest 下行跑出 `403 Mbps`（服务端 `btlbw=78.8 MB/s`），但一进入上传阶段立刻卡死 `0.00 Mbps` 并导致整条隧道失联，客户端报错 `write udp4 ...->invalid AddrPort: address invalid IP: non-IPv4 address`。

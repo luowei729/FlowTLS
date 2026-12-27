@@ -30,6 +30,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/dialer"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -69,6 +70,7 @@ type Outbound struct {
 	ctx    context.Context
 	logger log.ContextLogger
 	opts   option.FlowTLSOutboundOptions
+	dialer N.Dialer
 
 	// mu 保护 client 的懒加载、断线重建、关闭状态与在途拨号取消。
 	mu         sync.Mutex
@@ -135,12 +137,22 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		}
 	}
 
+	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
+		Context:        ctx,
+		Options:        options.DialerOptions,
+		RemoteIsDomain: options.ServerIsDomain(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	return &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(
 			C.TypeFlowTLS, tag, networkList, options.DialerOptions),
 		ctx:    ctx,
 		logger: logger,
 		opts:   options,
+		dialer: outboundDialer,
 	}, nil
 }
 
@@ -278,6 +290,16 @@ func (o *Outbound) connect(ctx context.Context) (*fttsubasa.Client, error) {
 			" mode=", s.Mode, " knee=", s.Knee)
 	}
 
+	// h3 / udp 模式通过 sing-box 的 N.Dialer 创建 UDP PacketConn：
+	// 全平台 TUN VPN 场景下自动绑定物理网卡 / 打 routing_mark / 调用 Android protect(fd) 防止回环，
+	// 同时天然支持 detour 链式代理。
+	var listenUDP func(ctx context.Context, srv netip.AddrPort) (net.PacketConn, error)
+	if (transport == ft.TransportH3 || transport == ft.TransportUDP) && o.dialer != nil {
+		listenUDP = func(ctx context.Context, srv netip.AddrPort) (net.PacketConn, error) {
+			return o.dialer.ListenPacket(ctx, M.SocksaddrFromNetIP(srv))
+		}
+	}
+
 	c, err := fttsubasa.NewClient(ctx, fttsubasa.ClientOptions{
 		FlowTLS: ft.ClientConfig{
 			Server:     server,
@@ -287,6 +309,7 @@ func (o *Outbound) connect(ctx context.Context) (*fttsubasa.Client, error) {
 			ISNMark:    o.opts.ISNMark,
 			Handshake:  handshake,
 			Transport:  transport,
+			ListenUDP:  listenUDP,
 			// 防火墙规则由 flowtls 库强制写入（没有开关）：SYN-ACK 一回，
 			// 内核就会发现没有对应 socket 并回 RST，中间设备会立即拆掉 NAT 映射。
 			// 注入 sing-box logger：传输层日志全部由 `log.level` 控制。

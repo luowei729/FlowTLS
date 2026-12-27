@@ -151,9 +151,10 @@ jobs:
       # 一个平台失败不取消其他平台：arm 挂了也该看到 amd64 能不能出。
       fail-fast: false
       matrix:
-        # Linux 是主力发行目标（AF_PACKET + iptables）。
-        # Windows 走 WinDivert 驱动，只支持 amd64/386（驱动资产只有这两份）。
-        # macOS / FreeBSD 不发行：没有等价的包拦截能力，能编译但跑不起来。
+        # 全平台发行目标：
+        #   - Linux 全架构：支持 tcptls (AF_PACKET + nftables) 与 h3 / udp (零特权 + UDP GSO)；
+        #   - Windows amd64：支持 tcptls (WinDivert) 与 h3 / udp (零特权、免驱动)；
+        #   - macOS (darwin/arm64, darwin/amd64) 与 FreeBSD (freebsd/amd64)：原生支持 h3 / udp + 全平台 TUN。
         include:
           # **只有 windows/amd64**。windows/386 编不出来，原因在上游：
           # DEFAULT_BUILD_TAGS_WINDOWS 含 with_naive_outbound，它依赖
@@ -162,6 +163,9 @@ jobs:
           # 我们自己的 flowtls 模块是支持 386 的（WinDivert32.sys 也在），
           # 一旦上游补齐 386 就可以直接加回来。
           - { goos: windows, goarch: amd64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: darwin, goarch: amd64 }
+          - { goos: freebsd, goarch: amd64 }
           - { goos: linux, goarch: amd64 }
           - { goos: linux, goarch: arm64 }
           - { goos: linux, goarch: arm, goarm: "5", suffix: "v5" }

@@ -120,24 +120,50 @@ func dialH3(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		return nil, err
 	}
 
-	raddr := net.UDPAddrFromAddrPort(cfg.Server)
-	var laddr *net.UDPAddr
-	if cfg.SourcePort != 0 {
-		laddr = &net.UDPAddr{Port: int(cfg.SourcePort)}
-	}
-	network := "udp4"
-	if cfg.Server.Addr().Unmap().Is6() {
-		network = "udp6"
-	}
-	conn, err := net.DialUDP(network, laddr, raddr)
-	if err != nil {
-		return nil, fmt.Errorf("flowtls(%s): 连接 UDP 失败: %w", cfg.Transport, err)
-	}
-	setUDPSocketBuffers(conn, h3UDPSockBufSize)
-
-	localAP := netip.AddrPort{}
-	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok {
-		localAP = la.AddrPort()
+	var (
+		conn      *net.UDPConn
+		pktConn   net.PacketConn
+		connected bool
+		localAP   netip.AddrPort
+	)
+	if cfg.ListenUDP != nil {
+		// 优先使用上层（如 sing-box N.Dialer）创建的 UDP PacketConn：
+		// 自动携带 TUN 防回环（SO_BINDTODEVICE / IP_BOUND_IF / IP_UNICAST_IF / Android protect / routing_mark）
+		// 以及 detour 链式代理能力。
+		pc, err := cfg.ListenUDP(ctx, cfg.Server)
+		if err != nil {
+			return nil, fmt.Errorf("flowtls(%s): 创建 UDP PacketConn 失败: %w", cfg.Transport, err)
+		}
+		if uc, ok := pc.(*net.UDPConn); ok {
+			// 直连 TUN 场景底层仍是标准 *net.UDPConn，继续享受 8MB 缓冲 + Linux GSO + recvmmsg 满速路径。
+			conn = uc
+			setUDPSocketBuffers(conn, h3UDPSockBufSize)
+		} else {
+			pktConn = pc
+		}
+		if la, ok := pc.LocalAddr().(*net.UDPAddr); ok {
+			localAP = la.AddrPort()
+		}
+	} else {
+		raddr := net.UDPAddrFromAddrPort(cfg.Server)
+		var laddr *net.UDPAddr
+		if cfg.SourcePort != 0 {
+			laddr = &net.UDPAddr{Port: int(cfg.SourcePort)}
+		}
+		network := "udp4"
+		if cfg.Server.Addr().Unmap().Is6() {
+			network = "udp6"
+		}
+		var err error
+		conn, err = net.DialUDP(network, laddr, raddr)
+		if err != nil {
+			return nil, fmt.Errorf("flowtls(%s): 连接 UDP 失败: %w", cfg.Transport, err)
+		}
+		connected = true
+		setUDPSocketBuffers(conn, h3UDPSockBufSize)
+		if la, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+			localAP = la.AddrPort()
+		}
 	}
 
 	rawUDP := cfg.Transport == TransportUDP
@@ -155,7 +181,9 @@ func dialH3(ctx context.Context, cfg ClientConfig) (*Session, error) {
 		ownsRaw:       true,
 		h3Mode:        true,
 		h3RawUDP:      rawUDP,
+		h3Connected:   connected,
 		h3Conn:        conn,
+		h3PktConn:     pktConn,
 		h3DCID:        dcid,
 		h3SCID:        scid,
 		peer:          cfg.Server,
@@ -196,9 +224,31 @@ func dialH3(ctx context.Context, cfg ClientConfig) (*Session, error) {
 	return s, nil
 }
 
+// h3WriteRaw 向底层 UDPConn（连接态或未连接态）或自定义 PacketConn 写出单个已封装报文。
+func (s *Session) h3WriteRaw(pkt []byte) error {
+	if s.h3Conn != nil {
+		if s.h3Connected {
+			_, err := s.h3Conn.Write(pkt)
+			return err
+		}
+		if ap := s.h3Peer.Load(); ap != nil && ap.IsValid() {
+			_, err := s.h3Conn.WriteToUDPAddrPort(pkt, *ap)
+			return err
+		}
+		return nil
+	}
+	if s.h3PktConn != nil {
+		if ap := s.h3Peer.Load(); ap != nil && ap.IsValid() {
+			_, err := s.h3PktConn.WriteTo(pkt, net.UDPAddrFromAddrPort(*ap))
+			return err
+		}
+	}
+	return nil
+}
+
 // exchangeH3Initial 发送 RFC 9001 QUIC Initial 并等待服务端回 1-RTT 确认帧（超时退避重传）。
 func (s *Session) exchangeH3Initial(ctx context.Context, initPkt []byte) error {
-	if _, err := s.h3Conn.Write(initPkt); err != nil {
+	if err := s.h3WriteRaw(initPkt); err != nil {
 		return fmt.Errorf("flowtls(h3): 发送 Initial 失败: %w", err)
 	}
 	s.pktsSent.Add(1)
@@ -214,7 +264,7 @@ func (s *Session) exchangeH3Initial(ctx context.Context, initPkt []byte) error {
 		case <-s.closeCh:
 			return ErrSessionClosed
 		case <-retry.C:
-			if _, err := s.h3Conn.Write(initPkt); err == nil {
+			if err := s.h3WriteRaw(initPkt); err == nil {
 				s.pktsSent.Add(1)
 			}
 		}
@@ -242,14 +292,7 @@ func (s *Session) h3WritePacket(p []byte) error {
 		spin := (s.pktsSent.Load()>>4)&1 == 1
 		pkt = encodeH3Short(s.wPkt[:0], s.h3DCID, s.wRecord, spin)
 	}
-	var err error
-	if s.ownsRaw {
-		_, err = s.h3Conn.Write(pkt)
-	} else {
-		if ap := s.h3Peer.Load(); ap != nil && ap.IsValid() {
-			_, err = s.h3Conn.WriteToUDPAddrPort(pkt, *ap)
-		}
-	}
+	err := s.h3WriteRaw(pkt)
 	s.mu.Unlock()
 	if err != nil {
 		s.noteSendError(err)
@@ -295,13 +338,28 @@ func (s *Session) h3WriteBatch(pkts [][]byte) error {
 	}
 	s.mu.Unlock()
 
-	var peer netip.AddrPort
-	if !s.ownsRaw {
+	var (
+		peer netip.AddrPort
+		sent int
+		err  error
+	)
+	if !s.h3Connected {
 		if ap := s.h3Peer.Load(); ap != nil {
 			peer = *ap
 		}
 	}
-	sent, err := udpSendBatch(s.h3Conn, s.ownsRaw, peer, built)
+	if s.h3Conn != nil {
+		sent, err = udpSendBatch(s.h3Conn, s.h3Connected, peer, built)
+	} else if s.h3PktConn != nil && peer.IsValid() {
+		raddr := net.UDPAddrFromAddrPort(peer)
+		for _, b := range built {
+			if _, werr := s.h3PktConn.WriteTo(b, raddr); werr != nil {
+				err = werr
+				break
+			}
+			sent++
+		}
+	}
 	for _, b := range built {
 		s.putTxBuf(b)
 	}
@@ -322,11 +380,30 @@ func (s *Session) h3RecvLoop() {
 		bufs[i] = make([]byte, h3MaxUDPPacket)
 	}
 	lens := make([]int, h3RecvBatchSize)
+	var addrs []netip.AddrPort
+	if s.h3Conn != nil && !s.h3Connected {
+		addrs = make([]netip.AddrPort, h3RecvBatchSize)
+	}
 	for {
 		if s.closed.Load() {
 			return
 		}
-		cnt, err := udpRecvBatch(s.h3Conn, bufs, nil, lens)
+		var (
+			cnt int
+			err error
+		)
+		if s.h3Conn != nil {
+			cnt, err = udpRecvBatch(s.h3Conn, bufs, addrs, lens)
+		} else if s.h3PktConn != nil {
+			var n int
+			n, _, err = s.h3PktConn.ReadFrom(bufs[0])
+			if err == nil {
+				lens[0] = n
+				cnt = 1
+			}
+		} else {
+			return
+		}
 		if err != nil {
 			if s.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return

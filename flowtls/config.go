@@ -7,8 +7,10 @@ package flowtls
 // （option/flowtls.go）的职责，不在这里重复定义。
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 )
 
@@ -96,8 +98,13 @@ type ClientConfig struct {
 	ISNMark uint16
 	// Handshake 是握手模式（HandshakeSymbolic / HandshakeNone）。
 	Handshake string
-	// Transport 是外层传输伪装模式：tcptls（默认）/ h3。
+	// Transport 是外层传输伪装模式：tcptls（默认）/ h3 / udp。
 	Transport string
+	// ListenUDP 是可选的自定义 UDP PacketConn 工厂（仅 h3 / udp 模式生效）：
+	// 供 sing-box 注入基于 N.Dialer 的 UDP socket，使 Linux/Windows/macOS/FreeBSD/Android/iOS
+	// 在 TUN VPN 模式下自动绑定物理出口网卡、打 routing_mark 或调用 Android protect(fd) 防止回环，
+	// 并天然支持 detour 链式代理；为 nil 时回退 Go 标准库 net.DialUDP。
+	ListenUDP func(ctx context.Context, server netip.AddrPort) (net.PacketConn, error)
 	// Logger 是诊断日志出口；nil 表示静默（见 log.go 的说明）。
 	//
 	// 适配层直接传 sing-box 的 logger，日志级别因此完全由 `log.level` 控制，
