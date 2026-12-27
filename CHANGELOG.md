@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 2026-12-27 08:56 (北京时间) — 1.14.4-rev.52
+
+### 紧急修复：`h3` / `udp` 客户端上传批量发送（UDP GSO）报错 `invalid AddrPort` 导致上传卡死
+
+- **[flowtls/h3_linux.go](file:///root/FlowTLS/flowtls/h3_linux.go)**：
+  - 修复 `sendUDPGSOChunk` 在已 `DialUDP` 连接态 socket（`connected=true`，客户端上行路径）下向 `WriteMsgUDPAddrPort` 传空 `netip.AddrPort{}` 触发 Go 标准库报 `address invalid IP: non-IPv4 address` 的 bug，改为 `connected=true` 时调用 `conn.WriteMsgUDP(buf, oob, nil)`；
+  - 将 `syscall.EMSGSIZE` 纳入 `isGSOUnsupportedErr` 自动降级回 `sendmmsg` 的兜底列表，防止 PPPoE/小 MTU 网卡下 GSO 报错导致丢包。
+- **[flowtls/h3_test.go](file:///root/FlowTLS/flowtls/h3_test.go)**：在 `TestH3AndUDPBatchedTransfer` 补齐客户端 → 服务端 64 包等长批量上传回归测试（覆盖 `connected=true` 的 `WriteMsgUDP` + `UDP_SEGMENT` 路径）。
+
 ## 2026-12-27 08:18 (北京时间) — 1.14.4-rev.51
 
 ### 修复：`AF_PACKET` `PACKET_VNET_HDR` 改用 `SOCK_RAW` + 14 字节以太网头，使 `tcptls` `+tso` 在 Linux 内核真正生效

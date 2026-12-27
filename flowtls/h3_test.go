@@ -277,6 +277,35 @@ func TestH3AndUDPBatchedTransfer(t *testing.T) {
 		if len(seen) != total {
 			t.Fatalf("%s 批量收包去重后应收到 %d 个，实际 %d 个", mode, total, len(seen))
 		}
+
+		// 客户端向服务端（connected=true 的 UDP socket）连续 WriteBatch 批量上传 64 个包，
+		// 覆盖 Linux UDP_SEGMENT(GSO) 在已连接 socket 上调用 WriteMsgUDP(..., nil) 的路径。
+		for round := 0; round < 2; round++ {
+			for i := 0; i < 32; i++ {
+				b := make([]byte, 512)
+				b[0] = byte(round*32 + i)
+				b[511] = byte((round*32 + i) ^ 0x55)
+				batch[i] = b
+			}
+			if err := cli.WriteBatch(batch); err != nil {
+				t.Fatalf("cli.WriteBatch(%s) 失败: %v", mode, err)
+			}
+		}
+		upSeen := make(map[byte]bool, total)
+		_ = srv.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for i := 0; i < total; i++ {
+			got, err := srv.ReadPacket()
+			if err != nil {
+				t.Fatalf("srv.ReadPacket(%s) 第 %d 包失败: %v", mode, i, err)
+			}
+			if len(got) != 512 || got[511] != got[0]^0x55 {
+				t.Fatalf("srv.ReadPacket(%s) 内容损坏: len=%d", mode, len(got))
+			}
+			upSeen[got[0]] = true
+		}
+		if len(upSeen) != total {
+			t.Fatalf("%s 客户端批量上传去重后应收到 %d 个，实际 %d 个", mode, total, len(upSeen))
+		}
 		_ = cli.Close()
 		_ = srv.Close()
 	}

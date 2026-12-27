@@ -1168,6 +1168,8 @@ curl -k https://<server>:8443/
   - `flowtls/h3_linux.go` 经 `WriteMsgUDPAddrPort` + `UDP_SEGMENT` 将连续等长（含短尾）最多 48 包合并为单次内核路径（不支持时自动原子降级 `sendmmsg`），恢复 `maxBatch=64` / `pacingQuantum=1ms`，消除单核 ARM 83% 的 `sy+si` 瓶颈，本地单核 200MB 实测翻倍至 `113.5 MB/s`（`908 Mbps`），单核 ARM 真链路实测 `btlbw` 峰值达 `74.8 MB/s`（`599 Mbps`）。
 - **rev.49~51（2026-12-27，`tcptls` FakeTCP 三重 Linux 内核加速）**：
   - `flowtls/socket_linux.go` 新增独立 `SOCK_RAW + PACKET_VNET_HDR` TCPv4 GSO/TSO 发送 fd（`gsoFD`，`protocol=0` 先开 `PACKET_VNET_HDR` 再 `Bind`，补齐 14B 以太网头，最多合并 48 包 / 60KB 交由内核/网卡切分并硬件算校验和，不支持自动降级 `sendmmsg`）、`PACKET_IGNORE_OUTGOING` 跳过本机出向包降低 `si` 软中断、以及 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 强制 8MB 缓冲。
+- **rev.52（2026-12-27，修复 `h3`/`udp` 客户端批量上传 `invalid AddrPort` 卡死）**：
+  - `flowtls/h3_linux.go` 对已连接 UDP socket（`connected=true`）改调 `conn.WriteMsgUDP(buf, oob, nil)` 并将 `EMSGSIZE` 纳入 GSO 降级防线，`h3_test.go` 补齐客户端 64 包批量上传回归单测。
 
 ### 已验证但未部署的兼容方案
 

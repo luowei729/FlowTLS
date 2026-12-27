@@ -45,12 +45,13 @@ var udpGSOBufPool = sync.Pool{
 	},
 }
 
-// isGSUnsupportedErr 判断 WriteMsgUDPAddrPort 返回的错误是否表示内核/网卡不支持 UDP_SEGMENT。
+// isGSOUnsupportedErr 判断 WriteMsgUDP 返回的错误是否表示内核/网卡不支持 UDP_SEGMENT。
 func isGSOUnsupportedErr(err error) bool {
 	return errors.Is(err, syscall.EIO) ||
 		errors.Is(err, syscall.EINVAL) ||
 		errors.Is(err, syscall.ENOPROTOOPT) ||
-		errors.Is(err, syscall.EOPNOTSUPP)
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EMSGSIZE)
 }
 
 // sendUDPGSOChunk 用单次 UDP_SEGMENT sendmsg 发送一段连续等长（尾包可更短）的 UDP 报文。
@@ -72,11 +73,14 @@ func sendUDPGSOChunk(conn *net.UDPConn, connected bool, peer netip.AddrPort, chu
 	dataOff := syscall.CmsgLen(0)
 	*(*uint16)(unsafe.Pointer(&oob[dataOff])) = uint16(segSize)
 
-	var dst netip.AddrPort
-	if !connected {
-		dst = peer
+	// 已 DialUDP 的连接态 socket 必须调用 WriteMsgUDP(..., nil)；
+	// 向 WriteMsgUDPAddrPort 传空 netip.AddrPort{} 会直接返回 invalid IP 导致客户端批量上传全部失败。
+	var werr error
+	if connected {
+		_, _, werr = conn.WriteMsgUDP(buf, oob[:cmsgSpace], nil)
+	} else {
+		_, _, werr = conn.WriteMsgUDPAddrPort(buf, oob[:cmsgSpace], peer)
 	}
-	_, _, werr := conn.WriteMsgUDPAddrPort(buf, oob[:cmsgSpace], dst)
 	*bp = buf[:0]
 	udpGSOBufPool.Put(bp)
 

@@ -6,6 +6,11 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 211. Go `WriteMsgUDPAddrPort` 对已连接 UDP socket 不接受空 `AddrPort{}`，客户端 GSO 必须调 `WriteMsgUDP(..., nil)`（2026-12-27 08:56 北京时间）
+
+- **踩坑现象**：`rev.48~51` 的 `h3` / `udp` 模式在 Speedtest 下行跑出 `403 Mbps`（服务端 `btlbw=78.8 MB/s`），但一进入上传阶段立刻卡死 `0.00 Mbps` 并导致整条隧道失联，客户端报错 `write udp4 ...->invalid AddrPort: address invalid IP: non-IPv4 address`。
+- **根因与修复（`rev.52`）**：Go 标准库 `(*net.UDPConn).WriteMsgUDPAddrPort(b, oob, netip.AddrPort{})` 在 `connected=true`（客户端 `DialUDP`）时仍会校验 `addr.IsValid()` 并报错，而服务端 `connected=false` 传有效 `peer` 正常；已改为 `connected=true` 调用 `conn.WriteMsgUDP(buf, oob, nil)`，同时将 `syscall.EMSGSIZE` 纳入 `isGSOUnsupportedErr` 自动降级防线，并在 `TestH3AndUDPBatchedTransfer` 补齐客户端 64 包批量上传回归单测。
+
 ## 210. `tcptls` (FakeTCP) 同样可用 `PACKET_VNET_HDR` TCPv4 GSO/TSO + `PACKET_IGNORE_OUTGOING` 破除单核 `sy+si` 瓶颈（2026-12-27 08:08 北京时间）
 
 - **背景**：`rev.48` 的 `UDP_SEGMENT` GSO 将 `h3` 单核 ARM 服务端 `btlbw` 拉到 `74.8 MB/s`（`599 Mbps`），但 `tcptls` 仍受限于逐包 L2 帧 `sendmmsg` 与接收 fd 过滤出向包，清晨在单核 ARM 上仅跑 `22.2 MB/s`（`178 Mbps`）即打满 `83%` 的 `sy+si`。
