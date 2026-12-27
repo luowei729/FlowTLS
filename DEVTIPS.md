@@ -6,6 +6,14 @@
 > 两类坑在原理上常常相通（例如窗口、乱序、NAT 行为），所以历史条目保留。
 > 演进的来龙去脉见 `docs/EVOLUTION.md`。
 
+## 210. `tcptls` (FakeTCP) 同样可用 `PACKET_VNET_HDR` TCPv4 GSO/TSO + `PACKET_IGNORE_OUTGOING` 破除单核 `sy+si` 瓶颈（2026-12-27 08:08 北京时间）
+
+- **背景**：`rev.48` 的 `UDP_SEGMENT` GSO 将 `h3` 单核 ARM 服务端 `btlbw` 拉到 `74.8 MB/s`（`599 Mbps`），但 `tcptls` 仍受限于逐包 L2 帧 `sendmmsg` 与接收 fd 过滤出向包，清晨在单核 ARM 上仅跑 `22.2 MB/s`（`178 Mbps`）即打满 `83%` 的 `sy+si`。
+- **工程要点（`rev.49`）**：
+  1. 独立维护开启 `PACKET_VNET_HDR` 的 IPv4 `AF_PACKET` 专用 `gsoFD`（原 `sendFD` 继续处理握手与零散控制包），`SendBatch` 仅合并同四元组、同 Ack/Flags、`seq` 严格递增、等长（允许短尾）的纯数据包，前挂 10B `virtio_net_hdr`（`VIRTIO_NET_HDR_F_NEEDS_CSUM` + `VIRTIO_NET_HDR_GSO_TCPV4`），TCP checksum 预填不含长度的伪首部正和，由内核/网卡硬件自动切分并算校验和；遇到不支持驱动（`EINVAL`/`EIO`/`EOPNOTSUPP`/`EMSGSIZE`）自动原子降级回 `sendmmsg`；
+  2. `recvFD`/`sendFD`/`gsoFD` 开启 `PACKET_IGNORE_OUTGOING`（Linux 4.20+，值 23），跳过本机出向包以降低 `si` 软中断；
+  3. 同步改用 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 突破路由器 `208KB` 截断。
+
 ## 209. 单核 ARM 服务端高吞吐的核心瓶颈是内核 `sy+si` 逐包开销，必须启用 Linux `UDP_SEGMENT` (UDP GSO)（2026-12-27 07:50 北京时间）
 
 - **实测定位**：清晨非高峰 0 丢包对照测试发现，同进程 `hy2` 在 1 核 ARM 实例上可跑 `73.6 MB/s`（`589 Mbps`），而 `rev.47` 的 `flowtls` 仅跑 `11~20.8 MB/s` 且服务端 CPU 打满 `100%`（`0% id`），其中用户态仅占 `18~29%`，内核态 `sy + si` 高达 **`83.2%`**——原因在于 `sendmmsg` 在内核仍对每个 1200B 小包逐一分配 `sk_buff` 并走完整路由/netfilter/qdisc 路径，而 `quic-go` 使用了 `UDP_SEGMENT` (UDP GSO) 合并内核路径；且 `rev.47` 将 `maxBatch` 收紧到 16 进一步放大了 syscall 频次。

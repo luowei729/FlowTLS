@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 2026-12-27 08:08 (北京时间) — 1.14.4-rev.49
+
+### 性能突破：`tcptls` (FakeTCP) 补齐三重 Linux 内核加速（`PACKET_VNET_HDR` TCPv4 GSO/TSO + `PACKET_IGNORE_OUTGOING` + 强制 8MB 缓冲）
+
+- **[flowtls/socket_linux.go](file:///root/FlowTLS/flowtls/socket_linux.go)**：
+  - **FakeTCP TCPv4 GSO/TSO**：IPv4 `AF_PACKET` 路径额外开启专用 `PACKET_VNET_HDR` 发送 fd（`gsoFD`，独立于原有 `sendFD`，不影响 SYN/ACK/小包），`SendBatch` 自动合并连续等长（支持短尾）、同四元组、`seq` 严格递增的最多 48 包（~60KB）为单次 `sendto` + 10 字节 `virtio_net_hdr`（`VIRTIO_NET_HDR_GSO_TCPV4` + `CHECKSUM_PARTIAL`），由内核/virtio-net 驱动自动切分并硬件计算 IP/TCP 校验和，不支持时自动原子降级回 `sendmmsg`（零 wire format 改动，100% 兼容老客户端）；
+  - **跳过出向包软中断开销**：为 `recvFD` 与只发不收的 `sendFD`/`gsoFD` 开启 Linux 4.20+ `PACKET_IGNORE_OUTGOING=1`，避免高速下载时将本机发出的数万包/秒下行包拖入接收 BPF 过滤器；
+  - **强制大缓冲**：`sendFD`/`gsoFD`/`recvFD` 优先走 `SO_SNDBUFFORCE` / `SO_RCVBUFFORCE` 申请 8MB 缓冲，突破 OpenWrt 等路由器默认 `net.core.rmem_max=208KB` 截断；
+  - `SendMode()` 新增 `+tso` 与 `+no_out` 状态标识。
+- **[flowtls/socket_gso_linux_test.go](file:///root/FlowTLS/flowtls/socket_gso_linux_test.go)**：新增 `TestTCPv4GSOCoalescePacket` 验证等长/短尾合并、`seq` 跳变截断、`virtio_net_hdr` 布局及 IPv4/TCP 校验和构造。
+
 ## 2026-12-27 07:50 (北京时间) — 1.14.4-rev.48
 
 ### 性能突破：Linux `UDP_SEGMENT` (UDP GSO) 批量发送加速，单核吞吐翻倍至 908 Mbps

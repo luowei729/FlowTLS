@@ -1165,7 +1165,9 @@ curl -k https://<server>:8443/
 - **rev.47（2026-12-26，平滑 `tsubasa` 发送微突发 + Linux UDP 强制 8MB 缓冲 + `mode`/`knee` 诊断）**：
   - `maxBatch` 从 `64` 收紧至 `16`、`pacingQuantum` 降至 `500µs`、空闲突发信用降至 `1ms`，消除 76KB 微突发击穿跨境网关触发 `knee` 锁速；Linux UDP 优先走 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 突破路由器默认 208KB `rmem_max` 截断；路径统计新增 `mode`/`knee`。
 - **rev.48（2026-12-27，Linux `UDP_SEGMENT` UDP GSO 批量发送加速 + 恢复 `maxBatch=64`）**：
-  - `flowtls/h3_linux.go` 经 `WriteMsgUDPAddrPort` + `UDP_SEGMENT` 将连续等长（含短尾）最多 48 包合并为单次内核路径（不支持时自动原子降级 `sendmmsg`），恢复 `maxBatch=64` / `pacingQuantum=1ms`，消除单核 ARM 83% 的 `sy+si` 瓶颈，本地单核 200MB 实测翻倍至 `113.5 MB/s`（`908 Mbps`）。
+  - `flowtls/h3_linux.go` 经 `WriteMsgUDPAddrPort` + `UDP_SEGMENT` 将连续等长（含短尾）最多 48 包合并为单次内核路径（不支持时自动原子降级 `sendmmsg`），恢复 `maxBatch=64` / `pacingQuantum=1ms`，消除单核 ARM 83% 的 `sy+si` 瓶颈，本地单核 200MB 实测翻倍至 `113.5 MB/s`（`908 Mbps`），单核 ARM 真链路实测 `btlbw` 峰值达 `74.8 MB/s`（`599 Mbps`）。
+- **rev.49（2026-12-27，`tcptls` FakeTCP 三重 Linux 内核加速）**：
+  - `flowtls/socket_linux.go` 新增独立 `PACKET_VNET_HDR` TCPv4 GSO/TSO 发送 fd（`gsoFD`，最多合并 48 包 / 60KB 交由内核/网卡切分并硬件算校验和，不支持自动降级 `sendmmsg`）、`PACKET_IGNORE_OUTGOING` 跳过本机出向包降低 `si` 软中断、以及 `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` 强制 8MB 缓冲。
 
 ### 已验证但未部署的兼容方案
 
