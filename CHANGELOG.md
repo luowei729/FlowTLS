@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 2026-12-28 09:24 (北京时间) — 多项目联动：LkzBox v2.2.24 全平台深度审查与稳定性修复
+
+- **联动 `/root/LkzBox`（v2.2.24）**：完成全平台核心与 UI 深度排查，修复 Windows 孤儿进程清理/系统代理超时/HTTP 入站解耦/配置重载丢单/存储写队列竞态、Android VPN 启停串行化与后台重开状态同步、主页弹窗测速实时刷新、日志满 500 条自动跟随及弹窗控制器内存释放等 12 项隐藏 Bug，Go `-race`、`flutter analyze`（0 issues）、`flutter test`（10/10）全绿通过。
+
 ## 2026-12-27 12:55 (北京时间) — 多项目联动：LkzBox 全平台客户端与 v2board UA 匹配
 
 - **联动 `/root/LkzBox`（v2.0.0）**：基于本仓库 `sing-box 1.14.4-rev.53` 重构为 Flutter + Go (`core-go`) 全平台客户端（Windows / macOS / Linux / Android / Android TV / HarmonyOS 7），统一注册 `with_flowtls`（三模 `tcptls`/`h3`/`udp`）与 `hysteria` (Hy1)，对接 `luowei729/LkzBox` 自动更新；
