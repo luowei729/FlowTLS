@@ -383,10 +383,11 @@ jobs:
           sh scripts/pack.sh --out dist $APKTOOL $SIGNKEY
           rm -f /tmp/apk.key
           ls -la dist/
-          # 同步打包 KWall 补丁包（架构无关标准 opkg .ipk）
+          # 同步打包 KWall 补丁包并统一汇总到扁平目录，避免 upload-artifact@v4
+          # 跨多目录上传时保留父级子目录导致 release 阶段 sha256sum * 报 Is a directory。
           cd ../kwall-flowtls-patchpackage
-          sh scripts/pack.sh --out dist
-          ls -la dist/
+          sh scripts/pack.sh --out ../passwall-flowtls-patchpackage/dist
+          ls -la ../passwall-flowtls-patchpackage/dist/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -395,7 +396,6 @@ jobs:
             passwall-flowtls-patchpackage/dist/*.ipk
             passwall-flowtls-patchpackage/dist/*.apk
             passwall-flowtls-patchpackage/dist/flowtls.pem
-            kwall-flowtls-patchpackage/dist/*.ipk
           if-no-files-found: warn
           retention-days: 30
 
