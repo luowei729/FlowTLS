@@ -1,0 +1,10 @@
+#!/bin/sh
+# WAN 上线时自动检查并自愈 KWall 补丁（内容无变化时不写盘）。
+[ "$ACTION" = ifup ] || exit 0
+[ -x /usr/bin/kwall-flowtls ] || exit 0
+/usr/bin/kwall-flowtls apply --quiet
+
+/usr/bin/kwall-flowtls verify >/dev/null 2>&1
+_rc=$?
+[ "$_rc" -eq 1 ] && logger -t kwall-flowtls "WAN 上线自愈: 补丁未完整就位，请手动执行 kwall-flowtls apply"
+exit 0

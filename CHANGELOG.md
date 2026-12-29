@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## 2026-12-29 13:45 (北京时间) — 1.14.4-rev.54
+
+### 新增 KWall 补丁包 (`kwall-flowtls`) 自动随 Release 发布，修复 KWall 组件更新识别与 Hy1 丢密码
+
+- **新增 [`kwall-flowtls-patchpackage/`](file:///root/FlowTLS/kwall-flowtls-patchpackage/)** 并接入 [`.github/workflows/build.yml`](file:///root/FlowTLS/.github/workflows/build.yml) 随正式 Release 一并产出 `kwall-flowtls_<ver>_all.ipk`；
+- **修复 KWall「组件更新」检查不到 FlowTLS 核心**（`flowtls_com.lua`）：
+  - 关闭 KWall 原生 `pkg_manager = true`（改走 GitHub Release 元数据下载 `tar.gz`）；
+  - `cmd_version` 保留完整 `Tags` 输出供 `get_singbox_tags()` 解析，未含 `with_flowtls` 时首行返回 `0.0.0-upstream` 确保 `has_update = true` 立即检测到 FlowTLS 核心；
+- **修复 KWall Hysteria v1 (`hy1`) 节点报「TLS 握手失败」**（`flowtls_clash.lua`）：兼容回填 `auth-str / auth_str / auth / password` 并支持 Clash YAML `type: flowtls`；
+- **联动 `/root/v2board/app/Protocols/ClashMeta.php`**：新增 `buildFlowtls()` 输出 `type: flowtls` 节点供 KWall / Clash 订阅消费。
+
+## 2026-12-29 13:36 (北京时间) — 新增 KWall 薄注入补丁包 (`kwall-flowtls-patchpackage`) 并修复 KWall Hysteria v1 丢密码
+
+- **新增 [`kwall-flowtls-patchpackage/`](file:///root/FlowTLS/kwall-flowtls-patchpackage/)**：
+  - 遵循「薄注入」约束，在 KWall 的 5 个上游文件（`com.lua`、`util_sing-box.lua`、`1_sing-box.lua`、`subscribe.lua`、`clash_subconverter.lua`）仅保留带 `FLOWTLS-PATCH` 标记的委托调用，全部逻辑收口于 `/usr/lib/lua/luci/kwall/flowtls_*.lua`；
+  - `kwall-flowtls` 支持 `apply / verify / uninstall / status`（`awk` + `cmp` 零无谓写盘、每 5 分钟 cron 与 WAN `ifup` 自愈，`uninstall` 经 `sha256sum` 实测 5 个原始文件逐字节 100% 还原）；
+  - `scripts/pack.sh` 采用 OpenWrt 22.03+ / Kwrt 标准 `tar.gz` 格式打包架构无关单包 `kwall-flowtls_<ver>_all.ipk`；
+- **修复 KWall Hysteria v1 (`hy1`) 节点测试报「TLS 握手失败」**（`flowtls_clash.lua`）：
+  - 根因：KWall 原生 `clash_subconverter.lua` 的 `encode_hysteria` 只认 `node["auth-str"]`（连字符），忽略 `v2board` 等面板下发的 `node["auth_str"]`（下划线），导致所有 `hy1` 节点入库时 `hysteria_auth_password` 为空而被服务端拒绝握手；
+  - 修复：`flowtls_clash.lua` 统一兼容回填 `auth-str / auth_str / auth / password` 并同时支持 Clash YAML `type: flowtls` 转换；在 `Kwrt 25.12.7` 实机 `opkg install` + 刷新订阅后，`hy1` 节点 `test.sh url_test_node` 全部实测返回 `HTTP 204`（43ms~156ms）。
+
 ## 2026-12-28 09:24 (北京时间) — 多项目联动：LkzBox v2.2.24 全平台深度审查与稳定性修复
 
 - **联动 `/root/LkzBox`（v2.2.24）**：完成全平台核心与 UI 深度排查，修复 Windows 孤儿进程清理/系统代理超时/HTTP 入站解耦/配置重载丢单/存储写队列竞态、Android VPN 启停串行化与后台重开状态同步、主页弹窗测速实时刷新、日志满 500 条自动跟随及弹窗控制器内存释放等 12 项隐藏 Bug，Go `-race`、`flutter analyze`（0 issues）、`flutter test`（10/10）全绿通过。

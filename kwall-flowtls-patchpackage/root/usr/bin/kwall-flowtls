@@ -1,0 +1,312 @@
+#!/bin/sh
+# kwall-flowtls —— FlowTLS × KWall 补丁管理器
+#
+# 子命令：
+#   apply      幂等注入/刷新补丁（默认）。内容没变化时不写盘（省 flash）
+#   verify     检查补丁是否在位，返回码 0/1/2
+#   uninstall  撤销注入，将 KWall 的 5 个上游文件逐字节还原
+#   status     人类可读的状态摘要
+#
+# 设计原则（薄注入）：
+#   KWall 源码中只保留带 FLOWTLS-PATCH 标记的数行委托调用，所有业务逻辑均在
+#   /usr/lib/lua/luci/kwall/flowtls_*.lua 中；KWall 升级覆盖上游文件后，
+#   只需重跑 apply 即可自动恢复（已配每 5 分钟 cron 与 WAN ifup 自愈）。
+
+set -u
+
+LUA_DIR=/usr/lib/lua/luci/kwall
+UI_DIR=/usr/lib/lua/luci/model/cbi/kwall/client/type
+COM="$LUA_DIR/com.lua"
+OUTBOUND="$LUA_DIR/util_sing-box.lua"
+SINGBOX_UI="$UI_DIR/1_sing-box.lua"
+SUBSCRIBE="/usr/share/kwall/subscribe.lua"
+CLASH_CONV="/usr/share/kwall/clash_subconverter.lua"
+
+MOD_COM="$LUA_DIR/flowtls_com.lua"
+MOD_OUT="$LUA_DIR/flowtls_outbound.lua"
+MOD_LOG="$LUA_DIR/flowtls_log.lua"
+MOD_FIELDS="$LUA_DIR/flowtls_fields.lua"
+MOD_SUB="$LUA_DIR/flowtls_subscribe.lua"
+MOD_CLASH="$LUA_DIR/flowtls_clash.lua"
+
+MARK_B='-- >>> FLOWTLS-PATCH'
+MARK_E='-- <<< FLOWTLS-PATCH <<<'
+
+CRON_TAG='# kwall-flowtls'
+CRON_LINE="*/5 * * * * /usr/bin/kwall-flowtls apply --quiet $CRON_TAG"
+
+QUIET=0
+log() {
+	[ "$QUIET" = 1 ] || printf '%s\n' "$*"
+}
+warn() {
+	logger -t kwall-flowtls "$*" 2>/dev/null
+	[ "$QUIET" = 1 ] || printf '警告：%s\n' "$*" >&2
+}
+
+[ $# -gt 0 ] || set -- apply
+CMD=$1
+shift
+case "$CMD" in
+	apply|verify|uninstall|status) ;;
+	-h|--help|help)
+		sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*)
+		printf '未知子命令：%s\n' "$CMD" >&2
+		exit 2
+		;;
+esac
+
+NO_CRON=0
+for a in "$@"; do
+	case "$a" in
+		--quiet) QUIET=1 ;;
+		--no-cron) NO_CRON=1 ;;
+		*) ;;
+	esac
+done
+
+if [ ! -f "$OUTBOUND" ] || [ ! -f "$SINGBOX_UI" ] || [ ! -d "$LUA_DIR" ]; then
+	[ "$CMD" = verify ] && { log "未安装 KWall，无需补丁"; exit 2; }
+	[ "$CMD" = status ] && { log "KWall：未安装"; exit 2; }
+	log "未安装 KWall，跳过"
+	exit 0
+fi
+
+TMPD=$(mktemp -d "/tmp/kwall-flowtls.XXXXXX") || exit 1
+trap 'rm -rf "$TMPD"' EXIT INT TERM
+trap 'exit 1' HUP PIPE
+
+# ---------------------------------------------------------------- 5 处薄注入块
+cat > "$TMPD/blk_com.lua" <<'EOF'
+-- >>> FLOWTLS-PATCH (由 kwall-flowtls 生成，请勿手改) >>>
+pcall(function()
+	local _ok, _f = pcall(dofile, "/usr/lib/lua/luci/kwall/flowtls_com.lua")
+	if _ok and type(_f) == "function" then _f(_M) end
+end)
+-- <<< FLOWTLS-PATCH <<<
+EOF
+
+cat > "$TMPD/blk_out.lua" <<'EOF'
+-- >>> FLOWTLS-PATCH (由 kwall-flowtls 生成，请勿手改) >>>
+pcall(function()
+	local _ok, _f = pcall(dofile, "/usr/lib/lua/luci/kwall/flowtls_outbound.lua")
+	if _ok and type(_f) == "function" then
+		local _w = _f(gen_outbound)
+		if type(_w) == "function" then gen_outbound = _w end
+	end
+	local _ok2, _g = pcall(dofile, "/usr/lib/lua/luci/kwall/flowtls_log.lua")
+	if _ok2 and type(_g) == "function" then
+		local _w2 = _g(gen_config)
+		if type(_w2) == "function" then gen_config = _w2 end
+	end
+end)
+-- <<< FLOWTLS-PATCH <<<
+EOF
+
+cat > "$TMPD/blk_ui.lua" <<'EOF'
+-- >>> FLOWTLS-PATCH (由 kwall-flowtls 生成，请勿手改) >>>
+pcall(function()
+	local _src = loadfile("/usr/lib/lua/luci/kwall/flowtls_fields.lua")
+	if not _src then return end
+	setfenv(_src, getfenv(1))
+	local _f = _src()
+	if type(_f) == "function" then _f(m, s, s1) end
+end)
+-- <<< FLOWTLS-PATCH <<<
+EOF
+
+cat > "$TMPD/blk_sub.lua" <<'EOF'
+-- >>> FLOWTLS-PATCH (由 kwall-flowtls 生成，请勿手改) >>>
+do
+	local _ok, _f = pcall(dofile, "/usr/lib/lua/luci/kwall/flowtls_subscribe.lua")
+	if _ok and type(_f) == "function" then
+		local _r = _f(szType, content, result, {
+			split = split,
+			url_decode = UrlDecode,
+			parse_host_port = parse_host_port,
+			has_singbox = has_singbox,
+			log = log,
+		})
+		if _r then return _r end
+	end
+end
+-- <<< FLOWTLS-PATCH <<<
+EOF
+
+cat > "$TMPD/blk_clash.lua" <<'EOF'
+-- >>> FLOWTLS-PATCH (由 kwall-flowtls 生成，请勿手改) >>>
+do
+	local _ok, _f = pcall(dofile, "/usr/lib/lua/luci/kwall/flowtls_clash.lua")
+	if _ok and type(_f) == "function" then
+		local _rc, _res = _f(t, node, { host_format = host_format, urlencode = urlencode })
+		if _rc ~= nil then return _rc, _res end
+	end
+end
+-- <<< FLOWTLS-PATCH <<<
+EOF
+
+# ---------------------------------------------------------------- 幂等注入与卸载
+patch_file() {
+	_f=$1 _anchor=$2 _blk=$3
+	_out="$TMPD/patched"
+	_rc=0
+
+	awk -v anchor="$_anchor" -v blk="$_blk" -v mb="$MARK_B" -v me="$MARK_E" '
+		BEGIN {
+			skip = 0; ins = 0; n = 0
+			while ((getline line < blk) > 0) { n++; block[n] = line }
+			close(blk)
+		}
+		index($0, mb) == 1 { skip = 1; next }
+		skip {
+			if (index($0, me) == 1) { skip = 0 }
+			next
+		}
+		!ins {
+			_l = $0
+			sub(/^[ \t]+/, "", _l)
+			if (index(_l, anchor) == 1) {
+				for (i = 1; i <= n; i++) print block[i]
+				ins = 1
+			}
+		}
+		{ print }
+		END {
+			if (skip) exit 4
+			if (!ins) exit 3
+		}
+	' "$_f" > "$_out"
+	_rc=$?
+	case "$_rc" in
+		0) ;;
+		3) warn "$(basename "$_f") 里找不到锚点「$_anchor」，KWall 可能改了结构，本次跳过"; return 1 ;;
+		4) warn "$(basename "$_f") 的补丁标记不成对，请重新安装本包"; return 1 ;;
+		*) warn "$(basename "$_f") 注入失败（awk 退出码 $_rc）"; return 1 ;;
+	esac
+
+	if cmp -s "$_out" "$_f"; then
+		return 0
+	fi
+
+	cp "$_out" "$_f.new.$$" 2>/dev/null || { warn "无法写入 $_f"; return 1; }
+	chmod 644 "$_f.new.$$" 2>/dev/null
+	mv -f "$_f.new.$$" "$_f" || { rm -f "$_f.new.$$"; warn "替换 $_f 失败"; return 1; }
+	log "已更新 $(basename "$_f")"
+	return 0
+}
+
+unpatch_file() {
+	_f=$1
+	[ -f "$_f" ] || return 0
+	grep -qF -e "$MARK_B" "$_f" 2>/dev/null || return 0
+	_out="$TMPD/unpatched"
+	awk -v mb="$MARK_B" -v me="$MARK_E" '
+		index($0, mb) == 1 { skip = 1; next }
+		skip {
+			if (index($0, me) == 1) { skip = 0 }
+			next
+		}
+		{ print }
+	' "$_f" > "$_out"
+	if ! cmp -s "$_out" "$_f"; then
+		cp "$_out" "$_f.new.$$" 2>/dev/null || return 1
+		chmod 644 "$_f.new.$$" 2>/dev/null
+		mv -f "$_f.new.$$" "$_f" || { rm -f "$_f.new.$$"; return 1; }
+		log "已还原 $(basename "$_f")"
+	fi
+	return 0
+}
+
+has_marker() {
+	[ -f "$1" ] && grep -qF -e "$MARK_B" "$1" 2>/dev/null
+}
+
+ensure_cron() {
+	[ "$NO_CRON" = 1 ] && return 0
+	_cf=/etc/crontabs/root
+	[ -d /etc/crontabs ] || mkdir -p /etc/crontabs
+	[ -f "$_cf" ] || touch "$_cf"
+	if grep -qF "$CRON_LINE" "$_cf" 2>/dev/null; then
+		return 0
+	fi
+	grep -vF "$CRON_TAG" "$_cf" > "$TMPD/cron.new" 2>/dev/null || true
+	printf '%s\n' "$CRON_LINE" >> "$TMPD/cron.new"
+	mv -f "$TMPD/cron.new" "$_cf"
+	/etc/init.d/cron reload >/dev/null 2>&1 || true
+	log "已配置 cron 自愈任务"
+}
+
+remove_cron() {
+	_cf=/etc/crontabs/root
+	[ -f "$_cf" ] || return 0
+	grep -qF "$CRON_TAG" "$_cf" 2>/dev/null || return 0
+	grep -vF "$CRON_TAG" "$_cf" > "$TMPD/cron.new" 2>/dev/null || true
+	mv -f "$TMPD/cron.new" "$_cf"
+	/etc/init.d/cron reload >/dev/null 2>&1 || true
+	log "已移除 cron 自愈任务"
+}
+
+case "$CMD" in
+	apply)
+		_err=0
+		[ -f "$COM" ] && { patch_file "$COM" 'return _M' "$TMPD/blk_com.lua" || _err=1; }
+		patch_file "$OUTBOUND" '_G.gen_config = gen_config' "$TMPD/blk_out.lua" || _err=1
+		patch_file "$SINGBOX_UI" 'api.type_cbi_section(s1, s)' "$TMPD/blk_ui.lua" || _err=1
+		[ -f "$SUBSCRIBE" ] && { patch_file "$SUBSCRIBE" "if szType == 'vmess' then" "$TMPD/blk_sub.lua" || _err=1; }
+		[ -f "$CLASH_CONV" ] && { patch_file "$CLASH_CONV" 'if t == "vless" then rc, res = encode_vless(node)' "$TMPD/blk_clash.lua" || _err=1; }
+		ensure_cron
+		rm -f /tmp/luci-indexcache* 2>/dev/null
+		rm -rf /tmp/luci-modulecache/* 2>/dev/null
+		find /tmp -maxdepth 3 -name 'binver_*' -exec rm -f {} + 2>/dev/null || true
+		exit "$_err"
+		;;
+	verify)
+		_miss=0
+		for _m in "$MOD_COM" "$MOD_OUT" "$MOD_LOG" "$MOD_FIELDS" "$MOD_SUB" "$MOD_CLASH"; do
+			[ -f "$_m" ] || { log "缺失模块: $_m"; _miss=1; }
+		done
+		[ -f "$COM" ] && { has_marker "$COM" || { log "未注入: $COM"; _miss=1; }; }
+		has_marker "$OUTBOUND" || { log "未注入: $OUTBOUND"; _miss=1; }
+		has_marker "$SINGBOX_UI" || { log "未注入: $SINGBOX_UI"; _miss=1; }
+		[ -f "$SUBSCRIBE" ] && { has_marker "$SUBSCRIBE" || { log "未注入: $SUBSCRIBE"; _miss=1; }; }
+		[ -f "$CLASH_CONV" ] && { has_marker "$CLASH_CONV" || { log "未注入: $CLASH_CONV"; _miss=1; }; }
+		[ "$_miss" = 0 ] && log "验证通过：KWall FlowTLS + Hy1 补丁全部就位"
+		exit "$_miss"
+		;;
+	uninstall)
+		unpatch_file "$COM"
+		unpatch_file "$OUTBOUND"
+		unpatch_file "$SINGBOX_UI"
+		unpatch_file "$SUBSCRIBE"
+		unpatch_file "$CLASH_CONV"
+		remove_cron
+		rm -f /tmp/luci-indexcache* 2>/dev/null
+		rm -rf /tmp/luci-modulecache/* 2>/dev/null
+		find /tmp -maxdepth 3 -name 'binver_*' -exec rm -f {} + 2>/dev/null || true
+		exit 0
+		;;
+	status)
+		printf 'KWall：已安装\n'
+		for _pair in \
+			"com.lua:$COM" \
+			"util_sing-box.lua:$OUTBOUND" \
+			"1_sing-box.lua:$SINGBOX_UI" \
+			"subscribe.lua:$SUBSCRIBE" \
+			"clash_subconverter.lua:$CLASH_CONV"
+		do
+			_name=${_pair%%:*}
+			_path=${_pair#*:}
+			if [ ! -f "$_path" ]; then
+				printf '  %-24s 不存在\n' "$_name"
+			elif has_marker "$_path"; then
+				printf '  %-24s 已注入\n' "$_name"
+			else
+				printf '  %-24s 未注入\n' "$_name"
+			fi
+		done
+		exit 0
+		;;
+esac
